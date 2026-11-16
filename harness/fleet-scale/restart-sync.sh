@@ -116,6 +116,8 @@ restart_victim() {
         fi
         sleep 2
     done
+    # The gate probe's file and process went with the reboot.
+    [ -n "${GATE:-}" ] && evalf "$VICTIM" "$GATE" >/dev/null
     say "marker after restart: $(sh_on "$VICTIM" "cat $MARKER" | head -1)"
 }
 fetch_samples() {

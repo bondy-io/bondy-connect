@@ -84,7 +84,8 @@ seed(Config) ->
         ok = ?H:wait_realm(N2, ?URI),
         {ok, Src0} = file:read_file(
             filename:join(
-                os:getenv("RIB_REPO"), "harness/fleet-scale/probes/seed_users.erl"
+                os:getenv("RIB_REPO"),
+                "harness/fleet-scale/probes/seed_users.erl"
             )
         ),
         Src = lists:foldl(
@@ -103,8 +104,11 @@ seed(Config) ->
         ok = ?H:wait_until(
             fun() ->
                 case file:read_file("/tmp/seed_users.log") of
-                    {ok, B} -> binary:match(B, [<<"done">>, <<"crashed">>]) =/= nomatch;
-                    {error, enoent} -> false
+                    {ok, B} ->
+                        binary:match(B, [<<"done">>, <<"crashed">>]) =/=
+                            nomatch;
+                    {error, enoent} ->
+                        false
                 end
             end,
             ?CONVERGE_MS
@@ -122,7 +126,12 @@ seed(Config) ->
         ]),
         ok = file:write_file(
             os:getenv("RIB_MEASURE_OUT", "/dev/null"),
-            [Out, io_lib:format("{replicated_ms,~p}.~n", [erlang:monotonic_time(millisecond) - T0])],
+            [
+                Out,
+                io_lib:format("{replicated_ms,~p}.~n", [
+                    erlang:monotonic_time(millisecond) - T0
+                ])
+            ],
             [append]
         )
     after

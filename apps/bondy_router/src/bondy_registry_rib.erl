@@ -465,7 +465,7 @@ Implemented by replaying each installed cell through `on_remote_set/3`, which
 restates an own-node cell and upserts or drops a peer cell's stub under the
 `count = 0`-means-removed rule.
 
-Idempotent in effect: a streamed snapshot notifies a table once per batch;
+Idempotent in effect: a bootstrap notifies a table once per installed shard;
 `stub_insert` is an upsert, and a repeated restatement writes the same count
 under a later stamp. MUST be total — called from the AAE reactor.
 

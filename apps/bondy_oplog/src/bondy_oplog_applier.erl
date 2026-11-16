@@ -421,7 +421,6 @@ TCSB-grade causal stability (Baquero, Almeida & Shoker, arXiv:1710.04469
 -export([drop_stage/2]).
 %% Exposed for unit testing the bootstrap-announcement conditions without an
 %% applier, a projection or a dispatcher.
--export([bootstrap_publish_decision/3]).
 -export([cell_context/3]).
 %% State-free drain leaves reused verbatim by the ephemeral fused-writer
 %% mode in `bondy_oplog_instance`, so the fused instance runs an identical
@@ -1056,6 +1055,7 @@ commit_stage(
     is_reference(Token)
 ->
     Reply = install_staged(Id, Source, Buckets, Spool),
+    ok = announce_install(Source, Buckets, Reply),
     ok = delete_spool(Spool),
     ok = adopt_frontier(Id, Reply, maps:get(frontier, Stage)),
     {Reply, Stage#{token => undefined}};
@@ -1085,6 +1085,27 @@ install_staged(Id, Source, Buckets, Spool) ->
         {ok, Counts} ?= prune_tails(Id, Source, Buckets, Acc),
         {ok, maps:without([last, idx], Counts)}
     end.
+
+%% @private
+%% Tells the subscribers of each published table of the stage that its
+%% projection was replaced: the install writes frames directly and emits no
+%% per-cell merge event. Once per table per install, after every staged batch
+%% and the tail prunes, so a subscriber that rebuilds from the projection does
+%% so once and reads the whole install. An install that changed no cell is
+%% silent. One that failed announces every table of the stage: the cells
+%% written before the failure were replaced.
+announce_install(_Source, _Buckets, {ok, #{installed := 0, pruned := 0}}) ->
+    ok;
+announce_install(Source, Buckets, _Reply) ->
+    lists:foreach(
+        fun(Bucket) ->
+            case bucket_publish_ns(Source, Bucket) of
+                undefined -> ok;
+                NS -> bondy_oplog_core:publish_bootstrap(NS, Bucket)
+            end
+        end,
+        Buckets
+    ).
 
 %% @private
 install_spool(Id, Source, Spool) ->
@@ -2518,7 +2539,7 @@ install_groups(Id, Source, [{Bucket, Cells} | Rest], Acc0) ->
         Ctx ->
             maybe
                 {ok, Acc} ?=
-                    install_catalogue_group(Id, Ctx, Bucket, Cells, Acc0),
+                    install_catalogue_group(Id, Ctx, Cells, Acc0),
                 install_groups(Id, Source, Rest, Acc)
             end
     end.
@@ -2556,20 +2577,18 @@ rederive_result({error, _} = Error, _Replayed) ->
 
 %% @private
 %% Install one bucket's cells through its table's ctx, accumulating into the
-%% shared counts, then settle their index ops, clear that ctx's old-state cache
-%% and notify reactors. All three run after a failed write too: the cells
-%% before it were replaced.
-install_catalogue_group(Id, Ctx, Bucket, Cells, Acc0) ->
+%% shared counts, then settle their index ops and clear that ctx's old-state
+%% cache. Both run after a failed write too: the cells before it were replaced.
+install_catalogue_group(Id, Ctx, Cells, Acc0) ->
     maybe
         ok ?= bondy_oplog_cell_apply:begin_install(Ctx),
         {Acc1, Status} = install_cells(Id, Ctx, Cells, Acc0),
-        settle_group(Ctx, Bucket, Acc0, Acc1, Status)
+        settle_group(Ctx, Acc1, Status)
     end.
 
 %% @private
-settle_group(Ctx, Bucket, Acc0, #{idx := IdxAcc} = Acc, Status) ->
+settle_group(Ctx, #{idx := IdxAcc} = Acc, Status) ->
     Settled = bondy_oplog_cell_apply:settle_install(Ctx, IdxAcc, Status),
-    Acc1 = Acc#{idx := #{}},
     %% The install path (`install_cell/6`) writes the projection WITHOUT
     %% write-through: it installs a frame directly, with no fold result to
     %% cache. A catalogue bootstrap can run on a LIVE instance, so an
@@ -2581,17 +2600,8 @@ settle_group(Ctx, Bucket, Acc0, #{idx := IdxAcc} = Acc, Status) ->
     bondy_oplog_cell_apply:oldstate_cache_clear(
         maps:get(oldstate_cache, Ctx, undefined)
     ),
-    %% Honour the table's `publish => true` declaration on THIS write path
-    %% too: `install_cell/6` writes frames directly and emits no per-cell
-    %% merge event, so without this a table whose reactor DERIVES state from
-    %% the projection is never told its projection exists. One event per
-    %% bucket per batch, not one per cell: a snapshot install is a wholesale
-    %% replace, and N merges would hand reactors an `Old` of `undefined` for
-    %% every key, which a differ would read as "everything changed". Only when
-    %% this batch actually installed something.
-    ok = maybe_publish_bootstrap(Ctx, Bucket, Acc0, Acc1),
     case Settled of
-        ok -> {ok, Acc1};
+        ok -> {ok, Acc#{idx := #{}}};
         {error, _} = Error -> Error
     end.
 
@@ -2603,48 +2613,6 @@ install_cells(Id, Ctx, [Cell | Rest], Acc0) ->
         {ok, Acc} -> install_cells(Id, Ctx, Rest, Acc);
         {error, _} = Error -> {Acc0, Error}
     end.
-
-%% @private
-%% Fires the bootstrap notification when `Acc1` installed more cells than
-%% `Acc0` had. Idempotent for subscribers by contract — a streamed snapshot
-%% arrives in many batches, so a table may be notified several times per
-%% bootstrap and every handler must tolerate that.
-maybe_publish_bootstrap(Ctx, Bucket, Acc0, Acc1) ->
-    case bootstrap_publish_decision(Ctx, Acc0, Acc1) of
-        {publish, NS} -> bondy_oplog_core:publish_bootstrap(NS, Bucket);
-        skip -> ok
-    end.
-
--doc """
-Whether an install group should announce itself, and under which namespace.
-
-Split out from the side-effect so the two conditions can be unit-tested
-without an applier, a projection or a dispatcher — the same reason
-`bondy_aae_reactor:apply_reaction/4` is exposed.
-
-`skip` when the table did not opt in (`publish => true` unset, so no
-`publish_ns`), or when this group neither installed nor pruned a cell: a batch
-none of whose cells decoded changed no projection and leaves subscribers
-nothing to rebuild from.
-""".
--spec bootstrap_publish_decision(
-    Ctx :: map(), Acc0 :: map(), Acc1 :: map()
-) -> {publish, atom()} | skip.
-
-bootstrap_publish_decision(Ctx, Acc0, Acc1) ->
-    case maps:get(publish_ns, Ctx, undefined) of
-        undefined ->
-            skip;
-        NS ->
-            case changed(Acc1) > changed(Acc0) of
-                true -> {publish, NS};
-                false -> skip
-            end
-    end.
-
-%% @private
-changed(Acc) ->
-    maps:get(installed, Acc, 0) + maps:get(pruned, Acc, 0).
 
 %% @private
 install_one_cell(Id, Ctx, {Bucket, Key, Frame}, Acc0) ->
@@ -2843,7 +2811,7 @@ prune_tails(Id, Source, [Bucket | Rest], Acc0) ->
                     {error, _} = Error -> {Acc0, Error}
                 end,
             maybe
-                {ok, Acc2} ?= settle_group(Ctx, Bucket, Acc0, Acc1, Status),
+                {ok, Acc2} ?= settle_group(Ctx, Acc1, Status),
                 prune_tails(Id, Source, Rest, Acc2)
             end
     end.

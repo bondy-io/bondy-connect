@@ -211,8 +211,8 @@ handle_info({bondy_oplog_core_bootstrap_event, NS, _Bucket}, State) ->
     %% the only notification that path sends.
     %%
     %% Run INLINE, not through the pool: there is no cell key to hash on, and
-    %% the rebuild must not interleave with itself (a streamed snapshot can
-    %% notify the same table several times).
+    %% the rebuild must not interleave with itself (each shard of the table
+    %% that installs notifies it).
     ok = bootstrap_rebuild(NS, State),
     {noreply, State};
 handle_info({bondy_oplog_core_event, _NS, _Key, _Hlc, _Op}, State) ->
@@ -428,12 +428,12 @@ route(NS, Key, Op, Old, #state{subs = Subs}) ->
 %% keeps that realm's entries until it restarts.
 %%
 %% Reconciling it against the projection here would be WRONG, not merely
-%% missing: `bondy_oplog_applier:maybe_publish_bootstrap/4` fires once per
-%% install BATCH, and a streamed snapshot arrives in many, so this runs while
-%% the projection is still partial. Reading "realm absent" as "realm deleted"
-%% at that point tears down realms that are simply not installed yet. Closing
-%% the gap needs an end-of-bootstrap signal, which the dispatcher does not
-%% publish.
+%% missing: the event fires once per installed SHARD
+%% (`bondy_oplog_applier:commit_stage/4`), and a table spans several, so this
+%% runs while the table's projection is still partial. Reading "realm absent"
+%% as "realm deleted" at that point tears down realms whose shard is simply
+%% not installed yet. Closing the gap needs a signal that every shard of the
+%% table has installed, which nothing publishes.
 bootstrap_rebuild(NS, #state{subs = Subs}) ->
     case lists:keyfind(NS, #sub.ns, Subs) of
         #sub{kind = Kind, table = Table} ->

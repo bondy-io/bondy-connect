@@ -78,6 +78,15 @@
 -define(P1_PEER_PORT, 18200).
 -define(P2_PEER_PORT, 18201).
 -define(P2_IDX, 2).
+-define(O1_NAME, bondy_ribonce1).
+-define(O2_NAME, bondy_ribonce2).
+-define(O1_PEER_PORT, 18206).
+-define(O2_PEER_PORT, 18207).
+-define(O2_IDX, 2).
+-define(ONCE_REALM, <<"com.bondy.rib_restart.once">>).
+%% Registrations the survivor holds: about 10 per registry shard, so with a
+%% snapshot batch of 2 every shard's install spans several batches.
+-define(ONCE_PROCS, 160).
 -define(BOOT_GROUP, <<"rib_restart_boot_group">>).
 -define(PROBE, bondy_rib_restart_probe).
 
@@ -91,7 +100,8 @@ all() ->
     [
         rib_consistent_after_node_rebuild,
         rib_consistent_after_plain_restart,
-        publish_hook_fires_for_bootstrap_installed_cells
+        publish_hook_fires_for_bootstrap_installed_cells,
+        bootstrap_announces_once_per_install
     ].
 
 init_per_suite(Config) ->
@@ -367,6 +377,149 @@ publish_hook_fires_for_bootstrap_installed_cells(Config) ->
                     durable_covered => Durable > 0 orelse BaselineGroup,
                     ephemeral_covered =>
                         Ephemeral > 0 orelse BaselineCells > 0
+                }
+            )
+        after
+            try
+                bondy_ct:stop_node(S2b)
+            catch
+                _:_ -> ok
+            end
+        end
+    after
+        try
+            bondy_ct:stop_cluster(Nodes)
+        catch
+            _:_ -> ok
+        end
+    end.
+
+%% A catalogue install announces each published table ONCE, when the whole
+%% install has been written — not once per snapshot batch. A subscriber that
+%% rebuilds from the projection (`bondy_aae_reactor`) does a full pass per
+%% announcement, so one per batch makes a bootstrap of N cells cost N / batch
+%% passes.
+%%
+%% Three cases, on real nodes:
+%%
+%% 1. A restarted node bootstraps a registry whose every shard needs several
+%%    batches. The announcements of the registration table do not exceed the
+%%    installs committed. Announcing per batch gives several per install.
+%% 2. An install that writes and prunes nothing is silent.
+%% 3. An install that fails after its first batch still announces: the cells
+%%    of that batch were replaced. The failure is a truncated spool record.
+%%
+%% Not covered: an install that fails on a projection write.
+bootstrap_announces_once_per_install(Config) ->
+    N2Env = [{[partisan, peer_port], ?O2_PEER_PORT}],
+    Names = [
+        {?O1_NAME, [{[partisan, peer_port], ?O1_PEER_PORT}]},
+        {?O2_NAME, N2Env}
+    ],
+    Nodes = bondy_ct:start_cluster(Names, Config),
+    [S1, S2] = Nodes,
+    {_, N1, _} = S1,
+    {_, N2, _} = S2,
+    try
+        _ = [push_module(N, ?MODULE) || N <- [N1, N2]],
+        ok = erpc:call(N1, ?MODULE, do_create_realm, [?ONCE_REALM]),
+        ok = wait_realm(N2, ?ONCE_REALM),
+        ok = erpc:call(N1, ?MODULE, do_register_many, [
+            ?ONCE_REALM, ?ONCE_PROCS
+        ]),
+        ok = wait_stub_rows(N2, ?ONCE_PROCS),
+        ok = erpc:call(N1, application, set_env, [
+            bondy_oplog, catalogue_snapshot_batch_size, 2
+        ]),
+
+        %% No bootstrap budget, so the probes are in place before any install.
+        S2b = bondy_ct:restart_node(
+            S2,
+            ?O2_IDX,
+            [{[bondy_oplog, max_inflight_bootstraps], 0} | N2Env],
+            Config
+        ),
+        try
+            {_, N2b, _} = S2b,
+            ok = push_module(N2b, ?MODULE),
+            Tables = [
+                ?BONDY_DB_REGISTRATION_RIB_TAB, ?BONDY_DB_SUBSCRIPTION_RIB_TAB
+            ],
+            ok = erpc:call(N2b, ?MODULE, do_probe_start, [Tables]),
+            ok = erpc:call(N2b, ?MODULE, do_count_installs, []),
+            ok = bondy_ct:rejoin(S2b, [S1, S2b], 60000),
+            ok = erpc:call(
+                N2b, bondy_oplog_config, set_max_inflight_bootstraps, [4]
+            ),
+            ok = wait_stub_rows(N2b, ?ONCE_PROCS),
+
+            %% Case 1.
+            Announced = settled_bootstraps(
+                N2b, ?BONDY_DB_REGISTRATION_RIB_TAB
+            ),
+            Installs = erpc:call(N2b, ?MODULE, do_installs, []),
+            ct:pal("announcements=~p installs=~p", [Announced, Installs]),
+            ?assert(Announced >= 1),
+            ?assert(Announced =< Installs),
+
+            %% The scheduler may still bootstrap a shard it has flagged. Close
+            %% its budget so that only the installs below announce.
+            ok = erpc:call(
+                N2b, bondy_oplog_config, set_max_inflight_bootstraps, [0]
+            ),
+            ok = wait_no_bootstrap(N2b),
+            Reg0 = settled_bootstraps(N2b, ?BONDY_DB_REGISTRATION_RIB_TAB),
+            Sub0 = settled_bootstraps(N2b, ?BONDY_DB_SUBSCRIPTION_RIB_TAB),
+
+            {Id, Buckets, Cells, Frontier} = erpc:call(
+                N1, ?MODULE, do_registry_snapshot, []
+            ),
+            Shipped = lists:usort([B || {B, _, _} <- Cells]),
+
+            %% Case 2: the buckets the snapshot scanned and shipped no cell
+            %% for are empty on both nodes.
+            {ok, Token2} = erpc:call(
+                N2b, bondy_oplog_instance, begin_install, [
+                    Id, Buckets -- Shipped, Frontier
+                ]
+            ),
+            ?assertMatch(
+                {ok, #{installed := 0, pruned := 0}},
+                erpc:call(N2b, bondy_oplog_instance, rederive_projection, [
+                    Id, Token2
+                ])
+            ),
+            ?assertEqual(
+                {Reg0, Sub0},
+                {
+                    settled_bootstraps(N2b, ?BONDY_DB_REGISTRATION_RIB_TAB),
+                    settled_bootstraps(N2b, ?BONDY_DB_SUBSCRIPTION_RIB_TAB)
+                }
+            ),
+
+            %% Case 3. Every published table of the stage is announced.
+            {ok, Token3} = erpc:call(
+                N2b, bondy_oplog_instance, begin_install, [
+                    Id, Buckets, Frontier
+                ]
+            ),
+            ok = erpc:call(
+                N2b, bondy_oplog_instance, install_catalogue_batch, [
+                    Id, Token3, Cells
+                ]
+            ),
+            ok = erpc:call(N2b, ?MODULE, do_truncate_spool, []),
+            ?assertMatch(
+                {error, {install_spool, {truncated, _}}},
+                erpc:call(N2b, bondy_oplog_instance, rederive_projection, [
+                    Id, Token3
+                ])
+            ),
+            ?assertEqual(
+                {Reg0 + 1, Sub0 + 1},
+                {
+                    settled_bootstraps(N2b, ?BONDY_DB_REGISTRATION_RIB_TAB),
+                    settled_bootstraps(N2b, ?BONDY_DB_SUBSCRIPTION_RIB_TAB)
                 }
             )
         after
@@ -752,6 +905,134 @@ wait_probe_counts_loop(Node, Tables, Deadline) ->
         false ->
             timer:sleep(500),
             wait_probe_counts_loop(Node, Tables, Deadline)
+    end.
+
+%% @private
+wait_stub_rows(Node, Min) ->
+    Deadline = erlang:monotonic_time(millisecond) + ?CONVERGE_MS,
+    wait_stub_rows_loop(Node, Min, Deadline).
+
+%% @private
+wait_stub_rows_loop(Node, Min, Deadline) ->
+    Rows = erpc:call(Node, ets, info, [bondy_registry_rib_stubs, size]),
+    case is_integer(Rows) andalso Rows >= Min of
+        true ->
+            ok;
+        false ->
+            case erlang:monotonic_time(millisecond) > Deadline of
+                true ->
+                    error({stub_rows_timeout, Rows, Min});
+                false ->
+                    timer:sleep(250),
+                    wait_stub_rows_loop(Node, Min, Deadline)
+            end
+    end.
+
+%% @private
+wait_no_bootstrap(Node) ->
+    Deadline = erlang:monotonic_time(millisecond) + ?CONVERGE_MS,
+    wait_no_bootstrap_loop(Node, Deadline).
+
+%% @private
+wait_no_bootstrap_loop(Node, Deadline) ->
+    #{current_inflight_bootstraps := N} = erpc:call(
+        Node, gen_server, call, [bondy_oplog_sync_scheduler, info]
+    ),
+    case N of
+        0 ->
+            ok;
+        _ ->
+            case erlang:monotonic_time(millisecond) > Deadline of
+                true ->
+                    error({bootstraps_in_flight, N});
+                false ->
+                    timer:sleep(250),
+                    wait_no_bootstrap_loop(Node, Deadline)
+            end
+    end.
+
+%% @private
+%% The bootstrap announcements `Table`'s subscribers have received, read once
+%% the count has held for 3 s: the dispatcher delivers asynchronously.
+settled_bootstraps(Node, Table) ->
+    settled_bootstraps(Node, Table, bootstraps(Node, Table)).
+
+%% @private
+settled_bootstraps(Node, Table, Before) ->
+    timer:sleep(3000),
+    case bootstraps(Node, Table) of
+        Before -> Before;
+        Now -> settled_bootstraps(Node, Table, Now)
+    end.
+
+%% @private
+bootstraps(Node, Table) ->
+    Counts = erpc:call(Node, ?MODULE, do_probe_counts, []),
+    maps:get(bootstrap, maps:get(Table, Counts, #{}), 0).
+
+%% @private
+%% Appends a record header that promises more bytes than follow to the one
+%% staged install spool on this node. A memory database keeps its spools
+%% under the platform temporary directory.
+do_truncate_spool() ->
+    [Spool] = filelib:wildcard(
+        filename:join([
+            bondy_config:get(platform_tmp_dir),
+            "**",
+            "catalogue_install.spool"
+        ])
+    ),
+    file:write_file(Spool, <<100:32, "abc">>, [append]).
+
+%% @private
+do_register_many(Uri, N) ->
+    lists:foreach(
+        fun(I) ->
+            ok = do_register(
+                Uri,
+                <<"com.bondy.rib_restart.once.", (integer_to_binary(I))/binary>>
+            )
+        end,
+        lists:seq(1, N)
+    ).
+
+%% @private
+%% Call counting needs no tracer and counts in every process.
+do_count_installs() ->
+    _ = erlang:trace_pattern(
+        {bondy_oplog_applier, commit_stage, 4}, true, [call_count]
+    ),
+    ok.
+
+%% @private
+do_installs() ->
+    {call_count, N} = erlang:trace_info(
+        {bondy_oplog_applier, commit_stage, 4}, call_count
+    ),
+    N.
+
+%% @private
+%% The whole snapshot of the first registry instance that holds a cell:
+%% `{InstanceId, BucketsScanned, Cells, AppliedFrontier}`.
+do_registry_snapshot() ->
+    do_registry_snapshot([
+        I
+     || I = <<"registry", _/binary>> <- bondy_oplog:list_instances()
+    ]).
+
+%% @private
+do_registry_snapshot([Id | Rest]) ->
+    {ok, {_, Cursor, Buckets}} = bondy_oplog_catalogue_snapshot:init(Id),
+    case snapshot_cells(Id, Cursor, []) of
+        [] -> do_registry_snapshot(Rest);
+        Cells -> {Id, Buckets, Cells, bondy_oplog_instance:frontier(Id)}
+    end.
+
+%% @private
+snapshot_cells(Id, Cursor, Acc) ->
+    case bondy_oplog_catalogue_snapshot:next(Id, Cursor) of
+        {ok, {batch, {Next, Cells}}} -> snapshot_cells(Id, Next, Acc ++ Cells);
+        {ok, {done, Cells}} -> Acc ++ Cells
     end.
 
 %% @private
