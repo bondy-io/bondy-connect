@@ -43,13 +43,17 @@ transport delivers them to the peer's responder which calls back into
 | `get_origins`                          | `{ok, [origin()]}`                                                     |
 | `get_retired`                          | `{ok, [origin()]}`                                                     |
 | `{get_pages, Set}`                     | `{ok, #{hash() => page()}}`                                            |
-| `get_catalogue_snapshot_init`          | `{ok, {init, {watermark(), cursor(), [bucket()]}}}` \| `{ok, no_snapshot}` \| `{error, {tables_not_registered, instance_id()}}` \| `{error, {refold_owed, instance_id()}}` |
+| `get_catalogue_snapshot_init`          | `{ok, {init, {watermark(), cursor(), [bucket()]}}}` \| `{ok, no_snapshot}` \| `{error, {tables_not_registered, instance_id()}}` \| `{error, {refold_owed, instance_id()}}` \| `{error, busy}` |
 | `{get_catalogue_snapshot_next, Cursor}`| `{ok, {batch, {cursor(), [cell()]}}}` \| `{ok, {chunked_batch, {cursor(), [cell()], [cell_chunk()]}}}` \| `{ok, {done, [cell()]}}` \| `{error, cursor_expired}` |
 | `{release_catalogue_snapshot, Cursor}` | `{ok, ok}` |
 
 A running instance refuses two requests on its own state, and both refusals
 are benign: the initiator's session ends, or reads the frontier as unknown,
-and the next round retries.
+and the next round retries. The node also refuses
+`get_catalogue_snapshot_init` with `{error, busy}` while it serves as many
+snapshot sessions as it may (`bondy_oplog_catalogue_cursor:mint/7`); the
+initiator's session ends and its scheduler retries after the bootstrap
+backoff.
 
 - `get_catalogue_snapshot_init` while its routing directory is still filling.
   `bondy_oplog_catalogue_snapshot:build_targets/2` enumerates the tables that

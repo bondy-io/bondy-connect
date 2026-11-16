@@ -20,10 +20,12 @@ the peer side by an opaque cursor; this module owns the cursor table.
 
 ## Lifecycle
 
-1. **`mint/5`** — the peer-side responder mints a cursor at the start
+1. **`mint/7`** — the peer-side responder mints a cursor at the start
    of a bootstrap session. The cursor captures the
    `(instance, ns, index, shard, bucket, watermark)` and an initial
-   `last_key = undefined` (start from the lowest key in the bucket).
+   `last_key = undefined` (start from the lowest key in the bucket). It is
+   refused with `{error, busy}` while the table holds
+   `bondy_oplog_config:max_served_bootstraps/0` cursors.
 2. **`lookup/1`** — the responder resolves the cursor on each
    `get_catalogue_snapshot_next` request.
 3. **`advance/2`** — after returning a batch the responder advances
@@ -40,11 +42,12 @@ abandon their cursors silently.
 
 ## Concurrency
 
-The ETS table is `public` so `mint/5`, `lookup/1`, `advance/2`, and
-`discard/1` are direct ETS ops — no gen_server roundtrip per batch.
-This keeps multiple bootstrap sessions on the same peer fully parallel.
-The owning gen_server only creates the table on init and runs the
-periodic GC sweep.
+The ETS table is `public` so `lookup/1`, `advance/2`, and `discard/1` are
+direct ETS ops — no gen_server roundtrip per batch. This keeps multiple
+bootstrap sessions on the same peer fully parallel. `mint/7` is a call to the
+owning gen_server, once per session, so that deleting the expired cursors,
+counting the rest and inserting the new one is one step. The gen_server also
+creates the table on init and runs the periodic GC sweep.
 
 ## Failure mode
 
@@ -81,7 +84,7 @@ snapshot is a moving target across peer restarts.
     %% shard (each its own entity-type bucket and, on a memory topology, its
     %% own projection handle); `next_target/1` pops the head into the current
     %% `ns`/`bucket` when the current target's keyspace is exhausted. Empty
-    %% for a single-target (`mint/6`) session.
+    %% for a single-target session.
     remaining = [] :: [{atom(), binary()}],
     %% Mid-cell resume point for a cell too large to frame whole (the
     %% `bondy_oplog_catalogue_snapshot` cell cap): `{Key, Frame, PartBytes,
@@ -124,8 +127,7 @@ snapshot is a moving target across peer restarts.
 -export([child_spec/0]).
 -export([child_spec/1]).
 
-%% Cursor API (direct ETS, no gen_server roundtrip)
--export([mint/6]).
+%% Cursor API. `mint/7' calls the gen_server; the rest are direct ETS.
 -export([mint/7]).
 -export([next_target/1]).
 -export([lookup/1]).
@@ -179,29 +181,21 @@ child_spec(Opts) ->
 %% =============================================================================
 
 -doc """
-Mints a new cursor for a catalogue-snapshot session against the given
-shard and bucket. Returns the opaque cursor token, which the caller
-returns to the peer in subsequent `get_catalogue_snapshot_next`
-requests.
-""".
--spec mint(
-    instance_id(),
-    NS :: atom(),
-    Index :: atom(),
-    Shard :: non_neg_integer(),
-    Bucket :: binary(),
-    Watermark :: non_neg_integer()
-) -> cursor().
-
-mint(InstanceId, NS, Index, Shard, Bucket, Watermark) ->
-    mint(InstanceId, NS, Index, Shard, Bucket, Watermark, []).
-
--doc """
-As `mint/6`, but seeds the cursor with `Remaining` additional `(NS, Bucket)`
-targets to walk after the current one — the multi-target walk a collapsed
+Mints a new cursor for a catalogue-snapshot session against the given shard
+and bucket, and returns the opaque token the initiator sends back in its
+`get_catalogue_snapshot_next` requests. `Remaining` are further `(NS, Bucket)`
+targets to walk after the first one — the multi-target walk a collapsed
 per-shard instance uses to stream every table on the shard through one
 session. `next_target/1` pops the head of `Remaining` into the current
 `ns`/`bucket` when the current target's keyspace is exhausted.
+
+Returns `{error, busy}` while the table holds
+`bondy_oplog_config:max_served_bootstraps/0` cursors, on any instance, once
+the expired ones are deleted. Deleting, counting and inserting are one step in
+the owning process, and no other function inserts a row, so the table never
+holds more rows than the limit
+(`bondy_registry_rib_restart_SUITE:bootstrap_serve_limit_is_never_exceeded`,
+a limit of 1). A cursor whose initiator died counts until it expires.
 """.
 -spec mint(
     instance_id(),
@@ -211,7 +205,7 @@ session. `next_target/1` pops the head of `Remaining` into the current
     Bucket :: binary(),
     Watermark :: non_neg_integer(),
     Remaining :: [{atom(), binary()}]
-) -> cursor().
+) -> {ok, cursor()} | {error, busy}.
 
 mint(InstanceId, NS, Index, Shard, Bucket, Watermark, Remaining) when
     is_binary(InstanceId),
@@ -224,9 +218,8 @@ mint(InstanceId, NS, Index, Shard, Bucket, Watermark, Remaining) when
     Watermark >= 0,
     is_list(Remaining)
 ->
-    Cursor = crypto:strong_rand_bytes(16),
     Row = #cursor{
-        cursor = Cursor,
+        cursor = crypto:strong_rand_bytes(16),
         instance_id = InstanceId,
         ns = NS,
         index = Index,
@@ -235,10 +228,9 @@ mint(InstanceId, NS, Index, Shard, Bucket, Watermark, Remaining) when
         last_key = undefined,
         watermark = Watermark,
         remaining = Remaining,
-        expires_at = erlang:monotonic_time(millisecond) + ttl_ms()
+        expires_at = 0
     },
-    true = ets:insert(?TABLE, Row),
-    Cursor.
+    gen_server:call(?MODULE, {mint, Row}).
 
 -doc """
 Advance the cursor to its next `(NS, Bucket)` target: pops the head of
@@ -257,21 +249,33 @@ next_target(Cursor) when is_binary(Cursor) ->
         [#cursor{remaining = []}] ->
             done;
         [#cursor{remaining = [{NS, Bucket} | Rest]} = Row] ->
-            Now = erlang:monotonic_time(millisecond),
-            NewRow = Row#cursor{
-                ns = NS,
-                bucket = Bucket,
-                last_key = undefined,
+            Expires = erlang:monotonic_time(millisecond) + ttl_ms(),
+            %% An update, not an insert: a row deleted since the lookup
+            %% (`discard_instance/1`, the sweep) must stay deleted.
+            Updates = [
+                {#cursor.ns, NS},
+                {#cursor.bucket, Bucket},
+                {#cursor.last_key, undefined},
                 %% A target is only exhausted once its final part-shipped
                 %% cell completed, so this is already `undefined` here;
                 %% cleared explicitly so a future caller cannot carry one
                 %% target's resume point into another target's keyspace.
-                pending = undefined,
-                remaining = Rest,
-                expires_at = Now + ttl_ms()
-            },
-            true = ets:insert(?TABLE, NewRow),
-            {ok, row_to_map(NewRow)}
+                {#cursor.pending, undefined},
+                {#cursor.remaining, Rest},
+                {#cursor.expires_at, Expires}
+            ],
+            case ets:update_element(?TABLE, Cursor, Updates) of
+                true ->
+                    {ok,
+                        row_to_map(Row#cursor{
+                            ns = NS,
+                            bucket = Bucket,
+                            last_key = undefined,
+                            pending = undefined
+                        })};
+                false ->
+                    not_found
+            end
     end.
 
 -doc """
@@ -415,9 +419,6 @@ info() ->
 
 init(Opts) ->
     process_flag(trap_exit, true),
-    %% Streams catalogue-snapshot pages in bursts during bootstrap/sync;
-    %% off_heap mailbox so a page burst backlog isn't re-scanned by the GC.
-    process_flag(message_queue_data, off_heap),
     _Tab = ets:new(?TABLE, [
         named_table,
         set,
@@ -429,6 +430,21 @@ init(Opts) ->
     schedule_gc(),
     {ok, #state{ttl_ms = maps:get(ttl_ms, Opts, ?DEFAULT_TTL_MS)}}.
 
+handle_call({mint, #cursor{cursor = Cursor} = Row}, _From, State) ->
+    %% Every row left by the sweep counts, so a request that renews a cursor
+    %% while this runs either beats the sweep and is counted, or finds its
+    %% row gone (`advance/2`, `set_pending/2` and `next_target/1` update a
+    %% row and never insert one).
+    _ = sweep_expired(),
+    Limit = bondy_oplog_config:max_served_bootstraps(),
+    case is_integer(Limit) andalso ets:info(?TABLE, size) < Limit of
+        true ->
+            Expires = erlang:monotonic_time(millisecond) + ttl_ms(),
+            true = ets:insert(?TABLE, Row#cursor{expires_at = Expires}),
+            {reply, {ok, Cursor}, State};
+        false ->
+            {reply, {error, busy}, State}
+    end;
 handle_call(_Req, _From, State) ->
     {reply, {error, badcall}, State}.
 

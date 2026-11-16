@@ -224,6 +224,9 @@ doubling its interval up to `db.oplog.aae.live_sync.max`, and returns to every t
 when its tree changes. With `off`, every shard syncs on every tick. Shards
 that back the authentication fence always sync on every tick.
 
+Known limitation: every shard that a Bondy node starts backs the authentication fence,
+so on a Bondy node this option has no effect.
+
 ### `db.oplog.aae.live_sync.max` (`bondy_oplog.live_sync_max_ms`)
 
 Duration, default `5s`.
@@ -231,6 +234,9 @@ Duration, default `5s`.
 The longest interval between syncs of a quiet shard under `db.oplog.aae.live_sync`.
 Replication is pull-only, so this is also how long a write can take to reach
 a quiet shard's peers.
+
+Known limitation: a Bondy node does not apply this interval. See
+`db.oplog.aae.live_sync`.
 
 ### `db.oplog.aae.max_concurrency` (`bondy_oplog.aae_max_concurrency`)
 
@@ -240,6 +246,11 @@ The number of live sync sessions that can run at once on this node. A shard
 that backs the authentication fence starts its sessions even when the cap is
 reached. Bootstrap transfers are not limited by this option; see
 `db.oplog.aae.bootstrap.max_concurrency`.
+
+Known limitation: every shard that a Bondy node starts backs the authentication fence,
+so on a Bondy node this option does not limit how many live syncs run. It
+only sets the size of the batch that each session pulls; see
+`db.oplog.aae.max_pages_in_flight`.
 
 ### `db.oplog.aae.bootstrap.max_concurrency` (`bondy_oplog.max_inflight_bootstraps`)
 
@@ -251,6 +262,16 @@ new or restarted node, or on a node that fell behind what its peers still
 hold. The budget is separate from `db.oplog.aae.max_concurrency`, so live syncs
 do not delay a recovery. A larger value shortens recovery and puts more
 snapshot work on the peers that serve it. `0` stops new bootstrap transfers.
+
+### `db.oplog.aae.bootstrap.serve.max_concurrency` (`bondy_oplog.max_served_bootstraps`)
+
+Integer, default `8`.
+
+The number of bootstrap transfers this node serves to other nodes at once. A
+node that asks for one more is refused and asks again after its retry
+backoff. A transfer whose asking node stopped counts until it expires, 60 s
+after its last request. `0` serves none. Refusals are counted in
+`bondy_oplog_bootstrap_serve_refused_total`.
 
 ### `db.oplog.aae.max_pages_in_flight` (`bondy_oplog.aae_max_pages_in_flight`)
 
@@ -269,9 +290,12 @@ by the cap either.
 `on | off`, default `off`.
 
 With `on`, while the node load signal is at or above
-`db.oplog.aae.load_run_queue_threshold`, a tick skips bootstrap transfers and the
-live syncs of shards that do not back the authentication fence. Sessions
-already running are not stopped.
+`db.oplog.aae.load_run_queue_threshold`, a tick skips the live syncs of shards
+that do not back the authentication fence. Bootstrap transfers are not
+skipped. Sessions already running are not stopped.
+
+Known limitation: every shard that a Bondy node starts backs the authentication fence,
+so on a Bondy node this option has no effect.
 
 ### `db.oplog.aae.load_run_queue_threshold` (`bondy_oplog.aae_load_run_queue_threshold`)
 

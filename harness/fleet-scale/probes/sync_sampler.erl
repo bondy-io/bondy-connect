@@ -42,6 +42,8 @@ Events = [
     [bondy_oplog, sync, catalogue_bootstrap, complete],
     [bondy_oplog, sync, catalogue_bootstrap, ok],
     [bondy_oplog, sync, catalogue_bootstrap, error],
+    [bondy_oplog, sync, catalogue_bootstrap, busy],
+    [bondy_oplog, catalogue_snapshot, refused],
     [bondy_oplog, sync, ok],
     [bondy_oplog, sync, error]
 ],
@@ -114,6 +116,8 @@ Loop = fun Loop(Fd) ->
         run_queue => erlang:statistics(run_queue),
         sessions => Safe(fun() -> bondy_session:size() end),
         stubs => Safe(fun() -> ets:info(bondy_registry_rib_stubs, size) end),
+        %% Bootstraps this node is serving to other nodes.
+        served => Safe(fun() -> ets:info(bondy_oplog_catalogue_cursor_tab, size) end),
         sub_nodes => Safe(fun() ->
             bondy_registry_rib:realm_nodestrings(subscription, <<"com.leapsight.fleet">>)
         end),

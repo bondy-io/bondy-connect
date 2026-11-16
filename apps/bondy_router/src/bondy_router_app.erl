@@ -646,14 +646,16 @@ maybe_setup_oplog_replication() ->
 %% A connection removes its session's registrations and subscriptions as it
 %% closes; the routing cells that tell the other nodes are written
 %% asynchronously and reach them by anti-entropy. Waits, for what is left of
-%% the grace period, until the connected members hold them, so that a node
-%% that stops with no client leaves no routing entry of its own on its peers
-%% (`bondy_graceful_stop_SUITE:stop_retracts_registrations_on_peers`).
+%% the grace period, until the members connected at each check hold them. A
+%% node that stops with no client leaves no routing entry of its own on its
+%% peers (`bondy_graceful_stop_SUITE:stop_retracts_registrations_on_peers`),
+%% and a member that goes down is no longer waited for
+%% (`bondy_graceful_stop_SUITE:stop_does_not_wait_for_a_peer_that_went_down`).
 await_retraction(Deadline) ->
     Peers =
         case bondy_cluster:enabled() of
-            true -> bondy_oplog_peer_source_partisan:connected();
-            false -> []
+            true -> fun bondy_oplog_peer_source_partisan:connected/0;
+            false -> fun() -> [] end
         end,
     Left = max(0, Deadline - erlang:monotonic_time(millisecond)),
     case

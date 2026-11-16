@@ -17,7 +17,10 @@ Two entry points:
 - `init/1` — opens a session. Returns `{ok, {Watermark, Cursor, Buckets}}` on
   success, `Buckets` naming every bucket the session scans, or `{ok, no_snapshot}` when neither an applier nor a fused
   instance process is registered for it, or its projection shard is not
-  registered in `bondy_oplog_core_registry`.
+  registered in `bondy_oplog_core_registry`, or `{error, busy}` when the node
+  already serves as many sessions as it may
+  (`bondy_oplog_catalogue_cursor:mint/7`), which it counts in
+  `[bondy_oplog, catalogue_snapshot, refused]`.
 - `next/2` — pulls the next chunk of `(Bucket, Key, Frame)` triples
   from the projection. Returns `{ok, {batch, {Cursor, Cells}}}` while
   there is more, `{ok, {done, []}}` on end-of-keyspace, or
@@ -136,6 +139,13 @@ before it makes the check refuse (`bondy_oplog_bootstrap_rederive_test`,
 init(InstanceId) ->
     Opened = init_catalogue_multi(InstanceId),
     case {bondy_oplog_instance:serving(InstanceId), Opened} of
+        {ok, {error, busy}} ->
+            telemetry:execute(
+                [bondy_oplog, catalogue_snapshot, refused],
+                #{count => 1},
+                #{instance_id => InstanceId}
+            ),
+            Opened;
         {ok, _} ->
             Opened;
         {Refused, {ok, {_, Cursor, _}}} ->
@@ -283,19 +293,22 @@ build_targets(InstanceId, FoundingNS) ->
 init_with_targets(InstanceId, FoundingNS, Index, Shard, Targets) ->
     [{NS1, Bucket1} | Rest] = Targets,
     Buckets = lists:usort([B || {_, B} <- Targets]),
-    case bondy_oplog_core_registry:high_water_hlc(FoundingNS, Index, Shard) of
-        not_found ->
-            {ok, no_snapshot};
-        {ok, no_watermark} ->
-            Cursor = bondy_oplog_catalogue_cursor:mint(
-                InstanceId, NS1, Index, Shard, Bucket1, 0, Rest
-            ),
-            {ok, {0, Cursor, Buckets}};
-        {ok, Watermark} when is_integer(Watermark) ->
-            Cursor = bondy_oplog_catalogue_cursor:mint(
+    maybe
+        {ok, Mark} ?=
+            bondy_oplog_core_registry:high_water_hlc(FoundingNS, Index, Shard),
+        Watermark =
+            case Mark of
+                no_watermark -> 0;
+                Hlc when is_integer(Hlc) -> Hlc
+            end,
+        {ok, Cursor} ?=
+            bondy_oplog_catalogue_cursor:mint(
                 InstanceId, NS1, Index, Shard, Bucket1, Watermark, Rest
             ),
-            {ok, {Watermark, Cursor, Buckets}}
+        {ok, {Watermark, Cursor, Buckets}}
+    else
+        not_found -> {ok, no_snapshot};
+        {error, busy} = Busy -> Busy
     end.
 
 %% =============================================================================

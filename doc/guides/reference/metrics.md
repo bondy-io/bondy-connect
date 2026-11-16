@@ -126,6 +126,7 @@ returns one series for each scheduler that reported it. Aggregate with
 | `bondy_oplog_rebootstraps_scheduled_total` | counter | `instance_id`, `peer` | Catalogue re-bootstraps scheduled. |
 | `bondy_oplog_bootstrap_sessions_total` | counter | `instance_id`, `peer`, `outcome` | Catalogue bootstrap sessions. |
 | `bondy_oplog_bootstrap_cells_total` | counter | `instance_id`, `result` | Catalogue bootstrap cell outcomes. |
+| `bondy_oplog_bootstrap_serve_refused_total` | counter | `instance_id` | Bootstrap sessions this node refused to serve because it already served `db.oplog.aae.bootstrap.serve.max_concurrency`. The asking node counts each one in `bondy_oplog_bootstrap_sessions_total` with `outcome="busy"`. |
 | `bondy_oplog_bootstrap_duration_microseconds` | histogram | `outcome` | Catalogue bootstrap session duration. |
 | `bondy_oplog_mst_rebuilt_total` | counter | `instance_id`, `reason` | Compactions that truncated a tree whose own root lost pages, once every member covered this replica's applied frontier, and left a tree with every page. `reason` is `unservable_root`. See "MST rebuilt" in [Log messages](log_messages.md#mst-rebuilt). |
 | `bondy_oplog_sync_scheduler_events_total` | counter | `event` | Sync scheduler activity. |

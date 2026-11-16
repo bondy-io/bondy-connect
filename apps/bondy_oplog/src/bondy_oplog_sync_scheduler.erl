@@ -147,9 +147,12 @@ The yield is **soft and fence-safe**:
 
 - In-flight sessions are never aborted — only *new* dispatches are deferred. The
   deferred shards stay in their lifecycle and retry on the next quiet tick.
-- It gates only the throttleable work: `pre_bootstrap` snapshot ships (the
-  heaviest operation, and a `pre_bootstrap` instance serves no reads yet) and
-  non-fence `live` syncs. Fence-backers bypass the yield exactly as they bypass
+- It gates only the non-fence `live` syncs. A bootstrap, first or repeated,
+  is not deferred: the instance that asks for one is missing data that its
+  node serves reads from (a restarted node's routing table), and the load
+  that would defer it can last as long as this node is busy
+  (`bondy_registry_rib_restart_SUITE:registry_bootstraps_while_node_yields`).
+  Fence-backers bypass the yield exactly as they bypass
   the cap — their freshness bump must land within `auth_max_lag` or the read-side
   fence refuses authentication, so they sync every tick regardless of load.
 - It cannot affect correctness, only convergence latency: deferring AAE while
@@ -159,7 +162,6 @@ The yield is **soft and fence-safe**:
 
 Telemetry: `[bondy_oplog, sync_scheduler, load_yield]` fires on each tick the
 node yields (carrying the smoothed `run_queue_ratio`), and
-`[bondy_oplog, sync_scheduler, bootstrap_load_deferred]` /
 `[bondy_oplog, sync_scheduler, live_load_deferred]` on each deferred dispatch.
 
 ## Bootstrap retry backoff
@@ -253,16 +255,20 @@ session's exit reason carries `{peer_pages_unavailable, _}`, the
 instance is flagged for re-bootstrap
 (`[bondy_oplog, sync_scheduler, rebootstrap_scheduled]` telemetry fires)
 and, from the next tick, its live dispatch is replaced by a bootstrap
-dispatch routed through the regular bootstrap gates (load yield, retry
-backoff, the bootstrap budget). The peer that reported the
+dispatch routed through the regular bootstrap gates (retry backoff, the
+bootstrap budget). The peer that reported the
 unavailability is offered first to the peer strategy — it certifiably
 holds a snapshot covering the reclaimed pages — but any member does:
 reclamation only ever discards what EVERY member confirmed holding.
 While the re-bootstrap session is in flight no live syncs are dispatched
 for the instance (they would fail with the same reason and waste cap
-slots); a failed re-bootstrap re-enters via the normal live path — the
-next unavailable pull re-flags it, and the bootstrap backoff paces the
-retries.
+slots). The flag is dropped when the session ends, so a failed re-bootstrap
+re-enters via the normal live path — the next unavailable pull re-flags it,
+and the bootstrap backoff paces the retries. A session the peer refused
+because it serves as many bootstraps as it may
+(`bondy_oplog_catalogue_cursor:mint/7`) keeps the flag: nothing was tried,
+and the same re-bootstrap is dispatched again after the backoff
+(`bondy_registry_rib_restart_SUITE:refused_rebootstrap_stays_scheduled`).
 
 ## Re-bootstrap on a standing frontier gap
 
@@ -616,6 +622,9 @@ handle_info({'DOWN', _MonRef, process, Pid, Reason}, State) ->
             %% peer reclaimed pages we still need — no retry can succeed, so
             %% the instance is flagged for a snapshot re-bootstrap instead.
             Kind =:= bootstrap andalso update_backoff(InstanceId, Reason),
+            Kind =:= bootstrap andalso
+                Reason =/= {bootstrap_catalogue_failed, busy} andalso
+                ets:delete(?REBOOTSTRAP_TAB, InstanceId),
             Kind =:= live andalso
                 maybe_flag_rebootstrap(InstanceId, Peer, Reason),
             telemetry:execute(
@@ -1006,28 +1015,8 @@ default_dispatch(InstanceId, Peers) ->
 %%   2. The bootstrap budget (`max_inflight_bootstraps`).
 %% Backoff is checked first because an instance in backoff should
 %% not count against the budget — other instances still get a slot.
-%% Returns `dispatched | skipped` so the re-bootstrap path can tell
-%% whether its pending flag was consumed this tick.
+%% Returns `dispatched | skipped`.
 maybe_dispatch_bootstrap(InstanceId, Peers) ->
-    %% Load gate first (cheapest, node-global): the snapshot ship is the
-    %% heaviest AAE operation and a `pre_bootstrap` instance serves no reads
-    %% yet, so deferring it for a busy tick costs nothing but convergence
-    %% latency. No fence exemption applies — a bootstrapping instance cannot
-    %% back the fence (it has no data to bump).
-    case load_yielding() of
-        true ->
-            telemetry:execute(
-                [bondy_oplog, sync_scheduler, bootstrap_load_deferred],
-                #{run_queue_ratio => current_load()},
-                #{instance_id => InstanceId}
-            ),
-            skipped;
-        false ->
-            maybe_dispatch_bootstrap_backoff_check(InstanceId, Peers)
-    end.
-
-%% @private
-maybe_dispatch_bootstrap_backoff_check(InstanceId, Peers) ->
     case backoff_remaining(InstanceId) of
         {Wait, FailCount} when Wait > 0 ->
             telemetry:execute(
@@ -1471,20 +1460,17 @@ owed_rebootstrap(InstanceId) ->
 %% The flagging peer is offered first, but any member's snapshot covers the
 %% reclaimed pages (reclamation requires all-member confirmation), so the rest
 %% of the peer list stays as fallback for the configured strategy. The pending
-%% flag is consumed only when a session actually dispatches.
+%% flag outlives the dispatch: the `'DOWN'` handler drops it when the session
+%% ends, unless the peer refused it as busy. Until then `rebootstrap_state/1`
+%% answers `inflight`, so nothing else is dispatched for the instance.
 maybe_dispatch_rebootstrap(InstanceId, Peer, Peers) ->
     Candidates =
         case lists:member(Peer, Peers) of
             true -> [Peer | lists:delete(Peer, Peers)];
             false -> Peers
         end,
-    case maybe_dispatch_bootstrap(InstanceId, Candidates) of
-        dispatched ->
-            true = ets:delete(?REBOOTSTRAP_TAB, InstanceId),
-            ok;
-        skipped ->
-            ok
-    end.
+    _ = maybe_dispatch_bootstrap(InstanceId, Candidates),
+    ok.
 
 %% @private
 %% Decides whether this tick dispatches a live sync for the instance, recording

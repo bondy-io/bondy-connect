@@ -78,6 +78,7 @@ here.
 -export([set_bootstrap_peer_strategy/1]).
 -export([max_inflight_bootstraps/0]).
 -export([set_max_inflight_bootstraps/1]).
+-export([max_served_bootstraps/0]).
 -export([bootstrap_retry_base_ms/0]).
 -export([set_bootstrap_retry_base_ms/1]).
 -export([bootstrap_retry_max_ms/0]).
@@ -397,6 +398,17 @@ dispatch (in-flight sessions drain naturally).
 set_max_inflight_bootstraps(N) when is_integer(N), N >= 0 ->
     application:set_env(?APP, max_inflight_bootstraps, N).
 
+-doc """
+Maximum bootstrap sessions this node serves to its peers at once (default
+`8`). A peer that asks for one more is refused and retries after its
+bootstrap backoff. `0` serves none, and so does a value that is not an
+integer. `max_inflight_bootstraps/0` is the asking side's limit.
+""".
+-spec max_served_bootstraps() -> non_neg_integer().
+
+max_served_bootstraps() ->
+    application:get_env(?APP, max_served_bootstraps, 8).
+
 -doc "Bootstrap retry backoff base in milliseconds (default `500`).".
 -spec bootstrap_retry_base_ms() -> non_neg_integer().
 
@@ -569,7 +581,7 @@ time from the node's real job. It is a soft, per-tick yield read from a smoothed
 node-load signal (`aae_load_run_queue_threshold/0`): in-flight sessions are never
 aborted and the deferred shards retry on the next quiet tick. Instances that back
 the authentication freshness fence are exempt (as they are from the cap), so the
-yield never affects auth availability.
+yield never affects auth availability. Bootstraps are not deferred.
 
 Off by default because the load signal is environment-sensitive and the cap plus
 the live throttle already keep AAE subordinate to routing; enable it where a

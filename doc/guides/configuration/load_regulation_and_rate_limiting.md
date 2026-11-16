@@ -276,8 +276,8 @@ convergence bound you need.
 
 `db.oplog.aae.load_adaptive` (off) handles the spike: while the smoothed load ratio
 sits at or above `db.oplog.aae.load_run_queue_threshold` (2.0), the scheduler skips
-bootstrap transfers and the live syncs of shards that do not back the fence
-for that tick. The scheduler does not stop sessions already running, and the
+the live syncs of shards that do not back the fence for that tick. It does
+not skip bootstrap transfers. The scheduler does not stop sessions already running, and the
 deferred shards are dispatched on the next tick below the threshold. The
 throttle therefore delays convergence. It is off by default because
 the concurrency cap and the live-sync backoff already keep anti-entropy
@@ -287,6 +287,12 @@ pressure.
 Both throttles, and the concurrency cap, exempt the shards that back the
 authentication freshness fence. Those shards start a sync on every tick, so
 throttling does not delay the certification the fence reads.
+
+Known limitation: every shard that a Bondy node starts backs the authentication fence.
+On a Bondy node `db.oplog.aae.live_sync` and `db.oplog.aae.load_adaptive`
+therefore have no effect, and `db.oplog.aae.max_concurrency` does not limit how
+many live syncs run; it only sets the size of the batch each session pulls.
+The page budget and the two bootstrap limits apply as described.
 
 The work anti-entropy triggers when a sync lands — session close, RBAC cache
 invalidation, routing summary updates — runs on its own pool, sized by
@@ -322,9 +328,10 @@ not overreact to one sample.
 | OAuth2 admission gate | latency of admitted grants; the node's memory limit | node monitor busy state; memory monitor high state | `503` + `retry-after` before any credential work | `load_regulation.oauth2.enabled` (`on`) | `cowboy_requests_total{status_class="5xx"}` · the `bondy_memory_high` alarm |
 | Flow-pool bound | memory and ordering on cluster ingress | a worker's queue vs its share of the budget | the message is shed (at-most-once delivery) | `load_regulation.router.flow_pool.capacity` (100,000) | `bondy_wamp_dropped_total{reason="shed"}` |
 | Anti-entropy concurrency cap | routing fairness | count of running sync sessions | further live syncs are skipped until a later tick; per-round batch = pages ÷ concurrency; fence-backing shards exempt; bootstrap transfers are counted separately | `db.oplog.aae.max_concurrency` (3) · `db.oplog.aae.bootstrap.max_concurrency` (4) | — |
+| Bootstrap serve limit | the node that serves snapshots to recovering nodes | count of bootstrap transfers it is serving | the next transfer is refused; the asking node retries after its backoff | `db.oplog.aae.bootstrap.serve.max_concurrency` (8) | `bondy_oplog_bootstrap_serve_refused_total` |
 | Anti-entropy page budget | peak memory | reconciliation pages in flight | batches shrink; the budget does not depend on dataset size | `db.oplog.aae.max_pages_in_flight` (2048) | — |
 | Live-sync backoff | steady-state background cost | whether the shard's data moved | poll interval backs off geometrically to `db.oplog.aae.live_sync.max` (5s), resets on change | `db.oplog.aae.live_sync` (`on`) | — |
-| Load-adaptive throttle | routing during a spike | the smoothed run-queue ratio | that tick's bootstraps and non-fence live syncs are skipped; running syncs continue | `db.oplog.aae.load_adaptive` (`off`) | `bondy_oplog_sync_scheduler_yielding` |
+| Load-adaptive throttle | routing during a spike | the smoothed run-queue ratio | that tick's non-fence live syncs are skipped (none on a Bondy node, see the known limitation above); bootstraps and running syncs continue | `db.oplog.aae.load_adaptive` (`off`) | `bondy_oplog_sync_scheduler_yielding` |
 | Rate limiting — five classes, three scopes | fair share per source IP / session / tenant | token buckets, consumed node → listener → realm | `429` / `ABORT` / `ERROR` / silent drop, per class — next section | `security.rate_limit.*` · `listeners.$name.rate_limit.*` · the realm `rate_limit` property | `bondy_rate_limited_total{class, scope}` |
 | Callee admission (`bondy_connect_sdk`) | the callee's handler pool | in-flight invocation count, plus an optional token bucket | backpressure `ERROR` instead of running the handler | `handler.max_concurrency` · `handler.rate` (client-side, not `bondy.conf`) | — |
 

@@ -16,6 +16,11 @@ down against `shutdown.grace_period`.
   grace period and then closes it.
 - In a cluster of two, when the stop returns the other node holds a count of
   0 for each of the 50 procedures the stopped node's client had registered.
+- In a cluster of two where each node has a client with 50 registrations,
+  stopping both nodes at the same time ends well before the grace period.
+- In a cluster of two where the other node's sync scheduler is suspended, so
+  it does not pull, the stop is still waiting after 3 s and ends well before
+  the grace period once the other node is halted.
 
 The clients connect to `ordering_probe_tls`, the `normal`-phase raw socket
 listener every `bondy_ct` peer starts.
@@ -36,6 +41,8 @@ timeout).
 -export([stop_ends_when_the_client_answers_goodbye/1]).
 -export([stop_waits_the_grace_period_for_an_open_connection/1]).
 -export([stop_retracts_registrations_on_peers/1]).
+-export([stop_of_two_nodes_at_once_does_not_wait/1]).
+-export([stop_does_not_wait_for_a_peer_that_went_down/1]).
 -export([do_create_open_realm/1]).
 -export([do_counts/2]).
 
@@ -58,7 +65,9 @@ all() ->
         stop_without_clients_does_not_wait,
         stop_ends_when_the_client_answers_goodbye,
         stop_waits_the_grace_period_for_an_open_connection,
-        stop_retracts_registrations_on_peers
+        stop_retracts_registrations_on_peers,
+        stop_of_two_nodes_at_once_does_not_wait,
+        stop_does_not_wait_for_a_peer_that_went_down
     ].
 
 init_per_suite(Config) ->
@@ -136,24 +145,86 @@ stop_retracts_registrations_on_peers(Config) ->
         ok = erpc:call(Peer, ?MODULE, do_create_open_realm, [?REALM]),
         ok = ?H:wait_realm(Node, ?REALM),
         NodeStr = erpc:call(Node, bondy_config, nodestring, []),
-        Procs = [
-            <<"com.bondy.graceful_stop.p", (integer_to_binary(I))/binary>>
-         || I <- lists:seq(1, 50)
-        ],
-        Port = port(Node),
-        Parent = self(),
-        {Client, Ref} = spawn_monitor(
-            fun() -> client(Parent, Port, Procs, 0) end
-        ),
-        ok = from_client(Client, Ref, welcome),
-        ok = ?H:wait_until(
-            fun() -> counts(Peer, Procs, NodeStr) =:= #{1 => 50} end, 60000
-        ),
-        ct:pal("before stop ~p", [counts(Peer, Procs, NodeStr)]),
+        ok = register_procs(Node, Peer),
         _ = stop(S),
-        After = counts(Peer, Procs, NodeStr),
-        ct:pal("after stop ~p", [After]),
-        ?assertEqual(#{0 => 50}, After)
+        ?assertEqual(#{0 => 50}, counts(Peer, procs(), NodeStr))
+    after
+        bondy_ct:stop_cluster(Nodes)
+    end.
+
+stop_of_two_nodes_at_once_does_not_wait(Config) ->
+    Extra = [{[bondy_router, shutdown_grace_period], ?LONG_GRACE_SECS}],
+    Nodes = bondy_ct:start_cluster(
+        [
+            {bondy_gstop6, [{[partisan, peer_port], 18243} | Extra]},
+            {bondy_gstop7, [{[partisan, peer_port], 18244} | Extra]}
+        ],
+        Config
+    ),
+    [{_, A, _}, {_, B, _}] = Nodes,
+    try
+        _ = [ok = ?H:push_module(N, ?MODULE) || N <- [A, B]],
+        ok = erpc:call(A, ?MODULE, do_create_open_realm, [?REALM]),
+        ok = ?H:wait_realm(B, ?REALM),
+        ok = register_procs(A, B),
+        ok = register_procs(B, A),
+        Parent = self(),
+        Stops = [
+            spawn_monitor(fun() -> Parent ! {self(), stop(S)} end)
+         || S <- Nodes
+        ],
+        lists:foreach(
+            fun({Pid, Ref}) ->
+                receive
+                    {Pid, Elapsed} ->
+                        ?assert(
+                            Elapsed < timer:seconds(?LONG_GRACE_SECS) div 2,
+                            Elapsed
+                        );
+                    {'DOWN', Ref, process, Pid, Reason} ->
+                        ct:fail({stop_exited, Reason})
+                end
+            end,
+            Stops
+        )
+    after
+        bondy_ct:stop_cluster(Nodes)
+    end.
+
+stop_does_not_wait_for_a_peer_that_went_down(Config) ->
+    Extra = [{[bondy_router, shutdown_grace_period], ?LONG_GRACE_SECS}],
+    Nodes = bondy_ct:start_cluster(
+        [
+            {bondy_gstop8, [{[partisan, peer_port], 18245} | Extra]},
+            {bondy_gstop9, [{[partisan, peer_port], 18246} | Extra]}
+        ],
+        Config
+    ),
+    [{_, Peer, _} = PeerS, {_, Node, _} = S] = Nodes,
+    try
+        _ = [ok = ?H:push_module(N, ?MODULE) || N <- [Peer, Node]],
+        ok = erpc:call(Peer, ?MODULE, do_create_open_realm, [?REALM]),
+        ok = ?H:wait_realm(Node, ?REALM),
+        ok = register_procs(Node, Peer),
+        ok = erpc:call(Peer, sys, suspend, [bondy_oplog_sync_scheduler]),
+        Parent = self(),
+        {Pid, Ref} = spawn_monitor(fun() -> Parent ! {self(), stop(S)} end),
+        receive
+            {Pid, Early} -> ct:fail({stop_ended_with_the_peer_up, Early});
+            {'DOWN', Ref, process, Pid, Reason0} -> ct:fail({stop, Reason0})
+        after 3000 -> ok
+        end,
+        ok = bondy_ct:stop_node(PeerS, halt),
+        receive
+            {Pid, Elapsed} ->
+                ?assert(
+                    Elapsed < timer:seconds(?LONG_GRACE_SECS) div 2, Elapsed
+                );
+            {'DOWN', Ref, process, Pid, Reason} ->
+                ct:fail({stop, Reason})
+        after timer:seconds(2 * ?LONG_GRACE_SECS) ->
+            ct:fail(stop_did_not_return)
+        end
     after
         bondy_ct:stop_cluster(Nodes)
     end.
@@ -186,6 +257,26 @@ connect(Port) ->
         Port,
         [binary, {active, false}, {verify, verify_none}],
         5000
+    ).
+
+procs() ->
+    [
+        <<"com.bondy.graceful_stop.p", (integer_to_binary(I))/binary>>
+     || I <- lists:seq(1, 50)
+    ].
+
+%% Opens a client session on `Node` that registers `procs()` and returns when
+%% `Peer` holds a count of 1 for each of them.
+register_procs(Node, Peer) ->
+    NodeStr = erpc:call(Node, bondy_config, nodestring, []),
+    Port = port(Node),
+    Parent = self(),
+    {Client, Ref} = spawn_monitor(
+        fun() -> client(Parent, Port, procs(), 0) end
+    ),
+    ok = from_client(Client, Ref, welcome),
+    ?H:wait_until(
+        fun() -> counts(Peer, procs(), NodeStr) =:= #{1 => 50} end, 60000
     ).
 
 %% How many of `Procs` have each count in the routing cell `Owner` wrote, as
