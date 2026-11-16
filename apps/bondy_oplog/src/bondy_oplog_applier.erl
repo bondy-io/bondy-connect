@@ -419,8 +419,6 @@ TCSB-grade causal stability (Baquero, Almeida & Shoker, arXiv:1710.04469
 -export([stage_cells/3]).
 -export([commit_stage/4]).
 -export([drop_stage/2]).
-%% Exposed for unit testing the bootstrap-announcement conditions without an
-%% applier, a projection or a dispatcher.
 -export([cell_context/3]).
 %% State-free drain leaves reused verbatim by the ephemeral fused-writer
 %% mode in `bondy_oplog_instance`, so the fused instance runs an identical

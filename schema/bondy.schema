@@ -78,15 +78,17 @@
 
 %% -----------------------------------------------------------------------------
 %% @doc Maximum number of AAE live sync sessions allowed to run concurrently on
-%% this node. Bootstraps are not limited by it; they have their own budget,
-%% `db.oplog.aae.bootstrap.max_concurrency`. AAE is background work subordinate to routing — this cap keeps it from
-%% saturating the node. It governs SPEED and FAIRNESS, never the memory ceiling:
-%% the per-round page batch is `db.oplog.aae.max_pages_in_flight` divided by this
-%% value, so raising concurrency shrinks each session's batch and the node-wide
-%% page budget stays fixed. More concurrency means more peers/shards make
-%% progress at once (no shard starves behind a single serial sync), each running
-%% slower — NOT more RAM. `1` serialises AAE; `3` is a sane fairness default.
-%% Only relevant when `db.oplog.aae` is on.
+%% this node. Two kinds of session are not limited by it: bootstraps, which
+%% have their own budget (`db.oplog.aae.bootstrap.max_concurrency`), and the
+%% live sessions of the shards that back the authentication freshness fence,
+%% which run on every tick. AAE is background work subordinate to routing —
+%% this cap keeps it from saturating the node. It governs SPEED and FAIRNESS:
+%% the per-round page batch of a session is
+%% `db.oplog.aae.max_pages_in_flight` divided by this value, so raising
+%% concurrency shrinks each session's batch. More concurrency means more
+%% peers/shards make progress at once (no shard starves behind a single serial
+%% sync), each running slower. `1` serialises the capped sessions; `3` is a
+%% sane fairness default. Only relevant when `db.oplog.aae` is on.
 %% @end
 %% -----------------------------------------------------------------------------
 {mapping, "db.oplog.aae.max_concurrency", "bondy_oplog.aae_max_concurrency", [
@@ -112,13 +114,14 @@
 ]}.
 
 %% -----------------------------------------------------------------------------
-%% @doc Node-wide budget, in MST pages, for AAE reconciliation in flight at any
-%% instant. This is the lever that bounds AAE's peak memory: a sync session
-%% pulls missing pages in bounded rounds of
-%% `this / db.oplog.aae.max_concurrency` pages, so total in-flight pages stay
-%% ≈ this budget regardless of dataset size or concurrency. Larger = faster
-%% sync, higher peak; smaller = gentler on RAM, slower. Only relevant when
-%% `db.oplog.aae` is on.
+%% @doc Budget, in MST pages, for AAE reconciliation in flight. This is the
+%% lever that bounds AAE's peak memory: a sync session pulls missing pages in
+%% bounded rounds of `this / db.oplog.aae.max_concurrency` pages, whatever the
+%% dataset size. The sessions limited by `db.oplog.aae.max_concurrency`
+%% therefore hold about this many pages between them. A session that setting
+%% does not limit (see there) can add one more round of that size.
+%% Larger = faster sync, higher peak; smaller = gentler on RAM, slower. Only
+%% relevant when `db.oplog.aae` is on.
 %% @end
 %% -----------------------------------------------------------------------------
 {mapping, "db.oplog.aae.max_pages_in_flight", "bondy_oplog.aae_max_pages_in_flight", [
@@ -1121,8 +1124,10 @@ end}.
 %% -----------------------------------------------------------------------------
 %% @doc The longest time a router that is shutting down waits for its
 %% clients to close their connections. The router stops accepting
-%% connections, sends GOODBYE to every session and goes on as soon as the
-%% last client connection has closed.
+%% connections, sends GOODBYE to every session and waits until the last
+%% client connection has closed. In a cluster it then waits, within the same
+%% period, until the nodes it is connected to hold the removal of its
+%% registrations and subscriptions.
 %% @end
 %% -----------------------------------------------------------------------------
 {mapping, "shutdown.grace_period", "bondy_router.shutdown_grace_period", [

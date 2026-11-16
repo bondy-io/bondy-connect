@@ -6,14 +6,16 @@
 -module(bondy_graceful_stop_SUITE).
 
 -moduledoc """
-Stops a standalone router with `init:stop/0` and measures how long the node
-takes to go down against `shutdown.grace_period`.
+Stops a router with `init:stop/0` and measures how long the node takes to go
+down against `shutdown.grace_period`.
 
 - With no client connection the stop does not wait for the grace period.
-- With a client that answers the router's GOODBYE the stop ends when that
-  client's connection closes.
+- With a client that answers the router's GOODBYE after 3 s, the stop lasts
+  at least those 3 s and ends well before the grace period.
 - With a client connection that stays open the stop waits for the whole
   grace period and then closes it.
+- In a cluster of two, when the stop returns the other node holds a count of
+  0 for each of the 50 procedures the stopped node's client had registered.
 
 The clients connect to `ordering_probe_tls`, the `normal`-phase raw socket
 listener every `bondy_ct` peer starts.
@@ -33,7 +35,9 @@ timeout).
 -export([stop_without_clients_does_not_wait/1]).
 -export([stop_ends_when_the_client_answers_goodbye/1]).
 -export([stop_waits_the_grace_period_for_an_open_connection/1]).
+-export([stop_retracts_registrations_on_peers/1]).
 -export([do_create_open_realm/1]).
+-export([do_counts/2]).
 
 -define(H, bondy_aae_cluster_SUITE).
 -define(REALM, ~"com.bondy.graceful_stop").
@@ -42,6 +46,10 @@ timeout).
 %% of it shows the grace period was not waited for.
 -define(LONG_GRACE_SECS, 40).
 -define(SHORT_GRACE_SECS, 8).
+%% How long the client of `stop_ends_when_the_client_answers_goodbye` holds
+%% its answer, in milliseconds: under the 5 s after which the router closes a
+%% session that does not answer.
+-define(ANSWER_AFTER, 3000).
 
 suite() -> [{timetrap, {minutes, 5}}].
 
@@ -49,7 +57,8 @@ all() ->
     [
         stop_without_clients_does_not_wait,
         stop_ends_when_the_client_answers_goodbye,
-        stop_waits_the_grace_period_for_an_open_connection
+        stop_waits_the_grace_period_for_an_open_connection,
+        stop_retracts_registrations_on_peers
     ].
 
 init_per_suite(Config) ->
@@ -74,7 +83,9 @@ stop_ends_when_the_client_answers_goodbye(Config) ->
     ok = erpc:call(Node, ?MODULE, do_create_open_realm, [?REALM]),
     Port = port(Node),
     Parent = self(),
-    {Client, Ref} = spawn_monitor(fun() -> client(Parent, Port) end),
+    {Client, Ref} = spawn_monitor(fun() ->
+        client(Parent, Port, [], ?ANSWER_AFTER)
+    end),
     ok = from_client(Client, Ref, welcome),
 
     Elapsed = stop(S),
@@ -86,6 +97,7 @@ stop_ends_when_the_client_answers_goodbye(Config) ->
         Ref,
         {goodbye, ~"wamp.close.system_shutdown", {error, closed}}
     ),
+    ?assert(Elapsed >= ?ANSWER_AFTER, Elapsed),
     ?assert(Elapsed < timer:seconds(?LONG_GRACE_SECS) div 2, Elapsed).
 
 stop_waits_the_grace_period_for_an_open_connection(Config) ->
@@ -108,6 +120,43 @@ stop_waits_the_grace_period_for_an_open_connection(Config) ->
 
     ?assert(Elapsed >= timer:seconds(?SHORT_GRACE_SECS), Elapsed),
     ?assertEqual({error, closed}, ssl:recv(Sock, 0, 5000)).
+
+stop_retracts_registrations_on_peers(Config) ->
+    Extra = [{[bondy_router, shutdown_grace_period], ?LONG_GRACE_SECS}],
+    Nodes = bondy_ct:start_cluster(
+        [
+            {bondy_gstop4, [{[partisan, peer_port], 18241} | Extra]},
+            {bondy_gstop5, [{[partisan, peer_port], 18242} | Extra]}
+        ],
+        Config
+    ),
+    [{_, Peer, _}, {_, Node, _} = S] = Nodes,
+    try
+        _ = [ok = ?H:push_module(N, ?MODULE) || N <- [Peer, Node]],
+        ok = erpc:call(Peer, ?MODULE, do_create_open_realm, [?REALM]),
+        ok = ?H:wait_realm(Node, ?REALM),
+        NodeStr = erpc:call(Node, bondy_config, nodestring, []),
+        Procs = [
+            <<"com.bondy.graceful_stop.p", (integer_to_binary(I))/binary>>
+         || I <- lists:seq(1, 50)
+        ],
+        Port = port(Node),
+        Parent = self(),
+        {Client, Ref} = spawn_monitor(
+            fun() -> client(Parent, Port, Procs, 0) end
+        ),
+        ok = from_client(Client, Ref, welcome),
+        ok = ?H:wait_until(
+            fun() -> counts(Peer, Procs, NodeStr) =:= #{1 => 50} end, 60000
+        ),
+        ct:pal("before stop ~p", [counts(Peer, Procs, NodeStr)]),
+        _ = stop(S),
+        After = counts(Peer, Procs, NodeStr),
+        ct:pal("after stop ~p", [After]),
+        ?assertEqual(#{0 => 50}, After)
+    after
+        bondy_ct:stop_cluster(Nodes)
+    end.
 
 %% =============================================================================
 %% PRIVATE
@@ -139,6 +188,11 @@ connect(Port) ->
         5000
     ).
 
+%% How many of `Procs` have each count in the routing cell `Owner` wrote, as
+%% `Peer` holds it. `missing` counts the cells `Peer` does not hold.
+counts(Peer, Procs, Owner) ->
+    erpc:call(Peer, ?MODULE, do_counts, [Procs, Owner]).
+
 from_client(Client, Ref, Expected) ->
     receive
         {Client, Expected} ->
@@ -151,17 +205,26 @@ from_client(Client, Ref, Expected) ->
         ct:fail({no_message_from_client, Expected})
     end.
 
-%% A raw socket WAMP client (JSON): opens a session, reports `welcome`, waits
-%% for the router's GOODBYE, answers it and reports the reason it was given
-%% and what the next read returned.
-client(Parent, Port) ->
+%% A raw socket WAMP client (JSON): opens a session, registers `Procs`,
+%% reports `welcome`, waits for the router's GOODBYE, answers it after
+%% `AnswerAfter` milliseconds and reports the reason it was given and what the
+%% next read returned.
+client(Parent, Port, Procs, AnswerAfter) ->
     {ok, Sock} = connect(Port),
     ok = ssl:send(Sock, <<16#7F, 15:4, 1:4, 0:16>>),
     {ok, <<16#7F, _:4, 1:4, 0:16>>} = ssl:recv(Sock, 4, 5000),
-    ok = send_msg(Sock, [1, ?REALM, #{~"roles" => #{~"subscriber" => #{}}}]),
+    ok = send_msg(Sock, [1, ?REALM, #{~"roles" => #{~"callee" => #{}}}]),
     [2 | _] = recv_msg(Sock),
+    lists:foreach(
+        fun({I, Proc}) ->
+            ok = send_msg(Sock, [64, I, #{}, Proc]),
+            [65, I, _] = recv_msg(Sock)
+        end,
+        lists:enumerate(Procs)
+    ),
     Parent ! {self(), welcome},
     [6, _, Reason] = recv_msg(Sock),
+    ok = timer:sleep(AnswerAfter),
     ok = send_msg(Sock, [6, #{}, ~"wamp.close.goodbye_and_out"]),
     Parent ! {self(), {goodbye, Reason, ssl:recv(Sock, 0, 30000)}}.
 
@@ -197,3 +260,19 @@ recv_payload(Sock, Len) ->
 do_create_open_realm(Uri) ->
     Realm = bondy_realm:create(Uri),
     bondy_realm:disable_security(Realm).
+
+do_counts(Procs, Owner) ->
+    Table = bondy_namespace_catalog:table(bondy_rib_registrations),
+    lists:foldl(
+        fun(Proc, Acc) ->
+            Key = term_to_binary({?REALM, ~"exact", Proc, Owner}),
+            Count =
+                case bondy_db:read(Table, ?REALM, Key) of
+                    {ok, {#{count := C}, _Hlc}} -> C;
+                    {error, _} -> missing
+                end,
+            maps:update_with(Count, fun(N) -> N + 1 end, 1, Acc)
+        end,
+        #{},
+        Procs
+    ).

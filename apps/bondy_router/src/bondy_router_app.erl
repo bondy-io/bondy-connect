@@ -193,9 +193,10 @@ prep_stop(_State) ->
         description => "Waiting for the client connections to close",
         grace_period_secs => Secs
     }),
+    Deadline = erlang:monotonic_time(millisecond) + timer:seconds(Secs),
     case bondy_listener_manager:await_closed(normal, timer:seconds(Secs)) of
         ok ->
-            ok;
+            await_retraction(Deadline);
         {timeout, Open} ->
             ?LOG_NOTICE(#{
                 description =>
@@ -640,6 +641,34 @@ maybe_setup_oplog_replication() ->
             ok;
         false ->
             ok
+    end.
+
+%% A connection removes its session's registrations and subscriptions as it
+%% closes; the routing cells that tell the other nodes are written
+%% asynchronously and reach them by anti-entropy. Waits, for what is left of
+%% the grace period, until the connected members hold them, so that a node
+%% that stops with no client leaves no routing entry of its own on its peers
+%% (`bondy_graceful_stop_SUITE:stop_retracts_registrations_on_peers`).
+await_retraction(Deadline) ->
+    Peers =
+        case bondy_cluster:enabled() of
+            true -> bondy_oplog_peer_source_partisan:connected();
+            false -> []
+        end,
+    Left = max(0, Deadline - erlang:monotonic_time(millisecond)),
+    case
+        bondy_oplog:await_replicated(
+            bondy_namespace_catalog:registry_db_name(), Peers, Left
+        )
+    of
+        ok ->
+            ok;
+        timeout ->
+            ?LOG_NOTICE(#{
+                description =>
+                    "The grace period ended before every connected node "
+                    "confirmed this node's routing table changes"
+            })
     end.
 
 suspend_listeners() ->

@@ -261,7 +261,8 @@ session pulls at most `max_pages_in_flight / max_concurrency` pages per round
 (integer division, at least `1`). Raising `db.oplog.aae.max_concurrency` therefore
 shrinks each session's batch and does not raise the budget. Sessions of the
 shards that back the authentication fence bypass the concurrency cap, so each
-of them adds one batch above the budget.
+of them adds one batch above the budget. A bootstrap transfer is not limited
+by the cap either.
 
 ### `db.oplog.aae.load_adaptive` (`bondy_oplog.aae_load_adaptive`)
 

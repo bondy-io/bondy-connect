@@ -41,17 +41,23 @@ connectivity are both re-read every call, so peers that join, leave or
 reconnect are picked up on the next round without any explicit refresh.
 """.
 
+-export([connected/0]).
 -export([peers_for/2]).
 
 -spec peers_for(instance_id(), map()) -> [peer_id()].
 
 peers_for(InstanceId, Opts) when is_map(Opts) ->
-    Pool = [
+    Count = maps:get(count, Opts, 3),
+    bondy_oplog_peer_source_sample:peers_for(
+        InstanceId, #{pool => connected(), count => Count}
+    ).
+
+-doc "The cluster members this node is connected to, without this node.".
+-spec connected() -> [peer_id()].
+
+connected() ->
+    [
         Peer
      || Peer <- bondy_cluster:members() -- [partisan:node()],
         partisan_peer_connections:is_connected(Peer)
-    ],
-    Count = maps:get(count, Opts, 3),
-    bondy_oplog_peer_source_sample:peers_for(
-        InstanceId, #{pool => Pool, count => Count}
-    ).
+    ].
