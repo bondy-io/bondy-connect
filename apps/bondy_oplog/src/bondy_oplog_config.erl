@@ -378,8 +378,12 @@ set_bootstrap_peer_strategy(S) when
 ->
     application:set_env(?APP, bootstrap_peer_strategy, S).
 
--doc "Maximum concurrent bootstrap sessions in flight (default `4`).".
--spec max_inflight_bootstraps() -> pos_integer().
+-doc """
+Maximum concurrent bootstrap sessions in flight (default `4`). This is the
+whole admission budget for bootstraps: `aae_max_concurrency/0` does not limit
+them. `0` quiesces new bootstrap dispatch.
+""".
+-spec max_inflight_bootstraps() -> non_neg_integer().
 
 max_inflight_bootstraps() ->
     application:get_env(?APP, max_inflight_bootstraps, 4).
@@ -449,8 +453,9 @@ sync_session_opts() ->
     application:get_env(?APP, sync_session_opts, #{}).
 
 -doc """
-Maximum number of AAE sync sessions allowed to run concurrently on this node
-(default `3`).
+Maximum number of AAE live sync sessions allowed to run concurrently on this
+node (default `3`). Bootstraps are admitted against `max_inflight_bootstraps/0`
+instead.
 
 AAE is background work subordinate to routing — this cap keeps it from
 saturating the node. It governs *speed and fairness*, never the memory ceiling:

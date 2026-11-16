@@ -77,8 +77,9 @@
 ]}.
 
 %% -----------------------------------------------------------------------------
-%% @doc Maximum number of AAE sync sessions allowed to run concurrently on this
-%% node. AAE is background work subordinate to routing — this cap keeps it from
+%% @doc Maximum number of AAE live sync sessions allowed to run concurrently on
+%% this node. Bootstraps are not limited by it; they have their own budget,
+%% `db.oplog.aae.bootstrap.max_concurrency`. AAE is background work subordinate to routing — this cap keeps it from
 %% saturating the node. It governs SPEED and FAIRNESS, never the memory ceiling:
 %% the per-round page batch is `db.oplog.aae.max_pages_in_flight` divided by this
 %% value, so raising concurrency shrinks each session's batch and the node-wide
@@ -91,6 +92,23 @@
 {mapping, "db.oplog.aae.max_concurrency", "bondy_oplog.aae_max_concurrency", [
   {datatype, integer},
   {default, 3}
+]}.
+
+%% -----------------------------------------------------------------------------
+%% @doc Maximum number of bootstrap sessions allowed to run concurrently on this
+%% node. A bootstrap is the snapshot transfer that brings a shard which cannot
+%% serve yet (a new or restarted node, or a shard that fell behind what its
+%% peers still hold) to a serving state. This budget is independent of
+%% `db.oplog.aae.max_concurrency`, so live syncs never delay a recovery. Larger
+%% = a recovering node catches up sooner, at the cost of more snapshot work on
+%% the peers that serve it. `0` stops new bootstraps. Only relevant when
+%% `db.oplog.aae` is on.
+%% @end
+%% -----------------------------------------------------------------------------
+{mapping, "db.oplog.aae.bootstrap.max_concurrency", "bondy_oplog.max_inflight_bootstraps", [
+  {datatype, integer},
+  {default, 4},
+  {validators, ["non_neg_integer"]}
 ]}.
 
 %% -----------------------------------------------------------------------------

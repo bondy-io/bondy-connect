@@ -236,9 +236,21 @@ a quiet shard's peers.
 
 Integer, default `3`.
 
-The number of sync sessions that can run at once on this node. A shard that
-backs the authentication fence starts its sessions even when the cap is
-reached.
+The number of live sync sessions that can run at once on this node. A shard
+that backs the authentication fence starts its sessions even when the cap is
+reached. Bootstrap transfers are not limited by this option; see
+`db.oplog.aae.bootstrap.max_concurrency`.
+
+### `db.oplog.aae.bootstrap.max_concurrency` (`bondy_oplog.max_inflight_bootstraps`)
+
+Integer, default `4`.
+
+The number of bootstrap transfers that can run at once on this node. A
+bootstrap is the snapshot transfer that brings a shard to a serving state on a
+new or restarted node, or on a node that fell behind what its peers still
+hold. The budget is separate from `db.oplog.aae.max_concurrency`, so live syncs
+do not delay a recovery. A larger value shortens recovery and puts more
+snapshot work on the peers that serve it. `0` stops new bootstrap transfers.
 
 ### `db.oplog.aae.max_pages_in_flight` (`bondy_oplog.aae_max_pages_in_flight`)
 

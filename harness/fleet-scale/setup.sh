@@ -30,6 +30,9 @@ echo "nofile after (root):  soft=$(ulimit -Sn) hard=$(ulimit -Hn)"
 # `kill_timeout` on shutdown) and inherits the rlimit just raised above --
 # su instead forks a child and lingers as a wrapper, which both loses PID 1
 # and is not guaranteed to forward signals cleanly.
+# The volume mounts root-owned.
+chown -R bondy:bondy /bondy/data
+
 cd /bondy
 exec setpriv --reuid=bondy --regid=bondy --clear-groups --inh-caps=-all \
     bin/bondy-connect foreground

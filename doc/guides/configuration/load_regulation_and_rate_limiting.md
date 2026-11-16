@@ -247,8 +247,10 @@ Anti-entropy reconciles data between nodes. It is necessary, and it is never
 more important than routing. Three mechanisms keep it in its place, and they
 bound different things.
 
-**Concurrency** — `db.oplog.aae.max_concurrency` (3) caps how many sync sessions run
-at once. This governs speed and fairness, not memory: the per-round page batch
+**Concurrency** — `db.oplog.aae.max_concurrency` (3) caps how many live sync sessions
+run at once. Bootstrap transfers have their own budget,
+`db.oplog.aae.bootstrap.max_concurrency` (4), so a recovering shard never waits
+behind live syncs. This governs speed and fairness, not memory: the per-round page batch
 is `db.oplog.aae.max_pages_in_flight` divided by this value, so raising concurrency
 shrinks each session's batch and leaves the node-wide page budget unchanged.
 More concurrency means more shards make progress at once, each more slowly, so
@@ -319,7 +321,7 @@ not overreact to one sample.
 | `HELLO` admission gate | latency of admitted sessions; the node's memory limit | node monitor busy state; memory monitor high state | immediate retryable `ABORT` (`wamp.error.unavailable`); established sessions unaffected | `load_regulation.hello.enabled` (`on`) | `bondy_wamp_dropped_total{reason="admission"}` · the `bondy_memory_high` alarm |
 | OAuth2 admission gate | latency of admitted grants; the node's memory limit | node monitor busy state; memory monitor high state | `503` + `retry-after` before any credential work | `load_regulation.oauth2.enabled` (`on`) | `cowboy_requests_total{status_class="5xx"}` · the `bondy_memory_high` alarm |
 | Flow-pool bound | memory and ordering on cluster ingress | a worker's queue vs its share of the budget | the message is shed (at-most-once delivery) | `load_regulation.router.flow_pool.capacity` (100,000) | `bondy_wamp_dropped_total{reason="shed"}` |
-| Anti-entropy concurrency cap | routing fairness | count of running sync sessions | further syncs are skipped until a later tick; per-round batch = pages ÷ concurrency; fence-backing shards exempt | `db.oplog.aae.max_concurrency` (3) | — |
+| Anti-entropy concurrency cap | routing fairness | count of running sync sessions | further live syncs are skipped until a later tick; per-round batch = pages ÷ concurrency; fence-backing shards exempt; bootstrap transfers are counted separately | `db.oplog.aae.max_concurrency` (3) · `db.oplog.aae.bootstrap.max_concurrency` (4) | — |
 | Anti-entropy page budget | peak memory | reconciliation pages in flight | batches shrink; the budget does not depend on dataset size | `db.oplog.aae.max_pages_in_flight` (2048) | — |
 | Live-sync backoff | steady-state background cost | whether the shard's data moved | poll interval backs off geometrically to `db.oplog.aae.live_sync.max` (5s), resets on change | `db.oplog.aae.live_sync` (`on`) | — |
 | Load-adaptive throttle | routing during a spike | the smoothed run-queue ratio | that tick's bootstraps and non-fence live syncs are skipped; running syncs continue | `db.oplog.aae.load_adaptive` (`off`) | `bondy_oplog_sync_scheduler_yielding` |
