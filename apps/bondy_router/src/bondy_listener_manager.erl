@@ -49,6 +49,7 @@ a configured inventory, so it cannot be redefined, disabled or removed.
 
 -export_type([phase/0]).
 
+-export([await_closed/2]).
 -export([connections/0]).
 -export([connections/1]).
 -export([http_listeners/0]).
@@ -226,6 +227,26 @@ socket.
 resume(Phase) ->
     _ = [bondy_listener:resume(L) || L <- in_phase(Phase)],
     ok.
+
+-doc """
+Waits until every connection the listeners in `Phase` hold at the time of the
+call has closed, for at most `Timeout` milliseconds. Returns `ok` when they
+all closed and `{timeout, N}` when `N` of them were still open.
+
+A connection accepted after the call is not waited for, so the caller
+suspends the phase first (`suspend/1`).
+""".
+-spec await_closed(phase(), Timeout :: non_neg_integer()) ->
+    ok | {timeout, pos_integer()}.
+
+await_closed(Phase, Timeout) ->
+    Deadline = erlang:monotonic_time(millisecond) + Timeout,
+    Refs =
+        #{
+            erlang:monitor(process, Pid) => Pid
+         || L <- in_phase(Phase), Pid <- bondy_listener:connections(L)
+        },
+    await_down(Refs, Deadline).
 
 -spec listeners() -> [bondy_listener_config:t()].
 
@@ -466,6 +487,22 @@ in_phase(all) ->
     listeners();
 in_phase(Phase) ->
     [L || #{start_phase := P} = L <- listeners(), P =:= Phase].
+
+%% @private
+await_down(Refs, _Deadline) when map_size(Refs) =:= 0 ->
+    ok;
+await_down(Refs, Deadline) ->
+    Left = max(0, Deadline - erlang:monotonic_time(millisecond)),
+    receive
+        {'DOWN', Ref, process, _Pid, _Reason} when is_map_key(Ref, Refs) ->
+            await_down(maps:remove(Ref, Refs), Deadline)
+    after Left ->
+        ok = maps:foreach(
+            fun(Ref, _Pid) -> true = erlang:demonitor(Ref, [flush]) end,
+            Refs
+        ),
+        {timeout, map_size(Refs)}
+    end.
 
 %% @private
 fold_until_error(_Fun, []) ->

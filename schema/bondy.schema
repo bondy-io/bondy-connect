@@ -1119,8 +1119,10 @@ end}.
 
 
 %% -----------------------------------------------------------------------------
-%% @doc The period in seconds that Bondy will waith for clients to gracefully
-%% terminate their connections when the router is shutting down.
+%% @doc The longest time a router that is shutting down waits for its
+%% clients to close their connections. The router stops accepting
+%% connections, sends GOODBYE to every session and goes on as soon as the
+%% last client connection has closed.
 %% @end
 %% -----------------------------------------------------------------------------
 {mapping, "shutdown.grace_period", "bondy_router.shutdown_grace_period", [

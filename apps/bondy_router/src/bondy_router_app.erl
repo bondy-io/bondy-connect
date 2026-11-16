@@ -186,13 +186,23 @@ prep_stop(_State) ->
     }),
     ok = bondy_router:pre_stop(),
 
-    %% We sleep for a while to allow all sessions to terminate gracefully
+    %% The listeners accept nothing new, so the wait ends when the last
+    %% client connection closes, and at the grace period at the latest.
     Secs = bondy_config:get(shutdown_grace_period, 5),
     ?LOG_NOTICE(#{
-        description => "Awaiting for client sessions to gracefully terminate",
-        timer_secs => Secs
+        description => "Waiting for the client connections to close",
+        grace_period_secs => Secs
     }),
-    ok = timer:sleep(timer:seconds(Secs)),
+    case bondy_listener_manager:await_closed(normal, timer:seconds(Secs)) of
+        ok ->
+            ok;
+        {timeout, Open} ->
+            ?LOG_NOTICE(#{
+                description =>
+                    "The grace period ended with client connections open",
+                connections => Open
+            })
+    end,
 
     %% We remove all session and their registrations and subscriptions, also
     %% broadcasting those to the other nodes.
@@ -634,8 +644,8 @@ maybe_setup_oplog_replication() ->
 
 suspend_listeners() ->
     %% The NORMAL phase only. `early' carries `/ping', `/ready' and
-    %% `/metrics', and this runs at the START of a drain that then sleeps for
-    %% the grace period: suspending those paths would make an orchestrator
+    %% `/metrics', and this runs at the START of a drain that can last the
+    %% grace period: suspending those paths would make an orchestrator
     %% read the draining node as dead and hard-kill it. `stop/1' takes them
     %% down once the drain is over. Existing connections are unaffected.
     ?LOG_NOTICE(#{

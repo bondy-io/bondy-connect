@@ -45,6 +45,7 @@
 -export([partial_proxy_protocol_reaches_the_http_consumer/1]).
 -export([partial_proxy_protocol_survives_a_real_connection/1]).
 -export([drain_spares_the_early_phase/1]).
+-export([await_closed_ends_with_the_last_connection/1]).
 -export([virtual_hosts_are_routed_independently/1]).
 -export([max_cookies_is_enforced_per_listener/1]).
 
@@ -93,6 +94,7 @@ all() ->
         partial_proxy_protocol_reaches_the_http_consumer,
         partial_proxy_protocol_survives_a_real_connection,
         drain_spares_the_early_phase,
+        await_closed_ends_with_the_last_connection,
         virtual_hosts_are_routed_independently,
         max_cookies_is_enforced_per_listener
     ].
@@ -1413,7 +1415,7 @@ partial_proxy_protocol_survives_a_real_connection(_Config) ->
     ok = bondy_listener:stop(L).
 
 drain_spares_the_early_phase(_Config) ->
-    %% `bondy_router_app:prep_stop/1' suspends, then SLEEPS the whole grace period.
+    %% `bondy_router_app:prep_stop/1' suspends, then waits up to the grace period.
     %% `/ping', `/ready' and `/metrics' answer on an `early' listener, so a
     %% drain that suspended every phase would make an orchestrator read the
     %% draining node as dead and hard-kill it — the grace period inverted.
@@ -1470,6 +1472,67 @@ drain_spares_the_early_phase(_Config) ->
         {error, econnrefused},
         gen_tcp:connect({127, 0, 0, 1}, EarlyPort, [binary], 1000)
     ).
+
+await_closed_ends_with_the_last_connection(_Config) ->
+    %% `bondy_router_app:prep_stop/1' waits on this after suspending `normal'.
+    %% Four paths: nothing to wait for; connections that stay open (the
+    %% timeout, and no monitor message left behind); the last connection
+    %% closing during the wait; and an `early' connection, open throughout,
+    %% which must never be waited for.
+    ok = set_listener_env(ct_await_early),
+    ok = set_listener_env(ct_await_normal),
+    ok = bondy_config:set(listeners, [
+        {ct_await_early, #{
+            transport => tcp,
+            protocol => wamp_rawsocket,
+            port => 0,
+            start_phase => early
+        }},
+        {ct_await_normal, #{
+            transport => tcp, protocol => wamp_rawsocket, port => 0
+        }}
+    ]),
+    ok = bondy_listener_manager:init(),
+    {ok, Early} = bondy_listener_manager:listener(ct_await_early),
+    {ok, Normal} = bondy_listener_manager:listener(ct_await_normal),
+    ok = bondy_listener:start(Early),
+    ok = bondy_listener:start(Normal),
+    Connect = fun(Name) ->
+        {ok, Sock} = gen_tcp:connect(
+            {127, 0, 0, 1}, ranch:get_port(Name), [binary], 5000
+        ),
+        Sock
+    end,
+    Probe = Connect(ct_await_early),
+    ok = await_connections(Early, 1),
+    ?assertEqual(ok, bondy_listener_manager:await_closed(normal, 0)),
+
+    A = Connect(ct_await_normal),
+    B = Connect(ct_await_normal),
+    ok = await_connections(Normal, 2),
+    ok = bondy_listener_manager:suspend(normal),
+    T0 = erlang:monotonic_time(millisecond),
+    ?assertEqual(
+        {timeout, 2}, bondy_listener_manager:await_closed(normal, 300)
+    ),
+    ?assert(erlang:monotonic_time(millisecond) - T0 >= 300),
+    ok = gen_tcp:close(A),
+    ok = await_connections(Normal, 1),
+    receive
+        {'DOWN', _, process, _, _} = Down -> ct:fail({monitor_left, Down})
+    after 200 -> ok
+    end,
+
+    {ok, _} = timer:apply_after(300, gen_tcp, close, [B]),
+    T1 = erlang:monotonic_time(millisecond),
+    ?assertEqual(ok, bondy_listener_manager:await_closed(normal, 30000)),
+    ?assert(erlang:monotonic_time(millisecond) - T1 < 10000),
+    ?assertEqual([], bondy_listener:connections(Normal)),
+    ok = await_connections(Early, 1),
+
+    ok = gen_tcp:close(Probe),
+    ok = bondy_listener_manager:stop(normal),
+    ok = bondy_listener_manager:stop(early).
 
 %% =============================================================================
 %% VIRTUAL HOSTS
