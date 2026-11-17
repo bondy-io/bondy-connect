@@ -669,7 +669,7 @@ handle_net_event([bondy, registry, ptrie, Outcome], Meas, _Meta, _Config) when
     end;
 handle_net_event([bondy, socket, ping_rtt], Meas, Meta, _Config) ->
     try
-        bondy_metrics:histogram(#{
+        _ = bondy_metrics:histogram(#{
             name => bondy_ping_rtt_milliseconds,
             label => #{
                 node => node_name(),
@@ -759,7 +759,7 @@ handle_net_event([bondy, session, Action], Meas, Meta, _Config) ->
     end;
 handle_net_event([bondy, wamp, hello], Meas, _Meta, _Config) ->
     try
-        bondy_metrics:histogram(#{
+        _ = bondy_metrics:histogram(#{
             name => bondy_wamp_hello_duration_microseconds,
             label => #{node => node_name()},
             value => maps:get(duration, Meas, 0)
@@ -869,7 +869,7 @@ handle_net_event([bondy, broker, publish], Meas, _Meta, _Config) ->
     end;
 handle_net_event([bondy, session_manager, cleanup], Meas, Meta, _Config) ->
     try
-        bondy_metrics:histogram(#{
+        _ = bondy_metrics:histogram(#{
             name => bondy_session_manager_cleanup_microseconds,
             label => #{
                 node => node_name(),
@@ -897,7 +897,7 @@ handle_lifecycle_event([bondy, Subject, event], _Meas, Meta, _Config) ->
                 realm -> bondy_realm_events_total;
                 user -> bondy_user_events_total
             end,
-        bondy_metrics:counter(#{
+        _ = bondy_metrics:counter(#{
             name => Name,
             label => #{
                 node => node_name(),
@@ -975,19 +975,20 @@ handle_partisan_event([partisan, connection, down], Meas, Meta, _) ->
     }),
     ok;
 handle_partisan_event([partisan, channel, connections], Meas, Meta, _) ->
-    case maps:get(target, Meas, undefined) of
-        Target when is_integer(Target) ->
-            _ = bondy_metrics:gauge(#{
-                name => bondy_cluster_channel_connections_target,
-                label => #{
-                    peer => maps:get(peer_node, Meta, undefined),
-                    channel => maps:get(channel, Meta, undefined)
-                },
-                value => Target
-            });
-        _ ->
-            ok
-    end,
+    _ =
+        case maps:get(target, Meas, undefined) of
+            Target when is_integer(Target) ->
+                _ = bondy_metrics:gauge(#{
+                    name => bondy_cluster_channel_connections_target,
+                    label => #{
+                        peer => maps:get(peer_node, Meta, undefined),
+                        channel => maps:get(channel, Meta, undefined)
+                    },
+                    value => Target
+                });
+            _ ->
+                ok
+        end,
     ok;
 handle_partisan_event([partisan, membership, changed], Meas, _Meta, _) ->
     Added = pint(maps:get(added, Meas, 0)),
@@ -1031,7 +1032,7 @@ handle_rpc_latency(_EventName, Meas, Meta, _Config) ->
                 invocation -> bondy_wamp_invocation_latency_milliseconds;
                 call -> bondy_wamp_call_latency_milliseconds
             end,
-        bondy_metrics:histogram(#{
+        _ = bondy_metrics:histogram(#{
             name => Name,
             label => #{
                 node => node_name(),
@@ -1053,7 +1054,7 @@ handle_rpc_latency(_EventName, Meas, Meta, _Config) ->
 %% the other sinks: wait-free `bondy_metrics` writes only.
 handle_registry_event(_EventName, _Meas, Meta, _Config) ->
     try
-        bondy_metrics:counter(#{
+        _ = bondy_metrics:counter(#{
             name => bondy_registry_events_total,
             label => #{
                 node => node_name(),

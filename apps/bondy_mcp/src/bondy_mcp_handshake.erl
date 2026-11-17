@@ -664,10 +664,11 @@ handle_cast({do_cancel, Entry}, State) ->
     _ = spawn(fun() -> do_cancel(Entry) end),
     {noreply, State};
 handle_cast({frames, Ref, Frames}, State) ->
-    case gproc_lookup({?MODULE, consumer, Ref}) of
-        {Pid, _} -> Pid ! {mcp_hs_frames, Frames};
-        _ -> ok
-    end,
+    _ =
+        case gproc_lookup({?MODULE, consumer, Ref}) of
+            {Pid, _} -> Pid ! {mcp_hs_frames, Frames};
+            _ -> ok
+        end,
     {noreply, State};
 handle_cast({stream_down, Ref}, State) ->
     case gproc_lookup({?MODULE, consumer, Ref}) of

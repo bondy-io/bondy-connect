@@ -570,11 +570,11 @@ setup_event_handlers() ->
     ok = bondy_meta_events:setup(),
 
     %% We subscribe to partisan up and down events and republish them
-    bondy_cluster:on_up(fun(Node) ->
+    _ = bondy_cluster:on_up(fun(Node) ->
         bondy_event_manager:notify({[bondy, cluster, connection, up], Node})
     end),
 
-    bondy_cluster:on_down(fun(Node) ->
+    _ = bondy_cluster:on_down(fun(Node) ->
         bondy_event_manager:notify({[bondy, cluster, connection, down], Node})
     end),
 

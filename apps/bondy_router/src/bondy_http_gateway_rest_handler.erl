@@ -910,8 +910,8 @@ We get the path's body_max_bytes, body_read_bytes and body_read_seconds
 attributes to configure the cowboy_req's length and period options and also
 setup a total max length.
 """.
--spec read_body(cowboy_req:request(), state()) ->
-    {ok, cowboy_req:request(), state()} | no_return().
+-spec read_body(cowboy_req:req(), state()) ->
+    {ok, cowboy_req:req(), state()} | no_return().
 
 read_body(Req, St) ->
     read_body(Req, St, <<>>).

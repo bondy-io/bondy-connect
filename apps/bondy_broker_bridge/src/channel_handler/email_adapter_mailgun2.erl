@@ -76,11 +76,11 @@ Starts required SSL/crypto applications.
 """.
 start(Options) ->
     %% TODO: I think that this starts are not required in this context
-    application:start(inets),
-    application:start(crypto),
-    application:start(asn1),
-    application:start(public_key),
-    application:start(ssl),
+    _ = application:start(inets),
+    _ = application:start(crypto),
+    _ = application:start(asn1),
+    _ = application:start(public_key),
+    _ = application:start(ssl),
 
     Domain = proplists:get_value(domain, Options),
     ApiUrl = proplists:get_value(apiurl, Options),

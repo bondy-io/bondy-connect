@@ -862,6 +862,8 @@ rpc_id({notification, _}) -> undefined.
 %% rule 4). A session on a reachable member node is served through the
 %% door (`bondy_mcp_handshake`); only a NON-member or unreachable owner
 %% lands here.
+-spec session_not_found(term(), term()) -> no_return().
+
 session_not_found(Req, Id) ->
     throw(
         {reply, 404,
@@ -1703,6 +1705,8 @@ require_binary_param(Key, Params, Id) ->
     end.
 
 %% @private
+-spec throw_invalid_params(term(), binary()) -> no_return().
+
 throw_invalid_params(Id, Message) ->
     throw(
         {reply2, 400,
@@ -1712,6 +1716,8 @@ throw_invalid_params(Id, Message) ->
     ).
 
 %% @private
+-spec throw_method_not_found(term(), binary()) -> no_return().
+
 throw_method_not_found(Id, Name) ->
     throw(
         {reply2, 404,
@@ -1727,6 +1733,8 @@ throw_method_not_found(Id, Name) ->
 %% applied to the resource space). Each era speaks its own dialect: the
 %% handshake era uses the resources specification's `-32002` (ridden on
 %% 200 by `hs_status/1`), the modern era its `-32602` on 400.
+-spec throw_unknown_resource(term(), map()) -> no_return().
+
 throw_unknown_resource(Id, #{era := handshake}) ->
     throw(
         {reply2, 404,

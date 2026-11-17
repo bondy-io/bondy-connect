@@ -354,6 +354,10 @@ with it.
 -spec start_shards(non_neg_integer(), fun((non_neg_integer()) -> Result)) ->
     [{non_neg_integer(), Result | {error, term()}}].
 
+%% Each worker returns its result as its exit reason, which Dialyzer reports
+%% as a fun that only raises.
+-dialyzer({nowarn_function, start_shards/2}).
+
 start_shards(ShardCount, Start) when is_function(Start, 1) ->
     Workers = maps:from_list([
         begin

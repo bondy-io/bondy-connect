@@ -166,7 +166,8 @@ usernames(_) ->
 -doc """
 Allows reserved names like `"all"`, `"anonymous"`, etc.
 """.
--spec tls_versions(Term :: [atom()]) -> {ok, [ssl:tls_version()]} | boolean().
+-spec tls_versions(Term :: [atom()]) ->
+    {ok, ['tlsv1.2' | 'tlsv1.3']} | boolean().
 
 tls_versions(L) when is_list(L) ->
     try

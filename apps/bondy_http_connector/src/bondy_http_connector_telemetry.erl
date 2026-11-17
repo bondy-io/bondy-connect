@@ -213,7 +213,7 @@ liveness_probe(Service, Outcome, DurationMs) ->
 -doc false.
 handle_event([bondy, http_connector, request], #{duration := D}, Meta, _Config) ->
     #{service := Service, procedure_uri := Uri, outcome := Outcome} = Meta,
-    safe(fun() ->
+    _ = safe(fun() ->
         bondy_metrics:counter(#{
             name => bondy_http_connector_requests_total,
             label => #{
@@ -248,7 +248,7 @@ handle_event(
     [bondy, http_connector, token_fetch], #{duration := D}, Meta, _Config
 ) ->
     #{service := Service, outcome := Outcome} = Meta,
-    safe(fun() ->
+    _ = safe(fun() ->
         bondy_metrics:counter(#{
             name => bondy_http_connector_token_fetch_total,
             label => #{service => Service, outcome => Outcome}
@@ -271,7 +271,7 @@ handle_event([bondy, http_connector, token_refresh], _Meas, Meta, _Config) ->
     end);
 handle_event([bondy, http_connector, secret_resolution], _Meas, Meta, _Config) ->
     #{service := Service, outcome := Outcome} = Meta,
-    safe(fun() ->
+    _ = safe(fun() ->
         bondy_metrics:counter(#{
             name => bondy_http_connector_secret_resolution_total,
             label => #{service => Service, outcome => Outcome}
@@ -287,7 +287,7 @@ handle_event([bondy, http_connector, secret_resolution], _Meas, Meta, _Config) -
     end);
 handle_event([bondy, http_connector, pool_status], _Meas, Meta, _Config) ->
     #{service := Service, status := Status} = Meta,
-    safe(fun() ->
+    _ = safe(fun() ->
         bondy_metrics:counter(#{
             name => bondy_http_connector_pool_status_changes_total,
             label => #{service => Service, status => Status}
@@ -305,7 +305,7 @@ handle_event(
     [bondy, http_connector, liveness_probe], #{duration := D}, Meta, _Config
 ) ->
     #{service := Service, outcome := Outcome} = Meta,
-    safe(fun() ->
+    _ = safe(fun() ->
         bondy_metrics:counter(#{
             name => bondy_http_connector_liveness_probes_total,
             label => #{service => Service, outcome => Outcome}

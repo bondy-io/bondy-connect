@@ -168,7 +168,7 @@ that mistake is the one this convention exists for.
 """.
 -spec dry_run_result(
     bondy_wamp_message:call(), binary(), map()
-) -> bondy_wamp_message:result().
+) -> wamp_result().
 
 dry_run_result(#call{request_id = ReqId}, Would, Detail) when
     is_binary(Would), is_map(Detail)

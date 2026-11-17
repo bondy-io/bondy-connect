@@ -161,7 +161,7 @@ handle_event(Event, Meas, Meta, _Config) ->
 %% =============================================================================
 
 -spec collect_mf(
-    prometheus_registry:registry(), prometheus_collector:callback()
+    prometheus_registry:registry(), prometheus_collector:collect_mf_callback()
 ) -> ok.
 
 collect_mf(_Registry, CB) ->

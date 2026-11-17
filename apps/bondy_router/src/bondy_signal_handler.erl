@@ -36,7 +36,7 @@ handle_event(sigterm, S) ->
     {ok, S};
 handle_event(SignalMsg, S) ->
     %% Handle all other signals using the default OTP handler
-    erl_signal_handler:handle_event(SignalMsg, S),
+    _ = erl_signal_handler:handle_event(SignalMsg, S),
     {ok, S}.
 
 handle_info(_Info, S) ->

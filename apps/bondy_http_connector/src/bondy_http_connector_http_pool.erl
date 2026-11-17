@@ -279,7 +279,7 @@ handle_info(_Msg, State) ->
 terminate(_Reason, #state{name = Name, status = up} = State) ->
     _ = cancel_liveness_timer(State),
     _ = persistent_term:erase({?MODULE, Name}),
-    hackney_pool:stop_pool(Name),
+    _ = hackney_pool:stop_pool(Name),
     ok;
 terminate(_Reason, #state{name = Name} = State) ->
     _ = cancel_liveness_timer(State),
@@ -421,7 +421,7 @@ probe_endpoint(
         {ok, _Status, _Headers} ->
             ok;
         {ok, _Status, _Headers, Ref} when is_reference(Ref) ->
-            hackney:close(Ref),
+            _ = hackney:close(Ref),
             ok;
         {ok, _Status, _Headers, _Body} ->
             ok;

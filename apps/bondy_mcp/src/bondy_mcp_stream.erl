@@ -463,6 +463,8 @@ reason_text(Reason) ->
     iolist_to_binary(io_lib:format("~p", [Reason])).
 
 %% @private
+-spec invalid_params(term(), binary()) -> no_return().
+
 invalid_params(Id, Message) ->
     throw(
         {reply2, 400,

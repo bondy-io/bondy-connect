@@ -469,6 +469,8 @@ groups_from_list_2(_Fun, _ValueFun, [], Acc) ->
     Acc.
 
 %% @private
+-spec badarg_with_info([term()]) -> no_return().
+
 badarg_with_info(Args) ->
     erlang:error(badarg, Args, [{error_info, #{module => erl_stdlib_errors}}]).
 
