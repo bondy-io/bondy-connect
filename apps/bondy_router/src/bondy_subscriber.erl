@@ -182,7 +182,7 @@ terminate(shutdown, State) ->
 terminate({shutdown, _}, State) ->
     do_unsubscribe(State);
 terminate(Reason, State) ->
-    do_unsubscribe(State),
+    _ = do_unsubscribe(State),
     ?LOG_ERROR(#{
         description => "Error while handling event",
         reason => Reason,

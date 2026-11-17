@@ -186,13 +186,24 @@ prep_stop(_State) ->
     }),
     ok = bondy_router:pre_stop(),
 
-    %% We sleep for a while to allow all sessions to terminate gracefully
+    %% The listeners accept nothing new, so the wait ends when the last
+    %% client connection closes, and at the grace period at the latest.
     Secs = bondy_config:get(shutdown_grace_period, 5),
     ?LOG_NOTICE(#{
-        description => "Awaiting for client sessions to gracefully terminate",
-        timer_secs => Secs
+        description => "Waiting for the client connections to close",
+        grace_period_secs => Secs
     }),
-    ok = timer:sleep(timer:seconds(Secs)),
+    Deadline = erlang:monotonic_time(millisecond) + timer:seconds(Secs),
+    case bondy_listener_manager:await_closed(normal, timer:seconds(Secs)) of
+        ok ->
+            await_retraction(Deadline);
+        {timeout, Open} ->
+            ?LOG_NOTICE(#{
+                description =>
+                    "The grace period ended with client connections open",
+                connections => Open
+            })
+    end,
 
     %% We remove all session and their registrations and subscriptions, also
     %% broadcasting those to the other nodes.
@@ -559,11 +570,11 @@ setup_event_handlers() ->
     ok = bondy_meta_events:setup(),
 
     %% We subscribe to partisan up and down events and republish them
-    bondy_cluster:on_up(fun(Node) ->
+    _ = bondy_cluster:on_up(fun(Node) ->
         bondy_event_manager:notify({[bondy, cluster, connection, up], Node})
     end),
 
-    bondy_cluster:on_down(fun(Node) ->
+    _ = bondy_cluster:on_down(fun(Node) ->
         bondy_event_manager:notify({[bondy, cluster, connection, down], Node})
     end),
 
@@ -632,10 +643,40 @@ maybe_setup_oplog_replication() ->
             ok
     end.
 
+%% A connection removes its session's registrations and subscriptions as it
+%% closes; the routing cells that tell the other nodes are written
+%% asynchronously and reach them by anti-entropy. Waits, for what is left of
+%% the grace period, until the members connected at each check hold them. A
+%% node that stops with no client leaves no routing entry of its own on its
+%% peers (`bondy_graceful_stop_SUITE:stop_retracts_registrations_on_peers`),
+%% and a member that goes down is no longer waited for
+%% (`bondy_graceful_stop_SUITE:stop_does_not_wait_for_a_peer_that_went_down`).
+await_retraction(Deadline) ->
+    Peers =
+        case bondy_cluster:enabled() of
+            true -> fun bondy_oplog_peer_source_partisan:connected/0;
+            false -> fun() -> [] end
+        end,
+    Left = max(0, Deadline - erlang:monotonic_time(millisecond)),
+    case
+        bondy_oplog:await_replicated(
+            bondy_namespace_catalog:registry_db_name(), Peers, Left
+        )
+    of
+        ok ->
+            ok;
+        timeout ->
+            ?LOG_NOTICE(#{
+                description =>
+                    "The grace period ended before every connected node "
+                    "confirmed this node's routing table changes"
+            })
+    end.
+
 suspend_listeners() ->
     %% The NORMAL phase only. `early' carries `/ping', `/ready' and
-    %% `/metrics', and this runs at the START of a drain that then sleeps for
-    %% the grace period: suspending those paths would make an orchestrator
+    %% `/metrics', and this runs at the START of a drain that can last the
+    %% grace period: suspending those paths would make an orchestrator
     %% read the draining node as dead and hard-kill it. `stop/1' takes them
     %% down once the drain is over. Existing connections are unaffected.
     ?LOG_NOTICE(#{

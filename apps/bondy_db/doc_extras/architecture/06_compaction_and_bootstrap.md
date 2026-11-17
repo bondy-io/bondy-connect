@@ -1158,7 +1158,7 @@ nothing. The gate avoids doing that work twice.
 | Knob | Default | Purpose |
 | --- | --- | --- |
 | `bootstrap_peer_strategy` | `first` | Selects the peer for a dispatch: `first` (the head of the peer list), `random` (uniform), or `round_robin` (a per-instance index). |
-| `max_inflight_bootstraps` | `4` | Caps the parallel bootstrap sessions on the node. An over-cap dispatch is skipped, and the instance retries on a later tick. `0` disables dispatch. |
+| `max_inflight_bootstraps` (`db.oplog.aae.bootstrap.max_concurrency`) | `4` | Caps the parallel bootstrap sessions on the node, independently of the cap on live sync sessions. An over-cap dispatch is skipped, and the instance retries on a later tick. `0` disables dispatch. |
 | `bootstrap_retry_base_ms` | `500` | Sets the first backoff after a session exit other than `normal`. The wait doubles on each consecutive failure. |
 | `bootstrap_retry_max_ms` | `30000` | Bounds the exponential backoff. |
 | `bootstrap_retry_jitter` | `true` | Multiplies the wait by a uniform factor in `[0.5, 1.5]`, which spreads retries when many instances fail together. |
@@ -1173,7 +1173,7 @@ The two skip gates run in this order on every `pre_bootstrap` dispatch:
 1. **Backoff.** When `now < NextRetryMs` for this instance, the dispatch
    is skipped. An instance in backoff does not take an in-flight slot, so
    other instances still dispatch.
-2. **Cap.** When `inflight_count >= max_inflight_bootstraps`, the
+2. **Cap.** When the bootstrap sessions in flight reach `max_inflight_bootstraps`, the
    dispatch is skipped. Within one tick the in-flight count only grows,
    because `DOWN` messages wait until the tick completes, so the cap is
    deterministic per tick.
@@ -1236,13 +1236,13 @@ shard or the authentication path.
 
 ### The node-wide concurrency cap
 
-`aae_max_concurrency` (default `3`) caps the sync sessions, bootstrap
-**or** live, that run at once on the node. The scheduler tracks and
-monitors every spawned session in a named ETS table, one row per pid,
-tagged by kind and peer (`{Pid, InstanceId, bootstrap | live, Peer}`).
-The cap reads the row count before every dispatch, so it holds across
-instances within a tick. `max_inflight_bootstraps` (`4`) is a narrower
-cap inside this one: a bootstrap dispatch needs room under both. A live
+`aae_max_concurrency` (default `3`) caps live sync dispatch on the node.
+The scheduler tracks and monitors every spawned session in a named ETS
+table, one row per pid, tagged by kind and peer
+(`{Pid, InstanceId, bootstrap | live, Peer}`). A live dispatch reads the
+row count first, so the cap holds across instances within a tick.
+Bootstrap dispatch does not read it: `max_inflight_bootstraps` (`4`) is a
+separate budget, so live sessions cannot delay a recovery. A live
 fan-out also skips any peer it already syncs with, so a slow shard never
 stacks duplicate sessions on one peer.
 
@@ -1323,7 +1323,7 @@ memory, and fence-backers are few.
 
 | Knob | Default | Purpose |
 | --- | --- | --- |
-| `aae_max_concurrency` | `3` | Caps concurrent sync sessions on the node, bootstrap and live. It also divides the page budget, so it tunes speed and fairness, never the memory ceiling. |
+| `aae_max_concurrency` | `3` | Caps concurrent live sync sessions on the node; bootstraps have their own budget (`max_inflight_bootstraps`). It also divides the page budget, so it tunes speed and fairness, never the memory ceiling. |
 | `aae_max_pages_in_flight` | `2048` | Bounds, in MST pages, the reconciliation in flight on the node. It is the lever that bounds the peak memory of anti-entropy. |
 | `aae_pages_per_round` | derived | Equals `aae_max_pages_in_flight ÷ aae_max_concurrency`: the batch one session pulls per round. |
 | `live_sync_adaptive` | `on` | Backs off the sync cadence of a converged shard geometrically until its root moves. |

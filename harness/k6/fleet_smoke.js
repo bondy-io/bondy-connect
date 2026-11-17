@@ -73,6 +73,9 @@ const RUN_START = Date.now();
 
 const deliveryLatency = new Trend('wamp_delivery_latency_ms', true);
 const welcomeLatency = new Trend('wamp_welcome_latency_ms', true);
+// From a VU's first attempt to its WELCOME, refused attempts and backoff
+// included: what a client waits in total to get a session.
+const admissionLatency = new Trend('wamp_time_to_admission_ms', true);
 const subscribeLatency = new Trend('wamp_subscribe_latency_ms', true);
 const subscribeBurstLatency = new Trend('wamp_subscribe_burst_ms', true);
 const eventsReceived = new Counter('wamp_events_received');
@@ -150,6 +153,7 @@ function groupVehicleIds(groupId, count, poolSize) {
 // — the aggregate attempt rate converges to what the server can absorb
 // instead of a fixed-rate reconnect storm. Reset on any successful WELCOME.
 let consecutiveFailures = 0;
+let firstAttemptTs = 0;
 
 function backoff() {
   const base = Math.min(
@@ -182,6 +186,7 @@ function parseFrame(data) {
 }
 
 function runPublisher() {
+  if (firstAttemptTs === 0) firstAttemptTs = Date.now();
   const vehicleId = VU_OFFSET + __VU;
   const topic = `${TOPIC_BASE}.${vehicleId}`;
   let reqId = 1;
@@ -202,6 +207,8 @@ function runPublisher() {
       if (type === wamp.T.WELCOME) {
         welcomed = true;
         consecutiveFailures = 0;
+        admissionLatency.add(Date.now() - firstAttemptTs);
+        firstAttemptTs = 0;
         sessionOk.add(true);
         welcomeLatency.add(Date.now() - helloTs);
         socket.setInterval(() => {
@@ -253,6 +260,7 @@ function runPublisher() {
 }
 
 function runSubscriber() {
+  if (firstAttemptTs === 0) firstAttemptTs = Date.now();
   const globalIdx = VU_OFFSET + __VU - 1; // 0-based
   const groupId = Math.floor(globalIdx / GROUP_SIZE);
   const vehicleIds = groupVehicleIds(groupId, SUBS_PER_USER, VEHICLE_POOL);
@@ -278,6 +286,8 @@ function runSubscriber() {
       if (type === wamp.T.WELCOME) {
         welcomed = true;
         consecutiveFailures = 0;
+        admissionLatency.add(Date.now() - firstAttemptTs);
+        firstAttemptTs = 0;
         sessionOk.add(true);
         welcomeLatency.add(Date.now() - helloTs);
         burstStartTs = Date.now();

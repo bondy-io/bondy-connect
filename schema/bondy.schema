@@ -53,6 +53,9 @@
 %% and always sync every tick, so this never affects auth availability. When
 %% off, every live shard syncs every peer every tick (the historical
 %% behaviour). Only relevant when `db.oplog.aae` is on.
+%% Known limitation: every shard that a Bondy node starts backs the
+%% authentication freshness fence, so on a Bondy node this option has no
+%% effect.
 %% @end
 %% -----------------------------------------------------------------------------
 {mapping, "db.oplog.aae.live_sync", "bondy_oplog.live_sync_adaptive", [
@@ -77,15 +80,21 @@
 ]}.
 
 %% -----------------------------------------------------------------------------
-%% @doc Maximum number of AAE sync sessions allowed to run concurrently on this
-%% node. AAE is background work subordinate to routing — this cap keeps it from
-%% saturating the node. It governs SPEED and FAIRNESS, never the memory ceiling:
-%% the per-round page batch is `db.oplog.aae.max_pages_in_flight` divided by this
-%% value, so raising concurrency shrinks each session's batch and the node-wide
-%% page budget stays fixed. More concurrency means more peers/shards make
-%% progress at once (no shard starves behind a single serial sync), each running
-%% slower — NOT more RAM. `1` serialises AAE; `3` is a sane fairness default.
-%% Only relevant when `db.oplog.aae` is on.
+%% @doc Maximum number of AAE live sync sessions allowed to run concurrently on
+%% this node. Two kinds of session are not limited by it: bootstraps, which
+%% have their own budget (`db.oplog.aae.bootstrap.max_concurrency`), and the
+%% live sessions of the shards that back the authentication freshness fence,
+%% which run on every tick. AAE is background work subordinate to routing —
+%% this cap keeps it from saturating the node. It governs SPEED and FAIRNESS:
+%% the per-round page batch of a session is
+%% `db.oplog.aae.max_pages_in_flight` divided by this value, so raising
+%% concurrency shrinks each session's batch. More concurrency means more
+%% peers/shards make progress at once (no shard starves behind a single serial
+%% sync), each running slower. `1` serialises the capped sessions; `3` is a
+%% sane fairness default. Only relevant when `db.oplog.aae` is on.
+%% Known limitation: every shard that a Bondy node starts backs the
+%% authentication freshness fence, so on a Bondy node this option does not
+%% limit how many live syncs run; it only sets the batch size.
 %% @end
 %% -----------------------------------------------------------------------------
 {mapping, "db.oplog.aae.max_concurrency", "bondy_oplog.aae_max_concurrency", [
@@ -94,13 +103,47 @@
 ]}.
 
 %% -----------------------------------------------------------------------------
-%% @doc Node-wide budget, in MST pages, for AAE reconciliation in flight at any
-%% instant. This is the lever that bounds AAE's peak memory: a sync session
-%% pulls missing pages in bounded rounds of
-%% `this / db.oplog.aae.max_concurrency` pages, so total in-flight pages stay
-%% ≈ this budget regardless of dataset size or concurrency. Larger = faster
-%% sync, higher peak; smaller = gentler on RAM, slower. Only relevant when
+%% @doc Maximum number of bootstrap sessions allowed to run concurrently on this
+%% node. A bootstrap is the snapshot transfer that brings a shard which cannot
+%% serve yet (a new or restarted node, or a shard that fell behind what its
+%% peers still hold) to a serving state. This budget is independent of
+%% `db.oplog.aae.max_concurrency`, so live syncs never delay a recovery. Larger
+%% = a recovering node catches up sooner, at the cost of more snapshot work on
+%% the peers that serve it. `0` stops new bootstraps. Only relevant when
 %% `db.oplog.aae` is on.
+%% @end
+%% -----------------------------------------------------------------------------
+{mapping, "db.oplog.aae.bootstrap.max_concurrency", "bondy_oplog.max_inflight_bootstraps", [
+  {datatype, integer},
+  {default, 4},
+  {validators, ["non_neg_integer"]}
+]}.
+
+%% -----------------------------------------------------------------------------
+%% @doc Maximum number of bootstrap sessions this node serves to other nodes at
+%% the same time. A node that asks for one more is refused and asks again
+%% after its retry backoff. This is the serving side of
+%% `db.oplog.aae.bootstrap.max_concurrency`, which limits how many bootstraps
+%% a node asks for. A session whose asking node stopped counts until it
+%% expires (60 s without a request). `0` serves none. Only relevant when
+%% `db.oplog.aae` is on.
+%% @end
+%% -----------------------------------------------------------------------------
+{mapping, "db.oplog.aae.bootstrap.serve.max_concurrency", "bondy_oplog.max_served_bootstraps", [
+  {datatype, integer},
+  {default, 8},
+  {validators, ["non_neg_integer"]}
+]}.
+
+%% -----------------------------------------------------------------------------
+%% @doc Budget, in MST pages, for AAE reconciliation in flight. This is the
+%% lever that bounds AAE's peak memory: a sync session pulls missing pages in
+%% bounded rounds of `this / db.oplog.aae.max_concurrency` pages, whatever the
+%% dataset size. The sessions limited by `db.oplog.aae.max_concurrency`
+%% therefore hold about this many pages between them. A session that setting
+%% does not limit (see there) can add one more round of that size.
+%% Larger = faster sync, higher peak; smaller = gentler on RAM, slower. Only
+%% relevant when `db.oplog.aae` is on.
 %% @end
 %% -----------------------------------------------------------------------------
 {mapping, "db.oplog.aae.max_pages_in_flight", "bondy_oplog.aae_max_pages_in_flight", [
@@ -115,14 +158,18 @@
 %% reconciliation never steals scheduler time from the node's real job. When on,
 %% the scheduler samples a node-load signal each tick and, while the node is
 %% backlogged past `db.oplog.aae.load_run_queue_threshold`, skips the throttleable
-%% dispatches (bootstrap snapshot ships and non-fence live syncs) for that tick;
-%% in-flight sessions are never aborted and the deferred shards retry on the next
-%% quiet tick. Shards backing the authentication freshness fence are exempt and
-%% always sync, so this never affects auth availability. It cannot affect
+%% dispatches (the live syncs of shards that do not back the authentication
+%% freshness fence) for that tick; in-flight sessions are never aborted and the
+%% deferred shards retry on the next quiet tick. Bootstrap snapshot transfers
+%% are not deferred. Shards backing the authentication freshness fence are
+%% exempt and always sync, so this never affects auth availability. It cannot affect
 %% correctness, only convergence latency under load. Off by default — the cap and
 %% live throttle already keep AAE subordinate; enable it where routing latency is
 %% sensitive to AAE scheduler pressure under load. Only relevant when `db.oplog.aae`
 %% is on.
+%% Known limitation: every shard that a Bondy node starts backs the
+%% authentication freshness fence, so on a Bondy node this option has no
+%% effect.
 %% @end
 %% -----------------------------------------------------------------------------
 {mapping, "db.oplog.aae.load_adaptive", "bondy_oplog.aae_load_adaptive", [
@@ -1101,8 +1148,12 @@ end}.
 
 
 %% -----------------------------------------------------------------------------
-%% @doc The period in seconds that Bondy will waith for clients to gracefully
-%% terminate their connections when the router is shutting down.
+%% @doc The longest time a router that is shutting down waits for its
+%% clients to close their connections. The router stops accepting
+%% connections, sends GOODBYE to every session and waits until the last
+%% client connection has closed. In a cluster it then waits, within the same
+%% period, until the nodes it is connected to hold the removal of its
+%% registrations and subscriptions.
 %% @end
 %% -----------------------------------------------------------------------------
 {mapping, "shutdown.grace_period", "bondy_router.shutdown_grace_period", [

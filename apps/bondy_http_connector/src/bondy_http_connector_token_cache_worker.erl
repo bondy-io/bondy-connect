@@ -148,7 +148,7 @@ get_token(WorkerName, ServiceName, AuthMod, AuthConf) when
 -doc false.
 init([PoolName, WorkerName]) ->
     true = gproc_pool:connect_worker(PoolName, WorkerName),
-    ets:new(
+    _ = ets:new(
         WorkerName,
         [set, named_table, protected, {keypos, 2}, {read_concurrency, true}]
     ),
@@ -323,7 +323,7 @@ clear_token(ServiceName, State) ->
         undefined ->
             ok;
         Ref ->
-            erlang:cancel_timer(Ref),
+            _ = erlang:cancel_timer(Ref),
             ets:update_element(
                 State#state.name, ServiceName, [
                     {#http_connector_token.token, undefined},

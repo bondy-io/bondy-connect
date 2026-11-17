@@ -313,6 +313,8 @@ is_non_neg_int(V) -> is_integer(V) andalso V >= 0.
 is_pos_int(V) -> is_integer(V) andalso V > 0.
 
 %% @private
+-spec bad(term(), term(), term()) -> no_return().
+
 bad(Group, Key, Value) -> throw({invalid_option, Group, Key, Value}).
 
 %% @private

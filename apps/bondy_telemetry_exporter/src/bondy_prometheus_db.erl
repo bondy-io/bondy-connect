@@ -161,7 +161,7 @@ handle_event(Event, Meas, Meta, _Config) ->
 %% =============================================================================
 
 -spec collect_mf(
-    prometheus_registry:registry(), prometheus_collector:callback()
+    prometheus_registry:registry(), prometheus_collector:collect_mf_callback()
 ) -> ok.
 
 collect_mf(_Registry, CB) ->
@@ -257,7 +257,9 @@ events() ->
         [bondy_oplog, instance, seq_filled],
         [bondy_oplog, sync, catalogue_bootstrap, ok],
         [bondy_oplog, sync, catalogue_bootstrap, error],
+        [bondy_oplog, sync, catalogue_bootstrap, busy],
         [bondy_oplog, sync, catalogue_bootstrap, complete],
+        [bondy_oplog, catalogue_snapshot, refused],
         [bondy_oplog, scheduler, sync, tick],
         [bondy_oplog, sync_scheduler, dispatch_bootstrap],
         [bondy_oplog, sync_scheduler, bootstrap, started],
@@ -265,7 +267,6 @@ events() ->
         [bondy_oplog, sync_scheduler, live, started],
         [bondy_oplog, sync_scheduler, live, ended],
         [bondy_oplog, sync_scheduler, load_yield],
-        [bondy_oplog, sync_scheduler, bootstrap_load_deferred],
         [bondy_oplog, sync_scheduler, bootstrap_backoff_deferred],
         [bondy_oplog, sync_scheduler, bootstrap_capped],
         [bondy_oplog, sync_scheduler, bootstrap_retry_scheduled],
@@ -467,6 +468,11 @@ declare_metrics() ->
             [instance_id, peer, outcome]},
         {bondy_oplog_bootstrap_cells_total,
             "Catalogue bootstrap cell outcomes.", [instance_id, result]},
+        {bondy_oplog_bootstrap_serve_refused_total,
+            "Bootstrap sessions this node refused to serve because it "
+            "already served db.oplog.aae.bootstrap.serve.max_concurrency.", [
+                instance_id
+            ]},
         {bondy_oplog_sync_scheduler_events_total,
             "Sync scheduler activity by event kind.", [event]},
         {bondy_oplog_gc_scheduler_events_total,
@@ -885,6 +891,8 @@ do_handle_event([bondy_oplog, sync, catalogue_bootstrap, Outcome], Meas, Meta) -
         [Outcome],
         native_to_us(num(duration, Meas))
     );
+do_handle_event([bondy_oplog, catalogue_snapshot, refused], _Meas, Meta) ->
+    counter(bondy_oplog_bootstrap_serve_refused_total, [instance_id(Meta)], 1);
 do_handle_event([bondy_oplog, sync_session, frontier_gap], _Meas, Meta) ->
     counter(
         bondy_oplog_frontier_gap_verdicts_total,
@@ -1380,7 +1388,8 @@ collect_sync_scheduler(CB) ->
         {bondy_oplog_sync_scheduler_interval_milliseconds,
             "Sync scheduler tick interval.", interval_ms},
         {bondy_oplog_sync_scheduler_load,
-            "Sync scheduler run-queue load sample.", current_load},
+            "Smoothed run-queue length per online scheduler, sampled on "
+            "every sync scheduler tick.", current_load},
         {bondy_oplog_sync_scheduler_yielding,
             "1 when the sync scheduler is load-yielding.", load_yielding}
     ],

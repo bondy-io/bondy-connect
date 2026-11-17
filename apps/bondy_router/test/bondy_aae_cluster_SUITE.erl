@@ -46,6 +46,7 @@ all() ->
         grant_merge_event_fires_on_remote_write,
         concurrent_membership_adds_both_survive,
         stale_peer_rejoin_durable_converges,
+        restart_recovers_registry_despite_stuck_peer,
         rib_summary_converges_to_stub,
         rib_read_mode_cross_node_call,
         rib_stub_pubsub_cross_node,
@@ -712,6 +713,96 @@ stale_peer_rejoin_durable_converges(Config) ->
         end
     end.
 
+%% A restarted node recovers its registry from a healthy peer while its live
+%% sync sessions against a second, unresponsive peer hold more in-flight slots
+%% than `aae_max_concurrency` allows. The registry is memory-only, so the
+%% restarted node needs a bootstrap for every shard that holds data. The
+%% responder on the stuck peer is suspended, so each session against it stays
+%% in flight for the transport timeout.
+%%
+%% Phase 1 restarts the node with a bootstrap budget of zero and expects NO
+%% recovery: this shows that recovery needs a bootstrap and that the budget
+%% binds. Phase 2 raises the budget at runtime and expects recovery, with the
+%% peer still stuck and the node-wide cap still at one.
+%%
+%% Not covered: a node that restarts under client load, and a `main` shard.
+restart_recovers_registry_despite_stuck_peer(Config) ->
+    Names = [
+        {bondy_s1, [{[partisan, peer_port], 18201}]},
+        {bondy_s2, [{[partisan, peer_port], 18202}]},
+        {bondy_s3, [{[partisan, peer_port], 18203}]}
+    ],
+    Nodes = bondy_ct:start_cluster(Names, Config),
+    [S1, S2, S3] = Nodes,
+    {_, Healthy, _} = S1,
+    {_, Stuck, _} = S2,
+    {_, Victim, _} = S3,
+    Uri = <<"com.bondy.aae_stuck_peer">>,
+    Procs = [
+        <<"com.example.stuck_peer.", (integer_to_binary(I))/binary>>
+     || I <- lists:seq(1, 16)
+    ],
+    try
+        _ = [push_module(N, ?MODULE) || N <- [Healthy, Stuck, Victim]],
+        ok = erpc:call(Healthy, ?MODULE, do_create_simple_realm, [Uri]),
+        _ = [
+            ok = erpc:call(Healthy, ?MODULE, do_add_registration, [Uri, P])
+         || P <- Procs
+        ],
+        Owner = erpc:call(Healthy, bondy_config, nodestring, []),
+        _ = [
+            ok = wait_rib_stub_count(N, Uri, P, Owner, 1)
+         || N <- [Stuck, Victim], P <- Procs
+        ],
+
+        Holder = erpc:call(Stuck, ?MODULE, do_suspend_responder, []),
+        S3b = bondy_ct:restart_node(
+            S3,
+            3,
+            [
+                {[partisan, peer_port], 18203},
+                {[bondy_oplog, aae_max_concurrency], 1},
+                {[bondy_oplog, max_inflight_bootstraps], 0}
+            ],
+            Config,
+            graceful
+        ),
+        try
+            {_, Victim2, _} = S3b,
+            ok = push_module(Victim2, ?MODULE),
+            ok = bondy_ct:rejoin(S3b, [S1, S2, S3b], 60000),
+
+            %% Phase 1: no bootstrap budget, no recovery.
+            timer:sleep(15000),
+            ?assertNot(registry_covers(Victim2, Healthy)),
+
+            %% Phase 2: the budget alone admits the bootstraps.
+            ok = erpc:call(
+                Victim2, bondy_oplog_config, set_max_inflight_bootstraps, [4]
+            ),
+            ok = wait_until(
+                fun() -> registry_covers(Victim2, Healthy) end, ?CONVERGE_MS
+            ),
+            _ = [
+                ok = wait_rib_stub_count(Victim2, Uri, P, Owner, 1)
+             || P <- Procs
+            ],
+            ?assert(is_process_alive_on(Stuck, Holder))
+        after
+            try
+                bondy_ct:stop_node(S3b)
+            catch
+                _:_ -> ok
+            end
+        end
+    after
+        try
+            bondy_ct:stop_cluster(Nodes)
+        catch
+            _:_ -> ok
+        end
+    end.
+
 %% A peer cell whose VALUE carries an atom absent from the reader's atom
 %% table syncs CLEANLY: the sync protocol ships events as Erlang TERMS
 %% (`bondy_oplog_event:op()` is `term()`), so Partisan's message decode
@@ -1082,6 +1173,58 @@ wait_reg_count(Node, Uri, Proc, Count) ->
         Node,
         Deadline
     ).
+
+%% @private
+%% Whether every `registry` instance on `Node` has applied at least what the
+%% same instance on `Peer` has, per origin: the convergence oracle
+%% (`bondy_oplog_instance:frontier/1`).
+registry_covers(Node, Peer) ->
+    Mine = erpc:call(Node, ?MODULE, do_registry_frontiers, []),
+    Theirs = erpc:call(Peer, ?MODULE, do_registry_frontiers, []),
+    maps:fold(
+        fun(Instance, Frontier, Acc) ->
+            Local = maps:get(Instance, Mine, #{}),
+            Acc andalso
+                maps:fold(
+                    fun(Origin, Seq, A) ->
+                        A andalso maps:get(Origin, Local, 0) >= Seq
+                    end,
+                    true,
+                    Frontier
+                )
+        end,
+        true,
+        Theirs
+    ).
+
+%% @private
+do_registry_frontiers() ->
+    #{
+        I => bondy_oplog_instance:frontier(I)
+     || I = <<"registry", _/binary>> <- bondy_oplog:list_instances()
+    }.
+
+%% @private
+%% Suspends this node's sync responder from a process that stays alive: the
+%% suspension ends when the suspending process exits. Returns that process.
+do_suspend_responder() ->
+    Responder = whereis(bondy_oplog_responder),
+    Parent = self(),
+    Holder = spawn(fun() ->
+        true = erlang:suspend_process(Responder),
+        Parent ! {self(), suspended},
+        receive
+            resume -> ok
+        end
+    end),
+    receive
+        {Holder, suspended} -> Holder
+    after 5000 -> error(responder_not_suspended)
+    end.
+
+%% @private
+is_process_alive_on(Node, Pid) ->
+    erpc:call(Node, erlang, is_process_alive, [Pid]).
 
 %% @private
 %% Polls until `Node's local projection holds `Owner's registration summary

@@ -181,12 +181,13 @@ set_enabled(Enabled) when is_boolean(Enabled) ->
 handle_event([bondy_oplog_core, read], #{hit := Hit}, #{namespace := NS}, _Cfg) ->
     Label = #{namespace => NS},
     ok = bondy_metrics:counter(#{name => ?M_READS, label => Label}),
-    case Hit of
-        true ->
-            bondy_metrics:counter(#{name => ?M_CACHE_HITS, label => Label});
-        false ->
-            bondy_metrics:counter(#{name => ?M_CACHE_MISSES, label => Label})
-    end,
+    _ =
+        case Hit of
+            true ->
+                bondy_metrics:counter(#{name => ?M_CACHE_HITS, label => Label});
+            false ->
+                bondy_metrics:counter(#{name => ?M_CACHE_MISSES, label => Label})
+        end,
     ok;
 handle_event(
     [bondy_oplog_core, range], #{pages_read := Pages}, #{namespace := NS}, _Cfg

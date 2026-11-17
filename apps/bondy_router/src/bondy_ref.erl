@@ -413,13 +413,14 @@ to_key(#bondy_ref{} = Ref) ->
 
 from_uri(Uri) ->
     case binary:split(Uri, uri_pattern(), [global]) of
-        [<<"bondy">>, Nodestring, Type, SessionId, Target] ->
-            case SessionId of
-                <<>> ->
-                    undefined;
-                Val ->
-                    Val
-            end,
+        [<<"bondy">>, Nodestring, Type, SessionId0, Target] ->
+            SessionId =
+                case SessionId0 of
+                    <<>> ->
+                        undefined;
+                    Val ->
+                        Val
+                end,
 
             #bondy_ref{
                 nodestring = Nodestring,
@@ -474,6 +475,8 @@ validate_target(Type, Target, AllowPattern) ->
         _ ->
             badtarget(Type, Target)
     end.
+
+-spec badtarget(term(), term()) -> no_return().
 
 badtarget(Type, Target) ->
     error({badarg, [{type, Type}, {target, Target}]}).

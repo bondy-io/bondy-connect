@@ -1101,6 +1101,8 @@ derive_strategy(_, []) ->
     ).
 
 %% @private
+-spec inconsistency_error(term()) -> no_return().
+
 inconsistency_error(Keys) ->
     error(bondy_connect_error:from_term({inconsistency_error, Keys})).
 

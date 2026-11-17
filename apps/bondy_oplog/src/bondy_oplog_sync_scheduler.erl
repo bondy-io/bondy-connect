@@ -32,8 +32,8 @@ Read from app env at boot:
 | `sync_dispatch`       | `undefined` | Optional `fun((InstanceId, [PeerId]) -> any())`; defaults to the lifecycle-aware dispatch below. |
 | `sync_session_opts`   | `#{}`   | Opts (`transport`, `transport_opts`) threaded into every session the default dispatch starts. `#{}` ⇒ `bondy_oplog_transport_inline`; a clustered node sets the Partisan transport + AE channel here. |
 | `bootstrap_peer_strategy` | `first` | One of `first \| random \| round_robin`. Selects which peer a `pre_bootstrap` instance bootstraps from. |
-| `aae_max_concurrency` | `3`     | Node-wide cap on concurrent sync sessions (bootstrap + live). The primary "how many concurrent AAE syncs" lever. Also the divisor for `aae_pages_per_round`, so it governs speed/fairness, never the memory ceiling. |
-| `max_inflight_bootstraps` | `4`     | Narrower sub-cap on parallel *bootstrap* sessions, within the node-wide cap. Dispatches above either cap are skipped (instance stays `pre_bootstrap` → retried next tick). |
+| `aae_max_concurrency` | `3`     | Node-wide cap on concurrent *live* sync dispatch; a bootstrap in flight counts toward it but is not limited by it. Also the divisor for `aae_pages_per_round`, so it governs speed/fairness, never the memory ceiling. |
+| `max_inflight_bootstraps` | `4`     | Budget for parallel *bootstrap* sessions, independent of the node-wide cap. A dispatch over it is skipped (the instance keeps its pending state → retried next tick). |
 | `bootstrap_retry_base_ms` | `500`   | Initial backoff after a failed bootstrap session. Doubles per consecutive failure up to `bootstrap_retry_max_ms`. |
 | `bootstrap_retry_max_ms`  | `30000` | Upper bound on the exponential backoff window. |
 | `bootstrap_retry_jitter`  | `true`  | Multiplies the computed wait by `uniform(0.5, 1.5)` to spread retries across instances. |
@@ -74,13 +74,13 @@ The strategy is read per dispatch from app env; runtime changes via
 ## Node-wide AAE concurrency cap and fairness
 
 AAE is background work, subordinate to the node's real job (routing). A
-single node-wide cap, `aae_max_concurrency` (default `3`), bounds how many
-sync sessions — bootstrap *or* live — run at once, so a bulk reconciliation
-cannot saturate the node. It is the same number used as the divisor for the
+node-wide cap, `aae_max_concurrency` (default `3`), bounds live sync
+dispatch: a live session starts only while the sessions in flight — bootstrap
+and live — are fewer than the cap. Instances that back the auth fence are
+exempt (see below). It is the same number used as the divisor for the
 per-round page batch (`bondy_oplog_config:aae_pages_per_round/0`), which is
 what keeps the cap a knob on *speed and fairness* rather than on memory:
-raise it and each session pulls a smaller batch, so the node-wide page peak
-is unchanged while more shards make progress at once.
+raise it and each session pulls a smaller batch.
 
 Every spawned session — bootstrap and live alike — is tracked and monitored
 in a named ETS table keyed by session Pid, with the entry tagged by kind and
@@ -104,14 +104,15 @@ let the first shard monopolise the only slot forever and starve the rest;
 the rotation guarantees every shard is offered the slot in turn and can
 eventually catch up.
 
-**Bootstrap sub-cap.** Within the node-wide cap, `max_inflight_bootstraps`
-(default `4`) further limits concurrent *bootstrap* sessions — for operators
-who want the expensive snapshot ship throttled below the node-wide AAE
-limit. A bootstrap dispatch needs headroom under both caps; crossing either
-skips silently (instance stays `pre_bootstrap`, retried next tick).
+**Bootstrap budget.** Bootstraps — the snapshot ship that brings an instance
+from unable to serve to serving — are admitted against their own budget,
+`max_inflight_bootstraps` (default `4`), and never against the node-wide cap.
+Recovery therefore cannot be starved by live sessions, whatever their number.
+A dispatch over the budget skips silently (the instance keeps its pending
+state, retried next tick).
 Operators get visibility via the
 `[bondy_oplog, sync_scheduler, bootstrap_capped]` telemetry event (which
-carries both the bootstrap and node-wide current/cap), and the live cap via
+carries the bootstrap current/cap), and the live cap via
 `[bondy_oplog, sync_scheduler, live_capped]`.
 
 **Fence exemption.** An instance that backs the auth freshness fence is
@@ -124,11 +125,14 @@ few, so the bounded over-budget is an acceptable trade for auth availability.
 
 The concurrency cap bounds AAE *in aggregate*; the load-reactive yield adds the
 *temporal* dimension. Even three concurrent syncs add scheduler pressure, and
-during a routing burst that pressure competes with the node's real job. When on
-(opt-in via `aae_load_adaptive`; off by default), the scheduler samples a
-node-load signal once per tick and, while the node is backlogged, **yields** —
-skipping its throttleable dispatches for that tick — so background reconciliation
-steps aside for routing.
+during a routing burst that pressure competes with the node's real job. The
+scheduler samples a node-load signal once per tick. When the yield is on (opt-in
+via `aae_load_adaptive`; off by default) and the node is backlogged, the
+scheduler **yields** — skipping its throttleable dispatches for that tick — so
+background reconciliation steps aside for routing. With the yield off the
+scheduler still samples and publishes the signal (`current_load` in `info/0`),
+so an operator can read a node's load against the threshold before turning the
+yield on.
 
 The signal is a BEAM primitive, read directly (no dependency on `bondy_router`
 or any higher layer): `erlang:statistics(run_queue) ÷ schedulers_online`, the
@@ -143,9 +147,12 @@ The yield is **soft and fence-safe**:
 
 - In-flight sessions are never aborted — only *new* dispatches are deferred. The
   deferred shards stay in their lifecycle and retry on the next quiet tick.
-- It gates only the throttleable work: `pre_bootstrap` snapshot ships (the
-  heaviest operation, and a `pre_bootstrap` instance serves no reads yet) and
-  non-fence `live` syncs. Fence-backers bypass the yield exactly as they bypass
+- It gates only the non-fence `live` syncs. A bootstrap, first or repeated,
+  is not deferred: the instance that asks for one is missing data that its
+  node serves reads from (a restarted node's routing table), and the load
+  that would defer it can last as long as this node is busy
+  (`bondy_registry_rib_restart_SUITE:registry_bootstraps_while_node_yields`).
+  Fence-backers bypass the yield exactly as they bypass
   the cap — their freshness bump must land within `auth_max_lag` or the read-side
   fence refuses authentication, so they sync every tick regardless of load.
 - It cannot affect correctness, only convergence latency: deferring AAE while
@@ -155,7 +162,6 @@ The yield is **soft and fence-safe**:
 
 Telemetry: `[bondy_oplog, sync_scheduler, load_yield]` fires on each tick the
 node yields (carrying the smoothed `run_queue_ratio`), and
-`[bondy_oplog, sync_scheduler, bootstrap_load_deferred]` /
 `[bondy_oplog, sync_scheduler, live_load_deferred]` on each deferred dispatch.
 
 ## Bootstrap retry backoff
@@ -249,16 +255,20 @@ session's exit reason carries `{peer_pages_unavailable, _}`, the
 instance is flagged for re-bootstrap
 (`[bondy_oplog, sync_scheduler, rebootstrap_scheduled]` telemetry fires)
 and, from the next tick, its live dispatch is replaced by a bootstrap
-dispatch routed through the regular bootstrap gates (load yield, retry
-backoff, both concurrency caps). The peer that reported the
+dispatch routed through the regular bootstrap gates (retry backoff, the
+bootstrap budget). The peer that reported the
 unavailability is offered first to the peer strategy — it certifiably
 holds a snapshot covering the reclaimed pages — but any member does:
 reclamation only ever discards what EVERY member confirmed holding.
 While the re-bootstrap session is in flight no live syncs are dispatched
 for the instance (they would fail with the same reason and waste cap
-slots); a failed re-bootstrap re-enters via the normal live path — the
-next unavailable pull re-flags it, and the bootstrap backoff paces the
-retries.
+slots). The flag is dropped when the session ends, so a failed re-bootstrap
+re-enters via the normal live path — the next unavailable pull re-flags it,
+and the bootstrap backoff paces the retries. A session the peer refused
+because it serves as many bootstraps as it may
+(`bondy_oplog_catalogue_cursor:mint/7`) keeps the flag: nothing was tried,
+and the same re-bootstrap is dispatched again after the backoff
+(`bondy_registry_rib_restart_SUITE:refused_rebootstrap_stays_scheduled`).
 
 ## Re-bootstrap on a standing frontier gap
 
@@ -612,6 +622,9 @@ handle_info({'DOWN', _MonRef, process, Pid, Reason}, State) ->
             %% peer reclaimed pages we still need — no retry can succeed, so
             %% the instance is flagged for a snapshot re-bootstrap instead.
             Kind =:= bootstrap andalso update_backoff(InstanceId, Reason),
+            Kind =:= bootstrap andalso
+                Reason =/= {bootstrap_catalogue_failed, busy} andalso
+                ets:delete(?REBOOTSTRAP_TAB, InstanceId),
             Kind =:= live andalso
                 maybe_flag_rebootstrap(InstanceId, Peer, Reason),
             telemetry:execute(
@@ -676,11 +689,7 @@ rotate(L, N) ->
 %% @private
 update_load(Prev) ->
     Enabled = bondy_oplog_config:aae_load_adaptive(),
-    Sample =
-        case Enabled of
-            true -> node_run_queue_ratio();
-            false -> 0.0
-        end,
+    Sample = node_run_queue_ratio(),
     Threshold = bondy_oplog_config:aae_load_run_queue_threshold(),
     {Ewma, Yield} = load_decide(Enabled, Sample, Prev, Threshold),
     publish_load(Ewma, Yield),
@@ -1003,31 +1012,11 @@ default_dispatch(InstanceId, Peers) ->
 %% @private
 %% Two gates before dispatch:
 %%   1. Per-instance backoff (set on previous session failure).
-%%   2. Global in-flight cap.
+%%   2. The bootstrap budget (`max_inflight_bootstraps`).
 %% Backoff is checked first because an instance in backoff should
-%% not count against the cap — other instances still get a slot.
-%% Returns `dispatched | skipped` so the re-bootstrap path can tell
-%% whether its pending flag was consumed this tick.
+%% not count against the budget — other instances still get a slot.
+%% Returns `dispatched | skipped`.
 maybe_dispatch_bootstrap(InstanceId, Peers) ->
-    %% Load gate first (cheapest, node-global): the snapshot ship is the
-    %% heaviest AAE operation and a `pre_bootstrap` instance serves no reads
-    %% yet, so deferring it for a busy tick costs nothing but convergence
-    %% latency. No fence exemption applies — a bootstrapping instance cannot
-    %% back the fence (it has no data to bump).
-    case load_yielding() of
-        true ->
-            telemetry:execute(
-                [bondy_oplog, sync_scheduler, bootstrap_load_deferred],
-                #{run_queue_ratio => current_load()},
-                #{instance_id => InstanceId}
-            ),
-            skipped;
-        false ->
-            maybe_dispatch_bootstrap_backoff_check(InstanceId, Peers)
-    end.
-
-%% @private
-maybe_dispatch_bootstrap_backoff_check(InstanceId, Peers) ->
     case backoff_remaining(InstanceId) of
         {Wait, FailCount} when Wait > 0 ->
             telemetry:execute(
@@ -1041,28 +1030,19 @@ maybe_dispatch_bootstrap_backoff_check(InstanceId, Peers) ->
     end.
 
 %% @private
-%% Two caps gate a bootstrap dispatch and both must have headroom: the node-wide
-%% AAE cap (`aae_max_concurrency`) over ALL in-flight sync sessions, the single
-%% operator-facing limit on concurrent AAE syncs, and the narrower
-%% bootstrap-only sub-cap (`max_inflight_bootstraps`) for operators who want to
-%% throttle the expensive snapshot ship below it. Crossing either skips
-%% silently: the instance stays `pre_bootstrap` and the next tick retries,
-%% advancing the round-robin peer counter.
+%% Bootstraps have their own budget, `max_inflight_bootstraps`. The node-wide
+%% cap (`aae_max_concurrency`) is not consulted: live sessions that bypass it
+%% (`backs_fence/1`) would otherwise hold every slot a bootstrap must fit under.
+%% Over the budget the dispatch is skipped: the instance keeps its pending state
+%% and the next tick retries, advancing the round-robin peer counter.
 maybe_dispatch_bootstrap_cap_check(InstanceId, Peers) ->
     BootCap = bondy_oplog_config:max_inflight_bootstraps(),
-    NodeCap = bondy_oplog_config:aae_max_concurrency(),
     BootCount = inflight_bootstrap_count(),
-    Total = inflight_count(),
-    case BootCount >= BootCap orelse Total >= NodeCap of
+    case BootCount >= BootCap of
         true ->
             telemetry:execute(
                 [bondy_oplog, sync_scheduler, bootstrap_capped],
-                #{
-                    current => BootCount,
-                    cap => BootCap,
-                    node_current => Total,
-                    node_cap => NodeCap
-                },
+                #{current => BootCount, cap => BootCap},
                 #{instance_id => InstanceId}
             ),
             skipped;
@@ -1150,7 +1130,7 @@ at_node_cap() ->
 
 %% @private
 %% In-flight count restricted to bootstrap sessions, for the narrower
-%% `max_inflight_bootstraps` sub-cap and `info/0` reporting.
+%% `max_inflight_bootstraps` budget and `info/0` reporting.
 inflight_bootstrap_count() ->
     select_inflight_count({'_', '_', bootstrap, '_', '_'}).
 
@@ -1475,25 +1455,22 @@ owed_rebootstrap(InstanceId) ->
 
 %% @private
 %% Dispatches the re-bootstrap through the same gate chain as a `pre_bootstrap`
-%% dispatch (load yield -> retry backoff -> both caps), so a re-bootstrapping
+%% dispatch (load yield -> retry backoff -> bootstrap budget), so a re-bootstrapping
 %% live instance competes for slots and paces retries like any other bootstrap.
 %% The flagging peer is offered first, but any member's snapshot covers the
 %% reclaimed pages (reclamation requires all-member confirmation), so the rest
 %% of the peer list stays as fallback for the configured strategy. The pending
-%% flag is consumed only when a session actually dispatches.
+%% flag outlives the dispatch: the `'DOWN'` handler drops it when the session
+%% ends, unless the peer refused it as busy. Until then `rebootstrap_state/1`
+%% answers `inflight`, so nothing else is dispatched for the instance.
 maybe_dispatch_rebootstrap(InstanceId, Peer, Peers) ->
     Candidates =
         case lists:member(Peer, Peers) of
             true -> [Peer | lists:delete(Peer, Peers)];
             false -> Peers
         end,
-    case maybe_dispatch_bootstrap(InstanceId, Candidates) of
-        dispatched ->
-            true = ets:delete(?REBOOTSTRAP_TAB, InstanceId),
-            ok;
-        skipped ->
-            ok
-    end.
+    _ = maybe_dispatch_bootstrap(InstanceId, Candidates),
+    ok.
 
 %% @private
 %% Decides whether this tick dispatches a live sync for the instance, recording

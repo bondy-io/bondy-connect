@@ -28,3 +28,7 @@ proofs
 ## context so editing it does not bust the release build cache.
 harness/m0-fly-spike/config
 harness/perf-cluster/config
+
+## Run data of the fleet-scale harness (samples, logs). It reached several
+## hundred MB and was uploaded with every remote build.
+harness/fleet-scale/out

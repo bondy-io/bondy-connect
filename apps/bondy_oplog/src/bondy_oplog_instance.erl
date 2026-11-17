@@ -2568,16 +2568,17 @@ init({InstanceId, Opts}) ->
             undefined -> undefined;
             {K0, _V0} -> K0
         end,
-    case LastMSTKey of
-        undefined when Watermark =/= undefined ->
-            _ = bondy_connect_hlc:update(
-                HLC, bondy_oplog_event:key_hlc(Watermark)
-            );
-        undefined ->
-            ok;
-        K ->
-            _ = bondy_connect_hlc:update(HLC, bondy_oplog_event:key_hlc(K))
-    end,
+    _ =
+        case LastMSTKey of
+            undefined when Watermark =/= undefined ->
+                _ = bondy_connect_hlc:update(
+                    HLC, bondy_oplog_event:key_hlc(Watermark)
+                );
+            undefined ->
+                ok;
+            K ->
+                _ = bondy_connect_hlc:update(HLC, bondy_oplog_event:key_hlc(K))
+        end,
     %% Seed Seq similarly: if the MST has local-origin events, advance
     %% the Seq counter to dominate the highest seen.
     MaxLocalInstalledSeq =
@@ -4317,14 +4318,15 @@ do_integrate_peer_root(PeerRoot, #state{mst = MST0} = State0) ->
     %% our local clock. Advance the HLC to dominate the merged tree's
     %% max key so subsequent local appends sort after every received
     %% event — and stay above any future watermark.
-    case bondy_mst:last(MST2) of
-        undefined ->
-            ok;
-        {LastKey, _V} ->
-            _ = bondy_connect_hlc:update(
-                State#state.hlc, bondy_oplog_event:key_hlc(LastKey)
-            )
-    end,
+    _ =
+        case bondy_mst:last(MST2) of
+            undefined ->
+                ok;
+            {LastKey, _V} ->
+                _ = bondy_connect_hlc:update(
+                    State#state.hlc, bondy_oplog_event:key_hlc(LastKey)
+                )
+        end,
     %% Re-seed `max_local_installed_seq` from the merged tree: a sync can echo
     %% our own events back to us, and when the applier later dispatches those
     %% same WAL entries the `is_fast_install` predicate would take the fast path

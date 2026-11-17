@@ -20,6 +20,7 @@ with jitter.
     mode => jitter
 }).
 
+-type retry_result() :: ok | {ok, term()} | {error, term()}.
 -type retry_opts() :: #{
     max_retries => pos_integer() | infinity,
     base_delay => pos_integer(),
@@ -142,7 +143,7 @@ Calls retry/2 with the default the following default options:
 - `max_delay` = 5000 i.e. 5 seconds
 - `mode` = jitter
 """.
--spec retry(fun(() -> resulto:t())) -> resulto:t().
+-spec retry(fun(() -> retry_result())) -> retry_result().
 
 retry(Fun) ->
     retry(Fun, ?DEFAULT_RETRY_OPTS).
@@ -192,7 +193,7 @@ end, 10, 1000, 30000).
 Notice this function will not catch exceptions and thus there will be no retries
 in that scenario.
 """.
--spec retry(fun(() -> resulto:t()), retry_opts()) -> resulto:t().
+-spec retry(fun(() -> retry_result()), retry_opts()) -> retry_result().
 
 retry(Fun, Opts) ->
     State = maps:merge(?DEFAULT_RETRY_OPTS, Opts),

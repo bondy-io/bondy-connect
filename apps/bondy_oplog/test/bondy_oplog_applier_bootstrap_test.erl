@@ -6,97 +6,26 @@
 %% The catalogue-snapshot install path writes cell frames straight into the
 %% projection and emits no per-cell merge event, so a table whose reactor
 %% DERIVES state from that projection would never be told it arrived. It is
-%% announced once per install group instead
+%% announced once per install instead
 %% (`bondy_oplog_core:publish_bootstrap/2`).
 %%
-%% These pin the two conditions guarding that announcement. Both are
-%% load-bearing in opposite directions: announcing when nothing was installed
-%% makes every skipped batch wake every subscriber, and failing to announce
-%% when something WAS installed is the original defect.
+%% These pin that an install reaches a subscriber, and that a table which did
+%% not opt in stays silent. When and how often an install announces is pinned
+%% on real nodes by
+%% `bondy_registry_rib_restart_SUITE:bootstrap_announces_once_per_install/1`.
 
 -module(bondy_oplog_applier_bootstrap_test).
 
 -include_lib("eunit/include/eunit.hrl").
 
--define(NS, main_security_groups).
 -define(BUCKET, <<"announced_table">>).
-
-%% The table opted in (`publish => true` gave it a `publish_ns`) and this
-%% group installed cells: announce, under the table's own namespace.
-announces_when_cells_were_installed_test() ->
-    ?assertEqual(
-        {publish, ?NS},
-        bondy_oplog_applier:bootstrap_publish_decision(
-            #{publish_ns => ?NS}, #{installed => 0}, #{installed => 3}
-        )
-    ).
-
-%% The counts accumulate ACROSS groups in a batch, so the decision must be
-%% made on this group's delta, not on the batch total — otherwise the second
-%% group in a batch announces on the back of the first group's work.
-announces_on_this_groups_delta_not_the_batch_total_test() ->
-    ?assertEqual(
-        {publish, ?NS},
-        bondy_oplog_applier:bootstrap_publish_decision(
-            #{publish_ns => ?NS}, #{installed => 10}, #{installed => 11}
-        )
-    ),
-    ?assertEqual(
-        skip,
-        bondy_oplog_applier:bootstrap_publish_decision(
-            #{publish_ns => ?NS}, #{installed => 10}, #{installed => 10}
-        ),
-        "a group that installed nothing must not ride a sibling's count"
-    ).
-
-%% No cell of the group landed (none decoded): nothing was replaced, so there
-%% is nothing to rebuild from.
-skips_when_nothing_was_installed_test() ->
-    ?assertEqual(
-        skip,
-        bondy_oplog_applier:bootstrap_publish_decision(
-            #{publish_ns => ?NS}, #{installed => 0}, #{installed => 0}
-        )
-    ).
-
-%% A table that did not declare `publish => true` has no subscribers to tell.
-skips_when_the_table_did_not_opt_in_test() ->
-    ?assertEqual(
-        skip,
-        bondy_oplog_applier:bootstrap_publish_decision(
-            #{}, #{installed => 0}, #{installed => 5}
-        )
-    ),
-    ?assertEqual(
-        skip,
-        bondy_oplog_applier:bootstrap_publish_decision(
-            #{publish_ns => undefined}, #{installed => 0}, #{installed => 5}
-        )
-    ).
-
-%% Totality: the accumulator is built by the install fold, but the decision
-%% must not assume the key is present.
-tolerates_absent_counters_test() ->
-    ?assertEqual(
-        skip,
-        bondy_oplog_applier:bootstrap_publish_decision(
-            #{publish_ns => ?NS}, #{}, #{}
-        )
-    ),
-    ?assertEqual(
-        {publish, ?NS},
-        bondy_oplog_applier:bootstrap_publish_decision(
-            #{publish_ns => ?NS}, #{}, #{installed => 1}
-        )
-    ).
 
 %% =============================================================================
 %% The wiring: a snapshot install actually reaches a subscriber
 %% =============================================================================
 %%
-%% The decision tests above pin WHEN an install should announce itself. This
-%% pins that it DOES — end to end, from `bondy_oplog_applier:rederive_projection_sync/2` through
-%% `maybe_publish_bootstrap/4` and the dispatcher to a live subscriber.
+%% End to end, from `bondy_oplog_applier:rederive_projection_sync/2` through
+%% `commit_stage/4` and the dispatcher to a live subscriber.
 %%
 %% WHY HERE RATHER THAN IN THE CLUSTER SUITE. `bondy_registry_rib_restart_SUITE`
 %% asserts this for the EPHEMERAL registry tables, but its durable half is only

@@ -96,7 +96,7 @@ unwrap({sensitive, Fun}) when is_function(Fun, 0) ->
     Class :: error | exit | throw,
     Reason :: term(),
     Stacktrace :: erlang:raise_stacktrace()
-) -> badarg.
+) -> no_return().
 
 raise(Class, Reason, Stacktrace0) ->
     Stacktrace = prune_stacktrace(Stacktrace0),

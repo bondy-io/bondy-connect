@@ -137,6 +137,9 @@ Neither condition subsumes the other —
 -define(AAE_ROUND_BUDGET_SLACK, 8).
 -define(AAE_ROUND_BUDGET_FLOOR, 64).
 
+%% How long `release_snapshot/5` waits for the peer, in milliseconds.
+-define(RELEASE_TIMEOUT, 1000).
+
 %% =============================================================================
 %% API
 %% =============================================================================
@@ -300,9 +303,11 @@ bootstrap_catalogue(Instance, Peer, Opts) when is_binary(Instance) ->
         Instance, Peer, Opts, Transport, TransportOpts, WasLive
     ),
     Duration = erlang:monotonic_time() - Start,
+    %% `busy` is the peer's serve limit, not a failure of this session.
     Outcome =
         case Result of
             {ok, _} -> ok;
+            {error, busy} -> busy;
             {error, _} -> error
         end,
     telemetry:execute(
@@ -357,11 +362,8 @@ do_bootstrap_snapshot(Instance, Peer, Opts, Transport, TransportOpts, WasLive) -
                         {Watermark, Cursor, PeerFrontier, Token}
                     );
                 {error, _} = E ->
-                    _ = Transport:request(
-                        Peer,
-                        Instance,
-                        {release_catalogue_snapshot, Cursor},
-                        TransportOpts
+                    ok = release_snapshot(
+                        Instance, Peer, Transport, TransportOpts, Cursor
                     ),
                     E
             end;
@@ -403,8 +405,30 @@ install_snapshot(
             end;
         {error, _} = E ->
             _ = bondy_oplog_instance:abort_install(Instance, Token),
+            ok = release_snapshot(
+                Instance, Peer, Transport, TransportOpts, Cursor
+            ),
             E
     end.
+
+%% @private
+%% Tells the peer this session will read `Cursor` no further. Until the peer
+%% drops the cursor it holds the peer's own install of the instance
+%% (`bondy_oplog_instance:begin_install/3`) and counts against the peer's
+%% serve limit (`bondy_oplog_catalogue_cursor:mint/7`); a request that fails
+%% leaves it to expire. The request waits at most `?RELEASE_TIMEOUT`, so that
+%% a session whose stream failed on a peer that does not answer ends, and
+%% frees its bootstrap slot, without a second full request timeout.
+%% `bondy_registry_rib_restart_SUITE:failed_bootstrap_releases_the_serving_slot`
+%% covers a stream that fails.
+release_snapshot(Instance, Peer, Transport, TransportOpts, Cursor) ->
+    _ = Transport:request(
+        Peer,
+        Instance,
+        {release_catalogue_snapshot, Cursor},
+        TransportOpts#{timeout => ?RELEASE_TIMEOUT}
+    ),
+    ok.
 
 %% @private
 finish_install(
@@ -675,6 +699,19 @@ start_bootstrap_catalogue(Instance, Peer, Opts) ->
         case bootstrap_catalogue(Instance, Peer, Opts) of
             {ok, _} ->
                 ok;
+            {error, busy} ->
+                %% The peer serves as many bootstraps as it may
+                %% (`bondy_oplog_catalogue_cursor:mint/7`): its admission
+                %% decision, not a fault. The exit reason puts the instance
+                %% in the scheduler's retry backoff.
+                ?LOG_DEBUG(#{
+                    description =>
+                        "The peer is serving as many bootstraps as it may; "
+                        "this one is retried after the backoff",
+                    instance => Instance,
+                    peer => Peer
+                }),
+                exit({bootstrap_catalogue_failed, busy});
             {error, Reason} ->
                 ?LOG_WARNING(#{
                     description => bootstrap_failure_description(Reason),

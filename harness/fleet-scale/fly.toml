@@ -70,6 +70,14 @@ kill_timeout   = "30s"
   guest_path = "/bondy/etc/security_config.json"
   local_path = "harness/fleet-scale/config/security_config.json"
 
+# Without a volume /bondy/data is on the root filesystem, which Fly rebuilds on
+# every machine restart: the node then comes back with an empty database
+# (observed in run T10 of restart-sync.sh).
+[mounts]
+  source       = "bondy_data"
+  destination  = "/bondy/data"
+  initial_size = "10gb"
+
 [[metrics]]
   port = 18081
   path = "/metrics"

@@ -78,6 +78,7 @@ here.
 -export([set_bootstrap_peer_strategy/1]).
 -export([max_inflight_bootstraps/0]).
 -export([set_max_inflight_bootstraps/1]).
+-export([max_served_bootstraps/0]).
 -export([bootstrap_retry_base_ms/0]).
 -export([set_bootstrap_retry_base_ms/1]).
 -export([bootstrap_retry_max_ms/0]).
@@ -378,8 +379,12 @@ set_bootstrap_peer_strategy(S) when
 ->
     application:set_env(?APP, bootstrap_peer_strategy, S).
 
--doc "Maximum concurrent bootstrap sessions in flight (default `4`).".
--spec max_inflight_bootstraps() -> pos_integer().
+-doc """
+Maximum concurrent bootstrap sessions in flight (default `4`). This is the
+whole admission budget for bootstraps: `aae_max_concurrency/0` does not limit
+them. `0` quiesces new bootstrap dispatch.
+""".
+-spec max_inflight_bootstraps() -> non_neg_integer().
 
 max_inflight_bootstraps() ->
     application:get_env(?APP, max_inflight_bootstraps, 4).
@@ -392,6 +397,17 @@ dispatch (in-flight sessions drain naturally).
 
 set_max_inflight_bootstraps(N) when is_integer(N), N >= 0 ->
     application:set_env(?APP, max_inflight_bootstraps, N).
+
+-doc """
+Maximum bootstrap sessions this node serves to its peers at once (default
+`8`). A peer that asks for one more is refused and retries after its
+bootstrap backoff. `0` serves none, and so does a value that is not an
+integer. `max_inflight_bootstraps/0` is the asking side's limit.
+""".
+-spec max_served_bootstraps() -> non_neg_integer().
+
+max_served_bootstraps() ->
+    application:get_env(?APP, max_served_bootstraps, 8).
 
 -doc "Bootstrap retry backoff base in milliseconds (default `500`).".
 -spec bootstrap_retry_base_ms() -> non_neg_integer().
@@ -449,18 +465,20 @@ sync_session_opts() ->
     application:get_env(?APP, sync_session_opts, #{}).
 
 -doc """
-Maximum number of AAE sync sessions allowed to run concurrently on this node
-(default `3`).
+Maximum number of AAE live sync sessions allowed to run concurrently on this
+node (default `3`). Bootstraps are admitted against `max_inflight_bootstraps/0`
+instead.
 
 AAE is background work subordinate to routing — this cap keeps it from
-saturating the node. It governs *speed and fairness*, never the memory ceiling:
-the per-round page batch is `aae_max_pages_in_flight/0 ÷` this value
-(`aae_pages_per_round/0`), so raising concurrency shrinks each session's batch
-and the node-wide page budget stays fixed. More concurrency therefore means
-more peers/shards make progress at once (no shard starves behind a single
-serial sync), at the cost of each session running slower — NOT more RAM. `1`
-serialises AAE (simplest, but a busy node may never schedule some shards); `3`
-is a sane fairness default.
+saturating the node. It governs *speed and fairness*: the per-round page batch
+is `aae_max_pages_in_flight/0 ÷` this value (`aae_pages_per_round/0`), so
+raising concurrency shrinks each session's batch. More concurrency therefore
+means more peers/shards make progress at once (no shard starves behind a
+single serial sync), at the cost of each session running slower. `1`
+serialises the capped sessions (simplest, but a busy node may never schedule
+some shards); `3` is a sane fairness default. The live sessions of the shards
+that back the auth fence are not capped
+(`bondy_oplog_sync_scheduler:do_maybe_dispatch_live/2`).
 """.
 -spec aae_max_concurrency() -> pos_integer().
 
@@ -474,14 +492,14 @@ set_aae_max_concurrency(N) when is_integer(N), N >= 1 ->
     application:set_env(?APP, aae_max_concurrency, N).
 
 -doc """
-Node-wide budget, in MST pages, for AAE reconciliation in flight at any instant
-(default `2048`).
+Budget, in MST pages, for AAE reconciliation in flight (default `2048`).
 
 This budget bounds AAE's peak memory. A sync session pulls missing pages from
-its peer in rounds, and each of the `aae_max_concurrency/0` sessions fetches at
-most `aae_pages_per_round/0` pages per round, so total in-flight pages stay
-close to this budget regardless of concurrency or dataset size. A larger budget
-syncs faster but raises the peak; a smaller budget is gentler on RAM and slower.
+its peer in rounds of at most `aae_pages_per_round/0` pages, so the
+`aae_max_concurrency/0` capped sessions hold about this budget between them,
+whatever the dataset size. A session that cap does not limit can add one more
+round of that size. A larger budget syncs faster but raises the peak; a
+smaller budget is gentler on RAM and slower.
 """.
 -spec aae_max_pages_in_flight() -> pos_integer().
 
@@ -493,9 +511,8 @@ The per-round page batch a single AAE session may pull, derived as
 `aae_max_pages_in_flight/0 ÷ aae_max_concurrency/0` (at least `1`).
 
 This is the value the sync session uses to bound `get_pages`. Dividing the
-node-wide budget by the concurrency is what makes the memory ceiling
-independent of how many sessions run: 1 session pulls big batches; 3 sessions
-each pull a third — same node-wide peak, three-way fairness, each a bit slower.
+budget by the concurrency keeps what the capped sessions hold independent of
+their number: 1 session pulls big batches; 3 sessions each pull a third.
 """.
 -spec aae_pages_per_round() -> pos_integer().
 
@@ -564,7 +581,7 @@ time from the node's real job. It is a soft, per-tick yield read from a smoothed
 node-load signal (`aae_load_run_queue_threshold/0`): in-flight sessions are never
 aborted and the deferred shards retry on the next quiet tick. Instances that back
 the authentication freshness fence are exempt (as they are from the cap), so the
-yield never affects auth availability.
+yield never affects auth availability. Bootstraps are not deferred.
 
 Off by default because the load signal is environment-sensitive and the cap plus
 the live throttle already keep AAE subordinate to routing; enable it where a

@@ -70,7 +70,7 @@ partisan_gen_server:call(
 | `get_origins`                            | `{ok, [origin()]}`                                                     |
 | `get_retired`                            | `{ok, [origin()]}`                                                     |
 | `{get_pages, Set}`                       | `{ok, #{hash() => page()}}`                                            |
-| `get_catalogue_snapshot_init`            | `{ok, no_snapshot}` \| `{ok, {init, {watermark(), cursor(), [bucket()]}}}` \| `{error, {refold_owed, Id}}` |
+| `get_catalogue_snapshot_init`            | `{ok, no_snapshot}` \| `{ok, {init, {watermark(), cursor(), [bucket()]}}}` \| `{error, {refold_owed, Id}}` \| `{error, busy}` |
 | `{get_catalogue_snapshot_next, Cursor}`  | `{ok, {batch, {cursor(), [cell()]}}}` \| `{ok, {done, []}}` \| `{error, cursor_expired}` |
 | `{release_catalogue_snapshot, Cursor}`   | `{ok, ok}`                                                             |
 

@@ -55,8 +55,9 @@ Subscribers receive one of
 {bondy_oplog_core_bootstrap_event, Namespace, Bucket}                %% snapshot install
 ```
 
-The third is published once per table when a catalogue-snapshot bootstrap
-installs cells into that table's projection WHOLESALE. It carries no key,
+The third is published once per table each time a catalogue-snapshot bootstrap
+of one of its shards has finished installing cells into that table's
+projection WHOLESALE (`bondy_oplog_applier:commit_stage/4`). It carries no key,
 because no individual key changed in a way a subscriber could diff: the whole
 projection was replaced. A subscriber that DERIVES state from a table (rather
 than merely invalidating on change) must rebuild that state when it arrives —

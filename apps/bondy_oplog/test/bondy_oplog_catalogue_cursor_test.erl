@@ -36,8 +36,8 @@ cursor_test_() ->
 mint_returns_opaque_binary() ->
     InstId = mk_id(),
     NS = ns_of(InstId),
-    Cursor = bondy_oplog_catalogue_cursor:mint(
-        InstId, NS, primary, 0, <<>>, 42
+    {ok, Cursor} = bondy_oplog_catalogue_cursor:mint(
+        InstId, NS, primary, 0, <<>>, 42, []
     ),
     ?assert(is_binary(Cursor)),
     ?assertEqual(16, byte_size(Cursor)),
@@ -50,8 +50,8 @@ lookup_unknown_returns_not_found() ->
 lookup_after_mint_returns_state() ->
     InstId = mk_id(),
     NS = ns_of(InstId),
-    Cursor = bondy_oplog_catalogue_cursor:mint(
-        InstId, NS, primary, 0, <<"bkt">>, 100
+    {ok, Cursor} = bondy_oplog_catalogue_cursor:mint(
+        InstId, NS, primary, 0, <<"bkt">>, 100, []
     ),
     {ok, State} = bondy_oplog_catalogue_cursor:lookup(Cursor),
     ?assertMatch(
@@ -71,8 +71,8 @@ lookup_after_mint_returns_state() ->
 advance_updates_last_key() ->
     InstId = mk_id(),
     NS = ns_of(InstId),
-    Cursor = bondy_oplog_catalogue_cursor:mint(
-        InstId, NS, primary, 0, <<>>, 0
+    {ok, Cursor} = bondy_oplog_catalogue_cursor:mint(
+        InstId, NS, primary, 0, <<>>, 0, []
     ),
     ok = bondy_oplog_catalogue_cursor:advance(Cursor, <<"k1">>),
     {ok, S1} = bondy_oplog_catalogue_cursor:lookup(Cursor),
@@ -92,8 +92,8 @@ advance_unknown_returns_not_found() ->
 discard_removes_cursor() ->
     InstId = mk_id(),
     NS = ns_of(InstId),
-    Cursor = bondy_oplog_catalogue_cursor:mint(
-        InstId, NS, primary, 0, <<>>, 0
+    {ok, Cursor} = bondy_oplog_catalogue_cursor:mint(
+        InstId, NS, primary, 0, <<>>, 0, []
     ),
     ?assertMatch({ok, _}, bondy_oplog_catalogue_cursor:lookup(Cursor)),
     ok = bondy_oplog_catalogue_cursor:discard(Cursor),
@@ -106,8 +106,12 @@ two_cursors_are_independent() ->
     Inst2 = mk_id(),
     NS1 = ns_of(Inst1),
     NS2 = ns_of(Inst2),
-    C1 = bondy_oplog_catalogue_cursor:mint(Inst1, NS1, primary, 0, <<>>, 10),
-    C2 = bondy_oplog_catalogue_cursor:mint(Inst2, NS2, primary, 0, <<>>, 20),
+    {ok, C1} = bondy_oplog_catalogue_cursor:mint(
+        Inst1, NS1, primary, 0, <<>>, 10, []
+    ),
+    {ok, C2} = bondy_oplog_catalogue_cursor:mint(
+        Inst2, NS2, primary, 0, <<>>, 20, []
+    ),
     ?assertNotEqual(C1, C2),
     ok = bondy_oplog_catalogue_cursor:advance(C1, <<"only_c1">>),
     {ok, S1} = bondy_oplog_catalogue_cursor:lookup(C1),
@@ -120,15 +124,19 @@ two_cursors_are_independent() ->
     ok = bondy_oplog_catalogue_cursor:discard(C2).
 
 cursor_distinct_per_mint() ->
+    %% One at a time: the node holds a bounded number of open cursors
+    %% (`bondy_oplog_config:max_served_bootstraps/0`).
     Cursors = [
-        bondy_oplog_catalogue_cursor:mint(
-            mk_id(), n, primary, 0, <<>>, 0
-        )
+        begin
+            {ok, C} = bondy_oplog_catalogue_cursor:mint(
+                mk_id(), n, primary, 0, <<>>, 0, []
+            ),
+            ok = bondy_oplog_catalogue_cursor:discard(C),
+            C
+        end
      || _ <- lists:seq(1, 50)
     ],
-    ?assertEqual(50, length(lists:usort(Cursors))),
-    [bondy_oplog_catalogue_cursor:discard(C) || C <- Cursors],
-    ok.
+    ?assertEqual(50, length(lists:usort(Cursors))).
 
 %% =============================================================================
 %% Helpers

@@ -117,19 +117,21 @@ stop(#{name := Name} = L) ->
 suspend(#{name := Name}) ->
     %% `ranch_server:get_listener_sup/1` raises `badarg` for a listener that
     %% is not running: a disabled one, or one already stopped.
-    try
-        ranch:suspend_listener(Name)
-    catch
-        error:badarg -> ok
-    end,
+    _ =
+        try
+            ranch:suspend_listener(Name)
+        catch
+            error:badarg -> ok
+        end,
     ok.
 
 resume(#{name := Name}) ->
-    try
-        ranch:resume_listener(Name)
-    catch
-        error:badarg -> ok
-    end,
+    _ =
+        try
+            ranch:resume_listener(Name)
+        catch
+            error:badarg -> ok
+        end,
     ok.
 
 connections(#{name := Name}) ->

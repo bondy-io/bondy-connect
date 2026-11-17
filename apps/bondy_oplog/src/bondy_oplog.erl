@@ -109,6 +109,7 @@ Per-instance event operations pass through to
 -export([retention_decision/1]).
 
 %% Topology fingerprint (AAE compatibility handshake)
+-export([await_replicated/3]).
 -export([db_of/1]).
 -export([set_topology_fingerprint/2]).
 -export([topology_fingerprint/1]).
@@ -193,6 +194,13 @@ is reserved.
 stop_instance(InstanceId, _Opts) when is_binary(InstanceId) ->
     case bondy_oplog_instance_dyn_sup:stop_instance(InstanceId) of
         ok ->
+            %% No session can read a stopped instance again, and each open
+            %% one counts against `bondy_oplog_config:max_served_bootstraps/0`
+            %% until it expires
+            %% (`bondy_registry_rib_restart_SUITE:stopped_instance_drops_its_snapshot_sessions`).
+            %% A direct ETS delete: it needs the cursor table, which
+            %% `bondy_oplog_sup` starts before any instance.
+            ok = bondy_oplog_catalogue_cursor:discard_instance(InstanceId),
             %% Casts, so a registry a partial tree never started drops them.
             ok = bondy_oplog_peer_state:forget_instance(InstanceId),
             ok = bondy_oplog_quarantine:forget_instance(InstanceId);
@@ -589,6 +597,38 @@ db_of(InstanceId) when is_binary(InstanceId) ->
     bondy_oplog_registry:db(InstanceId).
 
 -doc """
+Waits, for at most `Timeout` milliseconds, until every peer `Peers` returns
+has confirmed that it holds the events this node wrote to the instances of
+`Db`. `Peers` is called at every check, so a peer it stops returning is no
+longer waited for.
+
+What is waited for is fixed at the call: for each instance, the seq its
+frontier holds for the instance's own origin once the appends before the call
+are applied (`await_apply/2`). A peer confirms it by the frontier it reports at
+the end of a sync session against this node (`bondy_oplog_peer_state`).
+Returns `timeout` when an instance did not apply in time or a peer is still
+behind.
+
+`bondy_graceful_stop_SUITE` covers one peer and one writer
+(`stop_retracts_registrations_on_peers`), two nodes that wait for each other
+(`stop_of_two_nodes_at_once_does_not_wait`) and a peer that leaves `Peers`
+during the wait (`stop_does_not_wait_for_a_peer_that_went_down`).
+""".
+-spec await_replicated(
+    Db :: atom(),
+    Peers :: fun(() -> [peer_id()]),
+    Timeout :: non_neg_integer()
+) -> ok | timeout.
+
+await_replicated(Db, Peers, Timeout) when is_function(Peers, 0) ->
+    Deadline = erlang:monotonic_time(millisecond) + Timeout,
+    Ids = [Id || Id <- bondy_oplog_registry:list(), db_of(Id) =:= Db],
+    maybe
+        {ok, Targets} ?= own_targets(Ids, Deadline, []),
+        await_confirmed(Targets, Peers, Deadline)
+    end.
+
+-doc """
 Record this node's frozen keying-topology fingerprint for `Db` (computed
 by `bondy_db_manifest:fingerprint/1`). Exchanged during anti-entropy so two
 nodes refuse to sync when they key data differently. Stored in
@@ -873,3 +913,58 @@ snapshot_summary(not_found) ->
     {false, undefined};
 snapshot_summary({ok, Key, _Value}) ->
     {true, Key}.
+
+%% @private
+%% `{InstanceId, Origin, Seq}` for each instance that holds events of its own
+%% origin.
+own_targets([], _Deadline, Acc) ->
+    {ok, Acc};
+own_targets([Id | Rest], Deadline, Acc) ->
+    case await_apply(Id, time_left(Deadline)) of
+        ok ->
+            Origin = bondy_oplog_registry:origin(Id),
+            Frontier = bondy_oplog_registry:frontier(Id),
+            case maps:get(Origin, Frontier, 0) of
+                0 -> own_targets(Rest, Deadline, Acc);
+                Seq -> own_targets(Rest, Deadline, [{Id, Origin, Seq} | Acc])
+            end;
+        {error, timeout} ->
+            timeout
+    end.
+
+%% @private
+%% Polls: `bondy_oplog_peer_state` notifies nobody when a peer reports.
+await_confirmed(Targets, Peers, Deadline) ->
+    Connected = Peers(),
+    case [T || T <- Targets, not confirmed(T, Connected)] of
+        [] ->
+            ok;
+        Behind ->
+            case time_left(Deadline) of
+                0 ->
+                    timeout;
+                Left ->
+                    ok = timer:sleep(min(Left, 50)),
+                    await_confirmed(Behind, Peers, Deadline)
+            end
+    end.
+
+%% @private
+confirmed({Id, Origin, Seq}, Peers) ->
+    Reported =
+        #{
+            Peer => Frontier
+         || #{peer := Peer, frontier := Frontier} <-
+                bondy_oplog_peer_state:get_instance_peer_states(Id, 0),
+            is_map(Frontier)
+        },
+    lists:all(
+        fun(Peer) ->
+            maps:get(Origin, maps:get(Peer, Reported, #{}), 0) >= Seq
+        end,
+        Peers
+    ).
+
+%% @private
+time_left(Deadline) ->
+    max(0, Deadline - erlang:monotonic_time(millisecond)).

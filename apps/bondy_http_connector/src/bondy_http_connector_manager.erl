@@ -116,7 +116,7 @@ service_readiness(ServiceName) ->
 -doc false.
 init([]) ->
     Services = application:get_env(bondy_http_connector, services, []),
-    ets:new(?READINESS_TAB, [
+    _ = ets:new(?READINESS_TAB, [
         named_table, protected, set, {read_concurrency, true}
     ]),
     State = #state{services = Services},

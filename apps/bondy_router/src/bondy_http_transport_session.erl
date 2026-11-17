@@ -556,7 +556,7 @@ handle_call({client_message, Data}, _From, State) ->
         {stop, _Reason, Bins, NewProtoState} ->
             S1 = State#state{protocol_state = NewProtoState},
             S2 = enqueue_replies(Bins, S1),
-            signal_sse_stop(Bins, S2),
+            _ = signal_sse_stop(Bins, S2),
             {stop, normal, ok, deliver_to_poller(S2)}
     end;
 handle_call({register_sse_stream, StreamPid, Mode}, _From, State) ->
