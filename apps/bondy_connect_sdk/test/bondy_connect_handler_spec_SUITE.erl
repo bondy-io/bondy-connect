@@ -26,8 +26,19 @@ all() ->
         normalize_return_error_uri_kwargs,
         normalize_return_invalid_noreply,
         normalize_return_invalid_missing_uri,
-        normalize_return_invalid_legacy_reply
+        normalize_return_invalid_legacy_reply,
+        normalize_return_invalid_payload,
+        normalize_return_invalid_error_uri
     ].
+
+init_per_suite(Config) ->
+    %% `normalize_return/1` checks an error URI as the ERROR constructor does,
+    %% which reads `bondy_wamp` app config.
+    {ok, _} = application:ensure_all_started(bondy_wamp),
+    Config.
+
+end_per_suite(_) ->
+    ok.
 
 %% A module:function/3 and /4 handler used by invoke_mf/invoke_mfa.
 echo(Args, KWArgs, Details) ->
@@ -135,3 +146,30 @@ normalize_return_invalid_legacy_reply(_) ->
     ?assertEqual(
         invalid, bondy_connect_handler_spec:normalize_return({reply, [1]})
     ).
+
+%% Each payload the YIELD or ERROR constructor refuses is invalid, so it can
+%% never reach a constructor.
+normalize_return_invalid_payload(_) ->
+    Uri = <<"com.app.error.nope">>,
+    [
+        ?assertEqual(
+            invalid, bondy_connect_handler_spec:normalize_return(R), R
+        )
+     || R <- [
+            {ok, #{args => not_a_list}},
+            {ok, #{args => [], kwargs => [not_a_map]}},
+            {ok, #{kwargs => not_a_map}},
+            {error, #{uri => Uri, args => not_a_list}},
+            {error, #{uri => Uri, kwargs => [not_a_map]}}
+        ]
+    ].
+
+normalize_return_invalid_error_uri(_) ->
+    [
+        ?assertEqual(
+            invalid,
+            bondy_connect_handler_spec:normalize_return({error, #{uri => U}}),
+            U
+        )
+     || U <- [<<>>, <<"bad uri!">>, <<"a..b">>]
+    ].

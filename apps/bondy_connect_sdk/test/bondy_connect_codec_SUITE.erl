@@ -39,7 +39,11 @@ all() ->
         codec_encode_oversize,
         codec_decode_oversize,
         codec_decode_corrupt_payload,
-        codec_decode_materialises_payload
+        codec_decode_materialises_payload,
+
+        %% serialize
+        serialize_refuses_what_the_serializer_cannot_write,
+        serialize_raises_on_a_term_that_is_not_a_message
     ].
 
 init_per_suite(Config) ->
@@ -249,3 +253,62 @@ materialises(Enc) ->
     #result{args = DArgs, kwargs = DKWArgs} = Decoded,
     ?assertEqual(Args, DArgs, {args, Enc}),
     ?assertEqual(KWArgs, DKWArgs, {kwargs, Enc}).
+
+%% =============================================================================
+%% SERIALIZE
+%% =============================================================================
+
+-doc """
+Each term the serializers were measured refusing (see
+`bondy_connect_codec:serialize/3`) is refused as unencodable, and each one a
+serializer writes is written. Each row reaches one of `serialize/3`'s catch
+clauses: json's `unsupported_type`, `invalid_byte` and `function_clause`;
+msgpack's and cbor's `{badarg, _}`, and `badarg` for an improper list.
+""".
+serialize_refuses_what_the_serializer_cannot_write(_) ->
+    %% {Name, Term, Serializers that refuse it}
+    Rows = [
+        {pid, self(), [json, msgpack, cbor]},
+        {ref, make_ref(), [json, msgpack, cbor]},
+        {'fun', fun() -> ok end, [json, msgpack, cbor]},
+        {tuple3, {a, b, c}, [json, msgpack, cbor]},
+        {bitstring, <<1:3>>, [json, msgpack, cbor]},
+        {non_utf8, <<255, 254>>, [json]},
+        {improper_list, [a | b], [json, msgpack, cbor]},
+        {pair_then_scalar, [{a, b}, 1], [json, msgpack, cbor]},
+        {improper_pair_head, [{a, b} | 1], [json, msgpack, cbor]},
+        {tuple_key, #{{a} => 1}, [json, msgpack, cbor]},
+        {integer_over_64_bits, 1 bsl 70, [msgpack]},
+        {nested_pid, #{<<"k">> => [self()]}, [json, msgpack, cbor]}
+    ],
+    [
+        begin
+            Msg = bondy_wamp_message:call(1, #{}, <<"com.example.p">>, [T]),
+            Expected =
+                case lists:member(S, Refusing) of
+                    true -> refused;
+                    false -> written
+                end,
+            Got =
+                case bondy_connect_codec:serialize(Msg, S, ?MAX) of
+                    {error, {unencodable, S}} -> refused;
+                    {ok, Bin} when is_binary(Bin) -> written
+                end,
+            ?assertEqual({Name, S, Expected}, {Name, S, Got})
+        end
+     || {Name, T, Refusing} <- Rows, S <- [json, msgpack, cbor]
+    ].
+
+-doc """
+A term that is not a WAMP record makes `bondy_wamp_encoding` raise `badarg`.
+That is a programming error, not an unencodable payload, so `serialize/3`
+lets it propagate for each serializer.
+""".
+serialize_raises_on_a_term_that_is_not_a_message(_) ->
+    [
+        ?assertError(
+            badarg,
+            bondy_connect_codec:serialize({not_a_wamp_record}, S, ?MAX)
+        )
+     || S <- [json, msgpack, cbor]
+    ].

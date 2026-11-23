@@ -164,18 +164,15 @@ handshake(Sub, #state{} = St) ->
 send(Msg, #state{encoding = Enc, max_message_length = Max} = St) when
     Enc =/= undefined
 ->
-    Payload = iolist_to_binary(bondy_wamp_encoding:encode(Msg, Enc)),
-    Size = byte_size(Payload),
-
-    case Size =< Max of
-        true ->
+    case bondy_connect_codec:serialize(Msg, Enc, Max) of
+        {ok, Payload} ->
             case request(post, path(St, <<"/send">>), Payload, St) of
                 {ok, 202, _Body} -> ok;
                 {ok, Status, Body} -> {error, {http_error, Status, Body}};
                 {error, _} = Error -> Error
             end;
-        false ->
-            {error, {message_too_large, Size, Max}}
+        {error, _} = Error ->
+            Error
     end.
 
 -spec ping(binary(), #state{}) -> ok | {error, term()}.

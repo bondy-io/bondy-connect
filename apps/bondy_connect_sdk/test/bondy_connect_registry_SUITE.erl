@@ -14,9 +14,9 @@
 
 all() ->
     [
-        declare_then_confirm_registration,
-        declare_then_confirm_subscription,
-        confirm_without_declare_is_noop,
+        confirm_registration_declares_and_establishes,
+        confirm_subscription_declares_and_establishes,
+        nothing_is_declared_before_confirmation,
         lookup_by_id_and_uri,
         forget_registration_keeps_declared,
         forget_subscription_keeps_declared,
@@ -26,47 +26,50 @@ all() ->
         clear_established_keeps_declared
     ].
 
-declare_then_confirm_registration(_) ->
+confirm_registration_declares_and_establishes(_) ->
     H = fun(_, _, _) -> ok end,
     R0 = bondy_connect_registry:new(),
-    R1 = bondy_connect_registry:declare_registration(
-        <<"a.b">>, H, #{x => 1}, R0
+    R1 = bondy_connect_registry:confirm_registration(
+        <<"a.b">>, H, #{x => 1}, 99, R0
     ),
-    %% Not established until confirmed.
-    ?assertEqual(error, bondy_connect_registry:registration(99, R1)),
-    R2 = bondy_connect_registry:confirm_registration(<<"a.b">>, 99, R1),
     ?assertMatch(
         {ok, #{uri := <<"a.b">>, handler := H, options := #{x := 1}}},
-        bondy_connect_registry:registration(99, R2)
+        bondy_connect_registry:registration(99, R1)
     ),
     ?assertEqual(
-        {ok, 99}, bondy_connect_registry:registration_id(<<"a.b">>, R2)
+        {ok, 99}, bondy_connect_registry:registration_id(<<"a.b">>, R1)
+    ),
+    ?assertEqual(
+        [{<<"a.b">>, H, #{x => 1}}],
+        bondy_connect_registry:declared_registrations(R1)
     ).
 
-declare_then_confirm_subscription(_) ->
+confirm_subscription_declares_and_establishes(_) ->
     H = {mod, fun_name},
     R0 = bondy_connect_registry:new(),
-    R1 = bondy_connect_registry:declare_subscription(<<"t.1">>, H, #{}, R0),
-    R2 = bondy_connect_registry:confirm_subscription(<<"t.1">>, 7, R1),
+    R1 = bondy_connect_registry:confirm_subscription(<<"t.1">>, H, #{}, 7, R0),
     ?assertMatch(
         {ok, #{uri := <<"t.1">>, handler := H}},
-        bondy_connect_registry:subscription(7, R2)
+        bondy_connect_registry:subscription(7, R1)
     ),
     ?assertEqual(
-        {ok, 7}, bondy_connect_registry:subscription_id(<<"t.1">>, R2)
+        {ok, 7}, bondy_connect_registry:subscription_id(<<"t.1">>, R1)
+    ),
+    ?assertEqual(
+        [{<<"t.1">>, H, #{}}],
+        bondy_connect_registry:declared_subscriptions(R1)
     ).
 
-confirm_without_declare_is_noop(_) ->
-    R0 = bondy_connect_registry:new(),
-    R1 = bondy_connect_registry:confirm_registration(<<"ghost">>, 1, R0),
-    ?assertEqual(error, bondy_connect_registry:registration(1, R1)).
+nothing_is_declared_before_confirmation(_) ->
+    R = bondy_connect_registry:new(),
+    ?assertEqual([], bondy_connect_registry:declared_registrations(R)),
+    ?assertEqual([], bondy_connect_registry:declared_subscriptions(R)).
 
 lookup_by_id_and_uri(_) ->
     H = fun(_, _, _) -> ok end,
     R = lists:foldl(
         fun({Uri, Id}, Acc) ->
-            A = bondy_connect_registry:declare_registration(Uri, H, #{}, Acc),
-            bondy_connect_registry:confirm_registration(Uri, Id, A)
+            bondy_connect_registry:confirm_registration(Uri, H, #{}, Id, Acc)
         end,
         bondy_connect_registry:new(),
         [{<<"p.1">>, 10}, {<<"p.2">>, 20}]
@@ -84,8 +87,9 @@ lookup_by_id_and_uri(_) ->
 forget_registration_keeps_declared(_) ->
     H = fun(_, _, _) -> ok end,
     R0 = bondy_connect_registry:new(),
-    R1 = bondy_connect_registry:declare_registration(<<"p">>, H, #{x => 1}, R0),
-    R2 = bondy_connect_registry:confirm_registration(<<"p">>, 5, R1),
+    R2 = bondy_connect_registry:confirm_registration(
+        <<"p">>, H, #{x => 1}, 5, R0
+    ),
     R3 = bondy_connect_registry:forget_registration(5, R2),
     %% Established routing is gone (by id and by uri).
     ?assertEqual(error, bondy_connect_registry:registration(5, R3)),
@@ -96,14 +100,17 @@ forget_registration_keeps_declared(_) ->
         bondy_connect_registry:declared_registrations(R3)
     ),
     %% Re-confirming with a fresh id (as reconnect replay does) re-establishes.
-    R4 = bondy_connect_registry:confirm_registration(<<"p">>, 6, R3),
+    R4 = bondy_connect_registry:confirm_registration(
+        <<"p">>, H, #{x => 1}, 6, R3
+    ),
     ?assertEqual({ok, 6}, bondy_connect_registry:registration_id(<<"p">>, R4)).
 
 forget_subscription_keeps_declared(_) ->
     H = fun(_, _, _) -> ok end,
     R0 = bondy_connect_registry:new(),
-    R1 = bondy_connect_registry:declare_subscription(<<"t">>, H, #{y => 2}, R0),
-    R2 = bondy_connect_registry:confirm_subscription(<<"t">>, 3, R1),
+    R2 = bondy_connect_registry:confirm_subscription(
+        <<"t">>, H, #{y => 2}, 3, R0
+    ),
     R3 = bondy_connect_registry:forget_subscription(3, R2),
     ?assertEqual(error, bondy_connect_registry:subscription(3, R3)),
     ?assertEqual(error, bondy_connect_registry:subscription_id(<<"t">>, R3)),
@@ -111,7 +118,9 @@ forget_subscription_keeps_declared(_) ->
         [{<<"t">>, H, #{y => 2}}],
         bondy_connect_registry:declared_subscriptions(R3)
     ),
-    R4 = bondy_connect_registry:confirm_subscription(<<"t">>, 4, R3),
+    R4 = bondy_connect_registry:confirm_subscription(
+        <<"t">>, H, #{y => 2}, 4, R3
+    ),
     ?assertEqual({ok, 4}, bondy_connect_registry:subscription_id(<<"t">>, R4)).
 
 %% undeclare_registration/2 is the client-driven unregister path: a permanent
@@ -120,8 +129,7 @@ forget_subscription_keeps_declared(_) ->
 undeclare_registration(_) ->
     H = fun(_, _, _) -> ok end,
     R0 = bondy_connect_registry:new(),
-    R1 = bondy_connect_registry:declare_registration(<<"p">>, H, #{}, R0),
-    R2 = bondy_connect_registry:confirm_registration(<<"p">>, 5, R1),
+    R2 = bondy_connect_registry:confirm_registration(<<"p">>, H, #{}, 5, R0),
     R3 = bondy_connect_registry:undeclare_registration(5, R2),
     ?assertEqual(error, bondy_connect_registry:registration(5, R3)),
     ?assertEqual(error, bondy_connect_registry:registration_id(<<"p">>, R3)),
@@ -130,8 +138,7 @@ undeclare_registration(_) ->
 undeclare_subscription(_) ->
     H = fun(_, _, _) -> ok end,
     R0 = bondy_connect_registry:new(),
-    R1 = bondy_connect_registry:declare_subscription(<<"t">>, H, #{}, R0),
-    R2 = bondy_connect_registry:confirm_subscription(<<"t">>, 3, R1),
+    R2 = bondy_connect_registry:confirm_subscription(<<"t">>, H, #{}, 3, R0),
     R3 = bondy_connect_registry:undeclare_subscription(3, R2),
     ?assertEqual(error, bondy_connect_registry:subscription(3, R3)),
     ?assertEqual(error, bondy_connect_registry:subscription_id(<<"t">>, R3)),
@@ -140,11 +147,11 @@ undeclare_subscription(_) ->
 declared_lists(_) ->
     H = fun(_, _, _) -> ok end,
     R0 = bondy_connect_registry:new(),
-    R1 = bondy_connect_registry:declare_registration(
-        <<"p.1">>, H, #{a => 1}, R0
+    R1 = bondy_connect_registry:confirm_registration(
+        <<"p.1">>, H, #{a => 1}, 10, R0
     ),
-    R2 = bondy_connect_registry:declare_subscription(
-        <<"t.1">>, H, #{b => 2}, R1
+    R2 = bondy_connect_registry:confirm_subscription(
+        <<"t.1">>, H, #{b => 2}, 20, R1
     ),
     ?assertEqual(
         [{<<"p.1">>, H, #{a => 1}}],
@@ -160,14 +167,12 @@ declared_lists(_) ->
 clear_established_keeps_declared(_) ->
     H = fun(_, _, _) -> ok end,
     R0 = bondy_connect_registry:new(),
-    R1 = bondy_connect_registry:declare_registration(
-        <<"p.1">>, H, #{a => 1}, R0
+    R2 = bondy_connect_registry:confirm_registration(
+        <<"p.1">>, H, #{a => 1}, 10, R0
     ),
-    R2 = bondy_connect_registry:confirm_registration(<<"p.1">>, 10, R1),
-    R3 = bondy_connect_registry:declare_subscription(
-        <<"t.1">>, H, #{b => 2}, R2
+    R4 = bondy_connect_registry:confirm_subscription(
+        <<"t.1">>, H, #{b => 2}, 20, R2
     ),
-    R4 = bondy_connect_registry:confirm_subscription(<<"t.1">>, 20, R3),
 
     R = bondy_connect_registry:clear_established(R4),
 
@@ -188,7 +193,9 @@ clear_established_keeps_declared(_) ->
     ),
 
     %% Re-confirming with fresh ids (as replay does) re-establishes routing.
-    R5 = bondy_connect_registry:confirm_registration(<<"p.1">>, 11, R),
+    R5 = bondy_connect_registry:confirm_registration(
+        <<"p.1">>, H, #{a => 1}, 11, R
+    ),
     ?assertEqual(
         {ok, 11}, bondy_connect_registry:registration_id(<<"p.1">>, R5)
     ).

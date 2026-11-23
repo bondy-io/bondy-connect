@@ -9,11 +9,13 @@ Property-based tests for `bondy_wamp_uri`: URI validation under the loose and
 strict rules, matching, and `components/1`.
 
 The generators follow the WAMP URI grammar. A URI is one or more components
-separated by single dots. A strict component holds lower-case letters, digits
-and `_`. A loose component holds any byte except `.`, `#`, DEL (0x7F) and the
-bytes from 0x00 to 0x20. Each rule combines a class with a shape: components
+separated by single dots, encoded as UTF-8 (WAMP §2.1.1: URIs MUST be Unicode
+strings). A strict component holds lower-case letters, digits and `_`. A loose
+component holds any character except `.`, `#`, DEL (0x7F) and the characters
+from 0x00 to 0x20. Each rule combines a class with a shape: components
 (`exact`), components with one optional trailing dot (`prefix`), or any run of
-class bytes and dots (`allow_empty`, for wildcard patterns).
+class characters and dots (`allow_empty`, for wildcard patterns). Each
+character generator returns its UTF-8 encoding as a binary.
 
 Valid URIs come from the grammar; invalid ones are a valid URI with exactly
 one defect, so a rejection is attributable to that defect.
@@ -27,6 +29,7 @@ one defect, so a rejection is attributable to that defect.
 -export([prop_valid_loose_uri_accepted/0]).
 -export([prop_strict_is_a_subset_of_loose/0]).
 -export([prop_a_forbidden_byte_is_rejected/0]).
+-export([prop_invalid_utf8_is_rejected/0]).
 -export([prop_strict_rejects_a_loose_only_byte/0]).
 -export([prop_an_empty_component_needs_allow_empty/0]).
 -export([prop_a_trailing_dot_needs_prefix_or_allow_empty/0]).
@@ -50,33 +53,63 @@ one defect, so a rejection is attributable to that defect.
 %% =============================================================================
 
 strict_byte() ->
-    frequency([{26, range($a, $z)}, {10, range($0, $9)}, {2, $_}]).
+    ?LET(
+        C,
+        frequency([{26, range($a, $z)}, {10, range($0, $9)}, {2, $_}]),
+        <<C>>
+    ).
 
 %% In the loose class and outside the strict one: upper case, ASCII
-%% punctuation other than `.' and `#', and bytes above 0x7F.
+%% punctuation other than `.' and `#', and characters above 0x7F, each of
+%% the two- to four-byte UTF-8 lengths. Surrogates (0xD800-0xDFFF) are not
+%% characters and have no UTF-8 encoding.
 loose_only_byte() ->
-    frequency([
-        {3, range($A, $Z)},
-        {3,
-            oneof(
-                (lists:seq(16#21, 16#2F) -- [$#, $.]) ++ lists:seq($:, $@) ++
-                    "[\\]^`{|}~"
-            )},
-        {2, range(16#80, 16#FF)}
-    ]).
+    ?LET(
+        C,
+        frequency([
+            {3, range($A, $Z)},
+            {3,
+                oneof(
+                    (lists:seq(16#21, 16#2F) -- [$#, $.]) ++
+                        lists:seq($:, $@) ++ "[\\]^`{|}~"
+                )},
+            {2, range(16#80, 16#7FF)},
+            {1, oneof([range(16#800, 16#D7FF), range(16#E000, 16#FFFF)])},
+            {1, range(16#10000, 16#10FFFF)}
+        ]),
+        <<C/utf8>>
+    ).
 
 loose_byte() ->
     frequency([{3, strict_byte()}, {2, loose_only_byte()}]).
 
-%% Outside every class, and not the separator: the bytes from 0x00 to 0x20
-%% (whitespace and control characters, NUL and newline among them), `#' and
-%% DEL.
+%% Outside every class, and not the separator: the characters from 0x00 to
+%% 0x20 (whitespace and control characters, NUL and newline among them), `#'
+%% and DEL.
 forbidden_byte() ->
-    frequency([
-        {4, range(0, 16#20)},
-        {2, oneof([0, $\n, $\s, $\t, $\r])},
-        {1, $#},
-        {1, 16#7F}
+    ?LET(
+        C,
+        frequency([
+            {4, range(0, 16#20)},
+            {2, oneof([0, $\n, $\s, $\t, $\r])},
+            {1, $#},
+            {1, 16#7F}
+        ]),
+        <<C>>
+    ).
+
+%% A byte sequence that is not valid UTF-8: a byte that never occurs in
+%% UTF-8, a lone continuation byte, a lead byte with no continuation, an
+%% overlong encoding, an encoded surrogate, and a code point above 0x10FFFF.
+invalid_utf8() ->
+    oneof([
+        ?LET(B, oneof([16#C0, 16#C1, range(16#F5, 16#FF)]), <<B>>),
+        ?LET(B, range(16#80, 16#BF), <<B>>),
+        ?LET(B, range(16#C2, 16#F4), <<B>>),
+        <<16#C0, 16#80>>,
+        <<16#E0, 16#80, 16#AF>>,
+        ?LET(B, range(16#A0, 16#BF), <<16#ED, B, 16#80>>),
+        <<16#F4, 16#90, 16#80, 16#80>>
     ]).
 
 %% =============================================================================
@@ -88,7 +121,7 @@ component(Byte) ->
     ?LET(
         N,
         frequency([{8, range(1, 8)}, {2, range(9, 24)}]),
-        ?LET(Bytes, vector(N, Byte), list_to_binary(Bytes))
+        ?LET(Chars, vector(N, Byte), iolist_to_binary(Chars))
     ).
 
 uri(Byte) ->
@@ -159,16 +192,28 @@ rule(loose, exact) -> loose;
 rule(loose, prefix) -> loose_prefix;
 rule(loose, allow_empty) -> loose_allow_empty.
 
-%% `Bin' with `Byte' inserted at a position from the start to the end.
-insert_byte(Bin, ByteGen) ->
+%% `Bin' with the binary `Gen' generates inserted at a character boundary,
+%% from the start to the end, so the result is valid UTF-8 when both are.
+insert_byte(Bin, Gen) ->
+    Boundaries = [0 | [P + L || {P, L} <- char_spans(Bin)]],
     ?LET(
-        {Pos, Byte},
-        {range(0, byte_size(Bin)), ByteGen},
+        {Pos, Ins},
+        {oneof(Boundaries), Gen},
         begin
             <<H:Pos/binary, T/binary>> = Bin,
-            <<H/binary, Byte, T/binary>>
+            <<H/binary, Ins/binary, T/binary>>
         end
     ).
+
+%% The `{Offset, Length}' of each UTF-8 character in `Bin'.
+char_spans(Bin) ->
+    char_spans(Bin, 0, []).
+
+char_spans(<<>>, _, Acc) ->
+    lists:reverse(Acc);
+char_spans(<<C/utf8, Rest/binary>>, Pos, Acc) ->
+    L = byte_size(<<C/utf8>>),
+    char_spans(Rest, Pos + L, [{Pos, L} | Acc]).
 
 %% A URI with one empty component: a leading dot, a doubled dot, or a doubled
 %% trailing dot.
@@ -207,6 +252,7 @@ any_input() ->
             )},
         {1, ?LET(U, uri(strict_byte()), insert_byte(U, loose_only_byte()))},
         {1, ?LET(U, uri(loose_byte()), with_empty_component(U))},
+        {1, ?LET(U, uri(loose_byte()), insert_byte(U, invalid_utf8()))},
         {1, ?LET(L, list(range(0, 255)), list_to_binary(L))}
     ]).
 
@@ -269,8 +315,27 @@ prop_a_forbidden_byte_is_rejected() ->
         )
     ).
 
-%% A loose-only byte in a strict URI leaves it valid under the loose rules
-%% and invalid under the strict ones.
+%% A sequence that is not valid UTF-8, at any character boundary, makes a URI
+%% invalid under every rule: the strict class is ASCII, and the loose class
+%% holds characters, not bytes.
+prop_invalid_utf8_is_rejected() ->
+    numtests(
+        ?NUMTESTS,
+        ?FORALL(
+            Uri,
+            ?LET(
+                {C, S},
+                {class(), shape()},
+                ?LET(U, valid(C, S), insert_byte(U, invalid_utf8()))
+            ),
+            lists:all(
+                fun(R) -> not bondy_wamp_uri:is_valid(Uri, R) end, rules()
+            )
+        )
+    ).
+
+%% A loose-only character in a strict URI leaves it valid under the loose
+%% rules and invalid under the strict ones.
 prop_strict_rejects_a_loose_only_byte() ->
     numtests(
         ?NUMTESTS,
@@ -348,9 +413,11 @@ prop_validate_agrees_with_is_valid() ->
         )
     ).
 
-%% `is_valid/2' accepts exactly what each rule's grammar accepts, with the
-%% grammar written as the regular expression it is easiest to read as. The
-%% expression is compiled with `dollar_endonly' so that `$' means end of
+%% `is_valid/2' accepts exactly what each rule's grammar accepts: the input is
+%% valid UTF-8, checked with `unicode:characters_to_binary/1' rather than the
+%% `utf8' segments the scanner uses, and matches the rule written as the
+%% regular expression it is easiest to read as, over characters (`unicode').
+%% The expression is compiled with `dollar_endonly' so that `$' means end of
 %% input: without it, PCRE's `$' also matches before a final newline.
 prop_scan_is_the_grammar() ->
     numtests(
@@ -365,8 +432,11 @@ prop_scan_is_the_grammar() ->
 grammar_accepts(<<>>, Rule) ->
     loose_prefix == Rule;
 grammar_accepts(Uri, Rule) ->
-    {ok, MP} = re:compile(grammar(Rule), [dollar_endonly]),
-    re:run(Uri, MP) =/= nomatch.
+    unicode:characters_to_binary(Uri) =:= Uri andalso
+        begin
+            {ok, MP} = re:compile(grammar(Rule), [dollar_endonly, unicode]),
+            re:run(Uri, MP) =/= nomatch
+        end.
 
 -define(LOOSE_CLASS, "[^\\s\\.#\\x00-\\x1F\\x7F]").
 -define(STRICT_CLASS, "[0-9a-z_]").
@@ -466,7 +536,7 @@ replace_one_byte(Bin, Byte) ->
             <<H:I/binary, Old, T/binary>> = Bin,
             case Old of
                 $. -> Bin;
-                _ -> <<H/binary, New, T/binary>>
+                _ -> <<H/binary, New/binary, T/binary>>
             end
         end
     ).

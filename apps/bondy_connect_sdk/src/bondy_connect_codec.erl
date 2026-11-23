@@ -10,8 +10,10 @@ Stateful codec for a raw-socket connection: it pairs `bondy_connect_framing`
 (the wire format) with `bondy_wamp_encoding` (the payload serializer) and owns
 the inbound decode buffer.
 
-- `encode/2` serializes a WAMP record and frames it, enforcing the send-side
-  max length.
+- `serialize/3` serializes a WAMP record. It refuses a record that is too
+  large or that holds a term the serializer cannot write. Every transport
+  sends through it.
+- `encode/2` serializes a WAMP record with `serialize/3` and frames it.
 - `decode/2` appends new bytes to the buffer, deframes every complete frame
   (enforcing the receive-side max length), decodes message payloads to records,
   and surfaces `ping`/`pong` control frames. A malformed frame or payload is
@@ -40,6 +42,7 @@ negotiates them independently per direction.
 
 -export([new/3]).
 -export([encoding/1]).
+-export([serialize/3]).
 -export([encode/2]).
 -export([decode/2]).
 
@@ -69,20 +72,83 @@ new(Encoding, SendMaxLen, RecvMaxLen) when
 -spec encoding(t()) -> bondy_connect_framing:serializer().
 encoding(#codec{encoding = Enc}) -> Enc.
 
--doc "Serialize and frame a WAMP record, enforcing the send-side max length.".
+-doc """
+Serialize a WAMP record with `Encoding`.
+
+Returns `{error, {message_too_large, Size, Max}}` for a message larger than
+`Max` bytes. Returns `{error, {unencodable, Encoding}}` for a message that
+holds a term the serializer cannot write. Either refusal concerns that message
+alone, and the connection stays usable.
+
+The function recognises a term that the serializer cannot write by the
+exception that the serializer raises for it:
+
+- json raises `{unsupported_type, _}`, `{invalid_byte, _}`, or
+  `function_clause` in module `json`;
+- msgpack and cbor raise `{badarg, _}`;
+- msgpack and cbor raise `badarg` from `erlang:length/1` for an improper
+  list.
+
+Any other exception propagates. One example is the `badarg` that
+`bondy_wamp_encoding` raises for a term that is not a WAMP record.
+
+`bondy_connect_codec_SUITE` measures these exceptions on OTP 29 for each
+serializer. `prop_bondy_connect_codec` generates arguments and keyword
+arguments inside and outside the WAMP data model, and checks that the function
+writes or refuses each one and never raises.
+""".
+-spec serialize(
+    Msg :: bondy_wamp_message:t(),
+    Encoding :: bondy_connect_framing:serializer(),
+    Max :: pos_integer()
+) ->
+    {ok, binary()}
+    | {error,
+        {message_too_large, Size :: non_neg_integer(), Max :: pos_integer()}
+        | {unencodable, bondy_connect_framing:serializer()}}.
+
+serialize(Msg, Enc, Max) ->
+    try iolist_to_binary(bondy_wamp_encoding:encode(Msg, Enc)) of
+        Payload ->
+            Size = byte_size(Payload),
+            case Size =< Max of
+                true -> {ok, Payload};
+                false -> {error, {message_too_large, Size, Max}}
+            end
+    catch
+        error:{unsupported_type, _} ->
+            {error, {unencodable, Enc}};
+        error:{invalid_byte, _} ->
+            {error, {unencodable, Enc}};
+        error:function_clause:Stacktrace ->
+            [{Mod, _, _, _} | _] = Stacktrace,
+            case Mod =:= json of
+                true -> {error, {unencodable, Enc}};
+                false -> erlang:raise(error, function_clause, Stacktrace)
+            end;
+        error:{badarg, _} ->
+            {error, {unencodable, Enc}};
+        error:badarg:Stacktrace ->
+            [{Mod, Fun, _, _} | _] = Stacktrace,
+            case {Mod, Fun} =:= {erlang, length} of
+                true -> {error, {unencodable, Enc}};
+                false -> erlang:raise(error, badarg, Stacktrace)
+            end
+    end.
+
+-doc "Serialize a WAMP record with `serialize/3` and frame it.".
 -spec encode(Msg :: bondy_wamp_message:t(), t()) ->
     {ok, binary()}
     | {error,
-        {message_too_large, Size :: non_neg_integer(), Max :: pos_integer()}}.
+        {message_too_large, Size :: non_neg_integer(), Max :: pos_integer()}
+        | {unencodable, bondy_connect_framing:serializer()}}.
 
 encode(Msg, #codec{encoding = Enc, send_max_len = Max}) ->
-    Payload = iolist_to_binary(bondy_wamp_encoding:encode(Msg, Enc)),
-    Size = byte_size(Payload),
-    case Size =< Max of
-        true ->
+    case serialize(Msg, Enc, Max) of
+        {ok, Payload} ->
             {ok, bondy_connect_framing:frame(Payload)};
-        false ->
-            {error, {message_too_large, Size, Max}}
+        {error, _} = Error ->
+            Error
     end.
 
 -doc """

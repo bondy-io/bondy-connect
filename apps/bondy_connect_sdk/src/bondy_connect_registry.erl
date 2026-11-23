@@ -12,8 +12,9 @@ Per-connection registry of the client's **registrations** (callee) and
 It separates two views:
 
 - **declared** — the user's *desired* state (procedure/topic URI + handler +
-  options). This is what `register/2`/`subscribe/2` record; it survives a
-  reconnect and is what a reconnect replays.
+  options). The registry records a registration or a subscription here
+  when the router first confirms it. The entry survives a reconnect, and a
+  reconnect replays it.
 - **established** — the *server-confirmed* state, keyed by the id the router
   assigned (`registration_id`/`subscription_id`). This is what inbound
   `INVOCATION`/`EVENT` records are routed against.
@@ -41,10 +42,8 @@ instance in its `gen_statem` data.
 -export_type([t/0]).
 
 -export([new/0]).
--export([declare_registration/4]).
--export([declare_subscription/4]).
--export([confirm_registration/3]).
--export([confirm_subscription/3]).
+-export([confirm_registration/5]).
+-export([confirm_subscription/5]).
 -export([registration/2]).
 -export([subscription/2]).
 -export([registration_id/2]).
@@ -66,46 +65,38 @@ instance in its `gen_statem` data.
 new() ->
     #registry{}.
 
--doc "Record the *desired* registration of `Uri` (before the router confirms).".
--spec declare_registration(uri(), handler(), map(), t()) -> t().
-declare_registration(Uri, Handler, Opts, #registry{decl_regs = D} = R) ->
-    R#registry{decl_regs = maps:put(Uri, entry(Handler, Opts), D)}.
-
--doc "Record the *desired* subscription of `Uri` (before the router confirms).".
--spec declare_subscription(uri(), handler(), map(), t()) -> t().
-declare_subscription(Uri, Handler, Opts, #registry{decl_subs = D} = R) ->
-    R#registry{decl_subs = maps:put(Uri, entry(Handler, Opts), D)}.
-
 -doc """
-Link the router-assigned `RegId` to the declared registration for `Uri`,
-promoting it to *established*. A no-op if `Uri` was never declared.
-""".
--spec confirm_registration(uri(), id(), t()) -> t().
-confirm_registration(Uri, RegId, #registry{decl_regs = D} = R) ->
-    case maps:find(Uri, D) of
-        {ok, #{handler := H, options := O}} ->
-            Est = #{uri => Uri, handler => H, options => O},
-            R#registry{
-                regs = maps:put(RegId, Est, R#registry.regs),
-                reg_uri = maps:put(Uri, RegId, R#registry.reg_uri)
-            };
-        error ->
-            R
-    end.
+Record the registration of `Uri` that the router confirms with `RegId`.
 
--doc "As `confirm_registration/3`, for a subscription.".
--spec confirm_subscription(uri(), id(), t()) -> t().
-confirm_subscription(Uri, SubId, #registry{decl_subs = D} = R) ->
-    case maps:find(Uri, D) of
-        {ok, #{handler := H, options := O}} ->
-            Est = #{uri => Uri, handler => H, options => O},
-            R#registry{
-                subs = maps:put(SubId, Est, R#registry.subs),
-                sub_uri = maps:put(Uri, SubId, R#registry.sub_uri)
-            };
-        error ->
-            R
-    end.
+The function writes two entries: the *declared* entry, which a reconnect
+replays, and the *established* entry, which routes inbound `INVOCATION`s. The
+registry declares nothing before the router confirms, so a REGISTER that fails
+leaves nothing to replay.
+""".
+-spec confirm_registration(uri(), handler(), map(), id(), t()) -> t().
+confirm_registration(Uri, Handler, Opts, RegId, #registry{} = R) ->
+    R#registry{
+        decl_regs = maps:put(Uri, entry(Handler, Opts), R#registry.decl_regs),
+        regs = maps:put(
+            RegId,
+            #{uri => Uri, handler => Handler, options => Opts},
+            R#registry.regs
+        ),
+        reg_uri = maps:put(Uri, RegId, R#registry.reg_uri)
+    }.
+
+-doc "As `confirm_registration/5`, for a subscription.".
+-spec confirm_subscription(uri(), handler(), map(), id(), t()) -> t().
+confirm_subscription(Uri, Handler, Opts, SubId, #registry{} = R) ->
+    R#registry{
+        decl_subs = maps:put(Uri, entry(Handler, Opts), R#registry.decl_subs),
+        subs = maps:put(
+            SubId,
+            #{uri => Uri, handler => Handler, options => Opts},
+            R#registry.subs
+        ),
+        sub_uri = maps:put(Uri, SubId, R#registry.sub_uri)
+    }.
 
 -doc "Look up an established registration by its id (for `INVOCATION` routing).".
 -spec registration(id(), t()) -> {ok, established()} | error.

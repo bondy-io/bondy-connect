@@ -151,13 +151,11 @@ send(
     Enc =/= undefined
 ->
     #state{conn_pid = ConnPid, stream_ref = StreamRef} = St,
-    Payload = iolist_to_binary(bondy_wamp_encoding:encode(Msg, Enc)),
-    Size = byte_size(Payload),
-    case Size =< Max of
-        true ->
+    case bondy_connect_codec:serialize(Msg, Enc, Max) of
+        {ok, Payload} ->
             gun:ws_send(ConnPid, StreamRef, {Kind, Payload});
-        false ->
-            {error, {message_too_large, Size, Max}}
+        {error, _} = Error ->
+            Error
     end.
 
 -spec ping(binary(), #state{}) -> ok | {error, term()}.

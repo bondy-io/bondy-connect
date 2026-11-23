@@ -187,11 +187,10 @@ represent a stream of progressive results — use `call_async/5` for that.
 call(_, _, _, _, #{receive_progress := true}) ->
     tag_error({error, {invalid_option, receive_progress}});
 call(Pid, Uri, Args, KWArgs, Opts) ->
+    Msg = call_msg(Uri, Args, KWArgs, Opts),
     tag_error(
         call_safe(
-            Pid,
-            {call, Uri, Args, KWArgs, Opts},
-            reply_timeout(Opts) + ?CALL_TIMEOUT_SLACK
+            Pid, {call, Msg, Opts}, reply_timeout(Opts) + ?CALL_TIMEOUT_SLACK
         )
     ).
 
@@ -209,11 +208,8 @@ bounds the whole call — progressive results do not extend it.
 -spec call_async(pid(), uri(), list(), map(), map()) ->
     {ok, reference()} | {error, bondy_connect_client:call_error()}.
 call_async(Pid, Uri, Args, KWArgs, Opts) ->
-    tag_error(
-        call_safe(
-            Pid, {call_async, Uri, Args, KWArgs, Opts}, ?DEFAULT_ADMIN_TIMEOUT
-        )
-    ).
+    Msg = call_msg(Uri, Args, KWArgs, Opts),
+    tag_error(call_safe(Pid, {call_async, Msg, Opts}, ?DEFAULT_ADMIN_TIMEOUT)).
 
 -doc """
 Begin a progressive call (caller argument streaming): send the first CALL with
@@ -223,20 +219,25 @@ one request id via `send_input/4` / `finish_input/4`.
 -spec call_stream(pid(), uri(), list(), map(), map()) ->
     {ok, reference()} | {error, bondy_connect_client:call_error()}.
 call_stream(Pid, Uri, Args, KWArgs, Opts) ->
+    Msg = call_msg(Uri, Args, KWArgs, Opts#{progress => true}),
     tag_error(
-        call_safe(
-            Pid, {call_stream, Uri, Args, KWArgs, Opts}, ?DEFAULT_ADMIN_TIMEOUT
-        )
+        call_safe(Pid, {call_stream, Msg, Uri, Opts}, ?DEFAULT_ADMIN_TIMEOUT)
     ).
 
--doc "Send a non-final argument chunk of a progressive call.".
+-doc """
+Send a non-final argument chunk of a progressive call.
+
+Raises `function_clause` when `Args` is not a list or `KWArgs` is not a map.
+The connection builds the chunk from the URI of the stream. `call_stream/5`
+checks that URI and the options when it builds the opening CALL.
+""".
 -spec send_input(pid(), reference(), list(), map()) -> ok | {error, term()}.
-send_input(Pid, Token, Args, KWArgs) ->
+send_input(Pid, Token, Args, KWArgs) when is_list(Args), is_map(KWArgs) ->
     call_safe(Pid, {send_input, Token, Args, KWArgs}, ?DEFAULT_ADMIN_TIMEOUT).
 
--doc "Send the final argument chunk of a progressive call.".
+-doc "Send the final argument chunk of a progressive call. See `send_input/4`.".
 -spec finish_input(pid(), reference(), list(), map()) -> ok | {error, term()}.
-finish_input(Pid, Token, Args, KWArgs) ->
+finish_input(Pid, Token, Args, KWArgs) when is_list(Args), is_map(KWArgs) ->
     call_safe(Pid, {finish_input, Token, Args, KWArgs}, ?DEFAULT_ADMIN_TIMEOUT).
 
 -doc """
@@ -254,9 +255,10 @@ cancel(Pid, Token, Mode) ->
 -spec register(pid(), uri(), bondy_connect_handler_spec:handler(), map()) ->
     {ok, pos_integer()} | {error, bondy_connect_client:call_error()}.
 register(Pid, Uri, Handler, Opts) ->
+    Msg = bondy_wamp_message:register(1, Opts, Uri),
     tag_error(
         call_safe(
-            Pid, {register, Uri, Handler, Opts}, ?DEFAULT_ADMIN_TIMEOUT
+            Pid, {register, Msg, Uri, Handler, Opts}, ?DEFAULT_ADMIN_TIMEOUT
         )
     ).
 
@@ -270,9 +272,10 @@ unregister(Pid, RegRef) ->
 -spec subscribe(pid(), uri(), bondy_connect_handler_spec:handler(), map()) ->
     {ok, pos_integer()} | {error, bondy_connect_client:call_error()}.
 subscribe(Pid, Topic, Handler, Opts) ->
+    Msg = bondy_wamp_message:subscribe(1, Opts, Topic),
     tag_error(
         call_safe(
-            Pid, {subscribe, Topic, Handler, Opts}, ?DEFAULT_ADMIN_TIMEOUT
+            Pid, {subscribe, Msg, Topic, Handler, Opts}, ?DEFAULT_ADMIN_TIMEOUT
         )
     ).
 
@@ -293,9 +296,8 @@ either caller.
 -spec publish(pid(), uri(), list(), map(), map()) ->
     ok | {ok, pos_integer()} | {error, term()}.
 publish(Pid, Topic, Args, KWArgs, Opts) ->
-    call_safe(
-        Pid, {publish, Topic, Args, KWArgs, Opts}, ?DEFAULT_ADMIN_TIMEOUT
-    ).
+    Msg = bondy_wamp_message:publish(1, Opts, Topic, Args, KWArgs),
+    call_safe(Pid, {publish, Msg, Opts}, ?DEFAULT_ADMIN_TIMEOUT).
 
 -doc """
 Acknowledged publish — same wire behaviour as `publish/5` with
@@ -503,11 +505,9 @@ established({timeout, ping}, ping_timeout, Data) ->
         {ping, Deadline, KA1} ->
             arm_ping(Deadline, Data#data{keepalive = KA1})
     end;
-established({call, From}, {call, Uri, Args, KWArgs, Opts}, Data) ->
-    do_call({sync, From}, Uri, Args, KWArgs, Opts, Data);
-established(
-    {call, {Owner, _} = From}, {call_async, Uri, Args, KWArgs, Opts}, Data
-) ->
+established({call, From}, {call, Msg, Opts}, Data) ->
+    do_call({sync, From}, Msg, Opts, Data);
+established({call, {Owner, _} = From}, {call_async, Msg, Opts}, Data) ->
     Token = make_ref(),
     %% A progressive call is marked in the pending entry's meta so inbound
     %% progressive RESULTs are delivered to the owner without settling it.
@@ -526,17 +526,10 @@ established(
                 #{}
         end,
     Data1 = do_request(
-        call,
-        {async, Owner, Token},
-        call_msg(Uri, Args, KWArgs, Opts),
-        reply_timeout(Opts),
-        Meta,
-        Data
+        call, {async, Owner, Token}, Msg, reply_timeout(Opts), Meta, Data
     ),
     {keep_state, Data1, [{reply, From, {ok, Token}}]};
-established(
-    {call, {Owner, _} = From}, {call_stream, Uri, Args, KWArgs, Opts}, Data
-) ->
+established({call, {Owner, _} = From}, {call_stream, Msg, Uri, Opts}, Data) ->
     Roles = bondy_connect_session:roles(Data#data.session),
     Features = maps:get(features, maps:get(dealer, Roles, #{}), #{}),
     case maps:get(progressive_call_invocations, Features, false) of
@@ -558,7 +551,7 @@ established(
             Data1 = do_request(
                 call,
                 {async, Owner, Token},
-                call_msg(Uri, Args, KWArgs, Opts#{progress => true}),
+                Msg,
                 call_timeout(Opts),
                 Meta0#{stream_uri => Uri},
                 Data
@@ -577,30 +570,44 @@ established({call, From}, {finish_input, Token, Args, KWArgs}, Data0) ->
     {keep_state, Data, [{reply, From, Reply}]};
 established({call, From}, {cancel, Token, Mode}, Data) ->
     do_cancel(From, Token, Mode, Data);
-established({call, From}, {register, Uri, Handler, Opts}, Data) ->
-    do_register(From, Uri, Handler, Opts, Data);
+established({call, From}, {register, Msg, Uri, Handler, Opts}, Data) ->
+    do_register(From, Msg, Uri, Handler, Opts, Data);
 established({call, From}, {unregister, RegRef}, Data) ->
     do_unregister(From, RegRef, Data);
-established({call, From}, {subscribe, Topic, Handler, Opts}, Data) ->
-    do_subscribe(From, Topic, Handler, Opts, Data);
+established({call, From}, {subscribe, Msg, Topic, Handler, Opts}, Data) ->
+    do_subscribe(From, Msg, Topic, Handler, Opts, Data);
 established({call, From}, {unsubscribe, SubRef}, Data) ->
     do_unsubscribe(From, SubRef, Data);
-established({call, From}, {publish, Topic, Args, KWArgs, Opts}, Data) ->
-    do_publish(From, Topic, Args, KWArgs, Opts, Data);
+established({call, From}, {publish, Msg, Opts}, Data) ->
+    do_publish(From, Msg, Opts, Data);
 established({call, From}, await_ready, Data) ->
     {keep_state, Data, [{reply, From, ok}]};
-established(info, {handler_progress, ReqId, Args, KWArgs}, Data) ->
-    %% A worker servicing an INVOCATION emitted a progressive result via
-    %% its injected progress fun. Forwarded only while the invocation is
-    %% still in flight — a worker racing its own INTERRUPT or completion
-    %% is dropped silently. The final YIELD is produced by handler_done.
+established(info, {handler_progress, ReqId, Yield}, Data) ->
+    %% The connection forwards a progressive result only while its invocation
+    %% is in flight. When the transport refuses one, the connection ends the
+    %% invocation: a dropped result would leave the caller's stream incomplete.
     case bondy_connect_dispatch:has_invocation(ReqId, disp(Data)) of
         true ->
-            Yield = bondy_connect_dispatch:progressive_yield(
-                ReqId, Args, KWArgs
-            ),
-            _ = send_msg(Yield, Data),
-            {keep_state, Data};
+            case send_msg(Yield, Data) of
+                ok ->
+                    {keep_state, Data};
+                {error, Reason} ->
+                    case notify_send_failure(Reason) of
+                        refused ->
+                            ok = warn_refused_reply(ReqId, Reason),
+                            {keep_state,
+                                run_dispatch(
+                                    bondy_connect_dispatch:abort(
+                                        ReqId,
+                                        ?BONDY_CONNECT_INTERNAL_ERROR,
+                                        disp(Data)
+                                    ),
+                                    Data
+                                )};
+                        notified ->
+                            {keep_state, Data}
+                    end
+            end;
         false ->
             {keep_state, Data}
     end;
@@ -685,6 +692,9 @@ handle_common({call, From}, await_ready, _StateName, Data) ->
 handle_common({call, From}, Request, _StateName, Data) when
     is_tuple(Request), element(1, Request) == call;
     is_tuple(Request), element(1, Request) == call_async;
+    is_tuple(Request), element(1, Request) == call_stream;
+    is_tuple(Request), element(1, Request) == send_input;
+    is_tuple(Request), element(1, Request) == finish_input;
     is_tuple(Request), element(1, Request) == cancel;
     is_tuple(Request), element(1, Request) == register;
     is_tuple(Request), element(1, Request) == unregister;
@@ -912,15 +922,8 @@ route_app(Other, Data) ->
 %% =============================================================================
 
 %% @private (synchronous CALL — reply is deferred to RESULT/ERROR)
-do_call(From, Uri, Args, KWArgs, Opts, Data) ->
-    Data1 = do_request(
-        call,
-        From,
-        call_msg(Uri, Args, KWArgs, Opts),
-        reply_timeout(Opts),
-        #{},
-        Data
-    ),
+do_call(From, Msg, Opts, Data) ->
+    Data1 = do_request(call, From, Msg, reply_timeout(Opts), #{}, Data),
     {keep_state, Data1}.
 
 %% @private Cancel an in-flight async call. We find the pending CALL whose async
@@ -938,7 +941,7 @@ do_cancel(From, Token, Mode, Data) ->
                             ok ->
                                 ok;
                             {error, R} ->
-                                ok = notify_send_failure(R),
+                                _ = notify_send_failure(R),
                                 {error, R}
                         end,
                     {keep_state, Data, [{reply, From, Reply}]};
@@ -982,7 +985,7 @@ send_input_chunk(Token, Args, KWArgs, ChunkOpts, Data) ->
                             ),
                             {ok, Data#data{pending = Pending}};
                         {error, R} = Error ->
-                            ok = notify_send_failure(R),
+                            _ = notify_send_failure(R),
                             {Error, Data}
                     end;
                 {ok, #{}} ->
@@ -999,21 +1002,16 @@ cancel_mode(killnowait) -> {ok, <<"killnowait">>};
 cancel_mode(_) -> error.
 
 %% @private
-do_register(From, Uri, Handler, Opts, Data) ->
+do_register(From, Msg, Uri, Handler, Opts, Data) ->
     case bondy_connect_handler_spec:validate(Handler) of
         ok ->
-            Reg1 = bondy_connect_registry:declare_registration(
-                Uri, Handler, Opts, Data#data.registry
-            ),
             send_request(
                 register,
                 From,
-                fun(ReqId) ->
-                    bondy_wamp_message:register(ReqId, Opts, Uri)
-                end,
+                fun(ReqId) -> set_request_id(Msg, ReqId) end,
                 ?DEFAULT_ADMIN_TIMEOUT,
-                #{uri => Uri},
-                Data#data{registry = Reg1}
+                #{uri => Uri, handler => Handler, options => Opts},
+                Data
             );
         {error, _} = Error ->
             {keep_state, Data, [{reply, From, Error}]}
@@ -1036,21 +1034,16 @@ do_unregister(From, RegRef, Data) ->
     end.
 
 %% @private
-do_subscribe(From, Topic, Handler, Opts, Data) ->
+do_subscribe(From, Msg, Topic, Handler, Opts, Data) ->
     case bondy_connect_handler_spec:validate(Handler) of
         ok ->
-            Reg1 = bondy_connect_registry:declare_subscription(
-                Topic, Handler, Opts, Data#data.registry
-            ),
             send_request(
                 subscribe,
                 From,
-                fun(ReqId) ->
-                    bondy_wamp_message:subscribe(ReqId, Opts, Topic)
-                end,
+                fun(ReqId) -> set_request_id(Msg, ReqId) end,
                 ?DEFAULT_ADMIN_TIMEOUT,
-                #{uri => Topic},
-                Data#data{registry = Reg1}
+                #{uri => Topic, handler => Handler, options => Opts},
+                Data
             );
         {error, _} = Error ->
             {keep_state, Data, [{reply, From, Error}]}
@@ -1073,32 +1066,26 @@ do_unsubscribe(From, SubRef, Data) ->
     end.
 
 %% @private
-do_publish(From, Topic, Args, KWArgs, Opts, Data) ->
+do_publish(From, Msg0, Opts, Data) ->
     case maps:get(acknowledge, Opts, false) of
         true ->
             send_request(
                 publish,
                 From,
-                fun(ReqId) ->
-                    bondy_wamp_message:publish(
-                        ReqId, Opts, Topic, Args, KWArgs
-                    )
-                end,
+                fun(ReqId) -> set_request_id(Msg0, ReqId) end,
                 ?DEFAULT_ADMIN_TIMEOUT,
                 #{},
                 Data
             );
         false ->
             #data{next_request_id = ReqId} = Data,
-            Msg = bondy_wamp_message:publish(
-                ReqId, Opts, Topic, Args, KWArgs
-            ),
+            Msg = set_request_id(Msg0, ReqId),
             Reply =
                 case send_msg(Msg, Data) of
                     ok ->
                         ok;
                     {error, R} ->
-                        ok = notify_send_failure(R),
+                        _ = notify_send_failure(R),
                         {error, R}
                 end,
             Data1 = Data#data{next_request_id = next_id(ReqId)},
@@ -1121,7 +1108,7 @@ send_request(Type, From, MsgFun, Timeout, Meta, Data) ->
             ),
             {keep_state, Data1};
         {error, Reason} ->
-            ok = notify_send_failure(Reason),
+            _ = notify_send_failure(Reason),
             {keep_state, Data, [{reply, From, {error, Reason}}]}
     end.
 
@@ -1146,8 +1133,8 @@ do_request(Type, ReplyTo, Msg, Timeout, Meta, Data) ->
                 Data#data{next_request_id = next_id(ReqId)}
             );
         {error, Reason} ->
-            ok = notify_send_failure(Reason),
-            _ = dispatch_reply(ReplyTo, {error, Reason}),
+            _ = notify_send_failure(Reason),
+            _ = dispatch_reply(ReplyTo, tag_error({error, Reason})),
             Data
     end.
 
@@ -1155,28 +1142,85 @@ do_request(Type, ReplyTo, Msg, Timeout, Meta, Data) ->
 %% PRIVATE — inbound ack handling
 %% =============================================================================
 
-%% @private
+%% @private Records the registration that the router confirms. This function
+%% is the only place that declares a registration, so a REGISTER that fails
+%% leaves nothing declared. `undo_registration/2` handles a REGISTERED that no
+%% pending REGISTER waits for.
 confirm_registration(ReqId, RegId, Data) ->
     case peek_pending(ReqId, Data) of
-        {ok, #{meta := #{uri := Uri}}} ->
+        {ok, #{
+            type := register,
+            meta := #{uri := Uri, handler := H, options := O}
+        }} ->
             Reg1 = bondy_connect_registry:confirm_registration(
-                Uri, RegId, Data#data.registry
+                Uri, H, O, RegId, Data#data.registry
             ),
             resolve_pending(ReqId, {ok, RegId}, Data#data{registry = Reg1});
-        _ ->
-            Data
+        {ok, #{}} ->
+            undo_registration(RegId, Data);
+        error ->
+            undo_registration(RegId, Data)
     end.
 
-%% @private
+%% @private As `confirm_registration/3`, for a subscription.
 confirm_subscription(ReqId, SubId, Data) ->
     case peek_pending(ReqId, Data) of
-        {ok, #{meta := #{uri := Uri}}} ->
+        {ok, #{
+            type := subscribe,
+            meta := #{uri := Uri, handler := H, options := O}
+        }} ->
             Reg1 = bondy_connect_registry:confirm_subscription(
-                Uri, SubId, Data#data.registry
+                Uri, H, O, SubId, Data#data.registry
             ),
             resolve_pending(ReqId, {ok, SubId}, Data#data{registry = Reg1});
-        _ ->
-            Data
+        {ok, #{}} ->
+            undo_subscription(SubId, Data);
+        error ->
+            undo_subscription(SubId, Data)
+    end.
+
+%% @private Unregisters a registration that the router confirms after its
+%% REGISTER timed out. The caller already has `timeout`, and the connection
+%% answers every call to such a registration with `no_such_registration`.
+%% The UNREGISTER gets no pending entry: `confirm_unregister/2` ignores an
+%% UNREGISTERED without one. The function leaves an established registration
+%% alone. `bondy_connect_resilience_SUITE:a_late_confirmation_is_undone/1`
+%% covers the UNREGISTER, and not the established branch.
+undo_registration(RegId, Data) ->
+    case bondy_connect_registry:registration(RegId, Data#data.registry) of
+        {ok, #{}} ->
+            Data;
+        error ->
+            #data{next_request_id = ReqId} = Data,
+            ?LOG_WARNING(#{
+                description =>
+                    "Registration confirmed after its request timed out; "
+                    "unregistering it.",
+                registration_id => RegId
+            }),
+            _ = send_reply(bondy_wamp_message:unregister(ReqId, RegId), Data),
+            Data#data{next_request_id = next_id(ReqId)}
+    end.
+
+%% @private As `undo_registration/2`, for a subscription. The router answers a
+%% second SUBSCRIBE to a topic with the id of the first subscription. The
+%% check for an established subscription keeps that first subscription.
+%% `bondy_connect_resilience_SUITE:a_late_confirmation_is_undone/1` covers
+%% both branches.
+undo_subscription(SubId, Data) ->
+    case bondy_connect_registry:subscription(SubId, Data#data.registry) of
+        {ok, #{}} ->
+            Data;
+        error ->
+            #data{next_request_id = ReqId} = Data,
+            ?LOG_WARNING(#{
+                description =>
+                    "Subscription confirmed after its request timed out; "
+                    "unsubscribing it.",
+                subscription_id => SubId
+            }),
+            _ = send_reply(bondy_wamp_message:unsubscribe(ReqId, SubId), Data),
+            Data#data{next_request_id = next_id(ReqId)}
     end.
 
 %% @private
@@ -1300,7 +1344,7 @@ handle_invocation(#invocation{} = Msg, Data0) ->
                     Err = bondy_wamp_message:error(
                         ?INVOCATION, ReqId, #{}, ?WAMP_NO_SUCH_REGISTRATION
                     ),
-                    _ = send_msg(Err, Data),
+                    _ = send_reply(Err, Data),
                     Data
             end
     end.
@@ -1402,7 +1446,30 @@ run_dispatch({D, Effects}, Data) ->
 
 %% @private
 apply_effect({send, Msg}, {D, Data}) ->
-    _ = send_msg(Msg, Data),
+    %% The transport can refuse only a callee's reply: the other messages
+    %% sent here hold constants. The caller then gets the internal error.
+    _ =
+        case send_msg(Msg, Data) of
+            ok ->
+                ok;
+            {error, Reason} ->
+                case notify_send_failure(Reason) of
+                    refused ->
+                        ReqId = invocation_reply_id(Msg),
+                        ok = warn_refused_reply(ReqId, Reason),
+                        send_reply(
+                            bondy_wamp_message:error(
+                                ?INVOCATION,
+                                ReqId,
+                                #{},
+                                ?BONDY_CONNECT_INTERNAL_ERROR
+                            ),
+                            Data
+                        );
+                    notified ->
+                        ok
+                end
+        end,
     {D, Data};
 apply_effect({spawn_nomon, Job}, {D, Data}) ->
     _ = start_worker_nomon(Job, Data),
@@ -1795,13 +1862,13 @@ replay_declared(Data) ->
         subscriptions => length(Subs)
     }),
     Data1 = lists:foldl(
-        fun({Uri, _Handler, Opts}, D) ->
+        fun({Uri, Handler, Opts}, D) ->
             send_internal_request(
                 register,
                 fun(ReqId) ->
                     bondy_wamp_message:register(ReqId, Opts, Uri)
                 end,
-                #{uri => Uri},
+                #{uri => Uri, handler => Handler, options => Opts},
                 D
             )
         end,
@@ -1809,13 +1876,13 @@ replay_declared(Data) ->
         Regs
     ),
     lists:foldl(
-        fun({Uri, _Handler, Opts}, D) ->
+        fun({Uri, Handler, Opts}, D) ->
             send_internal_request(
                 subscribe,
                 fun(ReqId) ->
                     bondy_wamp_message:subscribe(ReqId, Opts, Uri)
                 end,
-                #{uri => Uri},
+                #{uri => Uri, handler => Handler, options => Opts},
                 D
             )
         end,
@@ -1823,7 +1890,12 @@ replay_declared(Data) ->
         Subs
     ).
 
-%% @private Like `send_request/6` but with no `From` to reply to (used by replay).
+%% @private As `send_request/6`, with no caller to answer. The replay of the
+%% declared set uses it. A send that fails on the link is notified
+%% (`notify_send_failure/1`), which starts the next reconnect and its replay.
+%% The transport can also refuse the message, when a WebSocket reconnect
+%% negotiates a serializer that cannot write a declared option value. The
+%% declaration stays, so the next reconnect replays it.
 send_internal_request(Type, MsgFun, Meta, Data) ->
     #data{next_request_id = ReqId} = Data,
     Msg = MsgFun(ReqId),
@@ -1836,11 +1908,21 @@ send_internal_request(Type, MsgFun, Meta, Data) ->
                 Data#data{next_request_id = next_id(ReqId)}
             );
         {error, Reason} ->
-            %% The link dropped again mid-replay; the notification below is
-            %% what guarantees that next reconnect (and with it a fresh
-            %% replay) actually happens — the inbound path alone cannot be
-            %% relied on to notice (see `notify_send_failure/1`).
-            ok = notify_send_failure(Reason),
+            _ =
+                case notify_send_failure(Reason) of
+                    refused ->
+                        ?LOG_WARNING(#{
+                            description =>
+                                "Declared registration or subscription "
+                                "refused by the transport on replay; "
+                                "it stays declared.",
+                            type => Type,
+                            uri => maps:get(uri, Meta),
+                            reason => Reason
+                        });
+                    notified ->
+                        ok
+                end,
             Data
     end.
 
@@ -1995,7 +2077,13 @@ call_msg(Uri, Args, KWArgs, Opts) ->
 
 %% @private
 set_request_id(#call{} = M, ReqId) ->
-    M#call{request_id = ReqId}.
+    M#call{request_id = ReqId};
+set_request_id(#publish{} = M, ReqId) ->
+    M#publish{request_id = ReqId};
+set_request_id(#register{} = M, ReqId) ->
+    M#register{request_id = ReqId};
+set_request_id(#subscribe{} = M, ReqId) ->
+    M#subscribe{request_id = ReqId}.
 
 %% @private
 call_timeout(Opts) ->
@@ -2030,19 +2118,48 @@ call_deadline(Opts) ->
 send_msg(Msg, #data{transport_mod = Mod, transport = T}) ->
     Mod:send(Msg, T).
 
+%% @private Sends a message that holds only constants, which the transport
+%% cannot refuse. A failure is therefore a link failure, and is notified.
+send_reply(Msg, Data) ->
+    case send_msg(Msg, Data) of
+        ok -> ok;
+        {error, Reason} -> notify_send_failure(Reason)
+    end.
+
+%% @private The invocation a callee's YIELD or ERROR answers.
+invocation_reply_id(#yield{request_id = ReqId}) ->
+    ReqId;
+invocation_reply_id(#error{request_type = ?INVOCATION, request_id = ReqId}) ->
+    ReqId.
+
+%% @private The warning omits the payload of the reply.
+warn_refused_reply(ReqId, Reason) ->
+    ?LOG_WARNING(#{
+        description =>
+            "Callee reply refused by the transport; "
+            "answering the invocation with an internal error.",
+        request_id => ReqId,
+        reason => Reason
+    }).
+
 %% @private
 %% A failed transport send is evidence the link is dead, and the inbound path
 %% cannot be relied on to duplicate it: a long-poll transport has no socket
 %% close to observe, so a connection that only told the one caller would stay
-%% `established` on a dead link. Each request-sending site therefore sends
+%% `established` on a dead link. Each request and reply site therefore sends
 %% the statem a `?SEND_FAILURE` info event; `established` turns it into
-%% `on_transport_failure/2`, other states drop it as already handled. The
-%% transport's pre-flight refusal of one message is the exception.
+%% `on_transport_failure/2`, other states drop it as already handled.
+%%
+%% The exception is a message that `bondy_connect_codec:serialize/3` refuses
+%% before the transport sends it. That refusal concerns one message, so the
+%% function returns `refused` and notifies nothing.
 notify_send_failure({message_too_large, _, _}) ->
-    ok;
+    refused;
+notify_send_failure({unencodable, _}) ->
+    refused;
 notify_send_failure(Reason) ->
     self() ! {?SEND_FAILURE, Reason},
-    ok.
+    notified.
 
 %% @private
 send_all([], _Data) ->

@@ -16,12 +16,19 @@ pattern using the exact, prefix and wildcard match strategies.
 -define(STRICT_CHAR(C),
     ((C >= $a andalso C =< $z) orelse (C >= $0 andalso C =< $9) orelse C =:= $_)
 ).
-%% Any byte above space except the separator, `#' and DEL: whitespace and the
-%% control characters (`\x00-\x1F') are all at or below space. NUL is
-%% excluded because `bondy_db' separates storage-key components with it (see
-%% its moduledoc), so a URI that carried NUL would cross a tenant boundary.
--define(LOOSE_CHAR(C),
-    (C > $\s andalso C =/= $. andalso C =/= $# andalso C =/= 16#7F)
+%% The ASCII part of the loose class: any character above space except the
+%% separator, `#' and DEL. Whitespace and the control characters
+%% (`\x00-\x1F') are at or below space. The class excludes NUL because
+%% `bondy_db' separates the components of a storage key with NUL (see its
+%% moduledoc). A URI that carried NUL would cross a tenant boundary.
+%%
+%% Every character above 0x7F is also in the loose class. The loose scanners
+%% read such a character as a `utf8' segment, which matches only valid UTF-8.
+%% The scanners therefore reject a URI that is not valid UTF-8
+%% (`prop_bondy_wamp_uri:prop_invalid_utf8_is_rejected'). WAMP requires URIs
+%% to be Unicode strings (WAMP §2.1.1) and its strings to be UTF-8 (§2.2).
+-define(LOOSE_ASCII(C),
+    (C > $\s andalso C < 16#7F andalso C =/= $. andalso C =/= $#)
 ).
 
 -type t() :: binary().
@@ -150,11 +157,17 @@ components(Uri) ->
 %% =============================================================================
 
 %% @private
-%% Each rule is a grammar over bytes; `prop_bondy_wamp_uri:prop_scan_is_the_grammar'
-%% checks the scanner against it, written as a regular expression. A rule
-%% names a component class and a shape: components (`exact'), components with
-%% one optional trailing `.' (`prefix'), or any run of class bytes and `.'
-%% (`allow_empty').
+%% Each rule is a grammar over the characters of a UTF-8 binary.
+%% `prop_bondy_wamp_uri:prop_scan_is_the_grammar' checks the scanner against
+%% each grammar, written as a regular expression over valid UTF-8 input.
+%%
+%% A rule names a component class and one of three shapes:
+%%
+%% - `exact': components;
+%% - `prefix': components with one optional trailing `.';
+%% - `allow_empty': any run of class characters and `.'.
+%%
+%% The strict class is ASCII, so a strict rule rejects every byte above 0x7F.
 scan(Uri, strict) ->
     strict(Uri, exact);
 scan(Uri, strict_prefix) ->
@@ -208,13 +221,17 @@ strict_any(_) ->
     false.
 
 %% @private
-loose(<<C, Rest/binary>>, Shape) when ?LOOSE_CHAR(C) ->
+loose(<<C, Rest/binary>>, Shape) when ?LOOSE_ASCII(C) ->
+    loose_component(Rest, Shape);
+loose(<<C/utf8, Rest/binary>>, Shape) when C > 16#7F ->
     loose_component(Rest, Shape);
 loose(_, _) ->
     false.
 
 %% @private
-loose_component(<<C, Rest/binary>>, Shape) when ?LOOSE_CHAR(C) ->
+loose_component(<<C, Rest/binary>>, Shape) when ?LOOSE_ASCII(C) ->
+    loose_component(Rest, Shape);
+loose_component(<<C/utf8, Rest/binary>>, Shape) when C > 16#7F ->
     loose_component(Rest, Shape);
 loose_component(<<$.>>, prefix) ->
     true;
@@ -226,7 +243,9 @@ loose_component(_, _) ->
     false.
 
 %% @private
-loose_any(<<C, Rest/binary>>) when ?LOOSE_CHAR(C) orelse C =:= $. ->
+loose_any(<<C, Rest/binary>>) when ?LOOSE_ASCII(C) orelse C =:= $. ->
+    loose_any(Rest);
+loose_any(<<C/utf8, Rest/binary>>) when C > 16#7F ->
     loose_any(Rest);
 loose_any(<<>>) ->
     true;

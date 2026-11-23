@@ -31,6 +31,40 @@ All four client roles — **caller**, **callee**, **publisher**, **subscriber** 
 are supported over the raw TCP transport (M2). Handlers (`handler()`) run in
 isolated, load-regulated worker processes; a crashing handler never affects the
 connection.
+
+## Requests the SDK refuses
+
+The calling process builds each request into its WAMP message. The connection
+process serves every request on the connection, so it never builds one. A
+malformed request therefore raises in the caller, with the exception of the
+message constructor:
+
+- `{validation_failed, _}` for an option of the wrong type;
+- `function_clause` for arguments that are not a list, or keyword arguments
+  that are not a map;
+- `{invalid_uri, _}` for an invalid URI;
+- `badarg` for arguments that are not a single binary, when the request has a
+  `ppt_scheme` option.
+
+The worker of a callee handler builds the reply in the same way. A reply that
+the constructors refuse is an invalid return, and the caller gets the internal
+error of the SDK.
+
+The transport refuses a request that the serializer of the session cannot
+write, with `{unencodable, Serializer}`. Examples of what a serializer cannot
+write:
+
+- a pid, a reference or a fun;
+- a tuple, except a `calendar:datetime()`, which the serializers write as a
+  string, and a pair in a list of pairs, which they write as a map;
+- an improper list;
+- a binary that is not valid UTF-8, in JSON;
+- an integer outside 64 bits, in msgpack.
+
+The transport refuses a request over the size limit with
+`{message_too_large, Size, Max}`. In both cases the transport sends nothing
+and the connection stays usable. When the transport refuses a callee reply or
+a progressive result, the invocation ends with the internal error of the SDK.
 """.
 
 -opaque conn() :: {bondy_connect_client, pid() | atom()}.
@@ -52,6 +86,8 @@ case, plus any raw transport `send/2` failure, both open-ended by nature).
     | {invalid_option, receive_progress}
     | feature_not_supported
     | {invalid_handler, term()}
+    | {message_too_large, Size :: non_neg_integer(), Max :: pos_integer()}
+    | {unencodable, json | msgpack | cbor}
     | term().
 -doc """
 A failed operation.

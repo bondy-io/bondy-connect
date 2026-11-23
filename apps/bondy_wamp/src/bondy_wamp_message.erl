@@ -813,7 +813,7 @@ validate_payload([], undefined, _) ->
     {undefined, undefined};
 validate_payload([], KWArgs, _) ->
     {undefined, validate_kwargs(KWArgs)};
-validate_payload(Args, KWArgs, _) ->
+validate_payload(Args, KWArgs, _) when is_list(Args); Args == undefined ->
     {Args, validate_kwargs(KWArgs)}.
 
 %% @private

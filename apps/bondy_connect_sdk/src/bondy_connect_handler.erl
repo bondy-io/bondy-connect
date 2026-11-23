@@ -18,16 +18,18 @@ connection, which keeps servicing other requests.
 
 Result protocol back to the connection (`Conn`):
 
-- invocation → `{handler_done, ReqId, Reply}` where `Reply` is
-  `{yield, Args, KWArgs}` or `{error, Uri, Args, KWArgs}`.
-- invocation progress → `{handler_progress, ReqId, Args, KWArgs}`, emitted
-  while the handler runs via the `progress` fun injected into the details
-  when the caller requested progressive results.
+- invocation → `{handler_done, ReqId, Reply}` where `Reply` is the YIELD or
+  ERROR (`wamp_yield() | wamp_error()`) this worker built.
+- invocation progress → `{handler_progress, ReqId, Yield}`, where `Yield` is
+  a progressive YIELD that this worker builds. The worker sends it when the
+  handler calls the `progress` fun. The details carry that fun when the caller
+  requests progressive results.
 - event → `{event_done, SubId, self()}` (always sent, even on handler error, so
   the connection's per-subscription FIFO can advance).
 """.
 
 -include_lib("kernel/include/logger.hrl").
+-include_lib("bondy_wamp/include/bondy_wamp.hrl").
 -include("bondy_connect.hrl").
 
 -export([start_link/1]).
@@ -54,7 +56,9 @@ run(#{kind := invocation, conn := Conn, req_id := ReqId} = Job) ->
     Details1 = maybe_input_fun(Details0),
     Details = maybe_progress_fun(Details1, Conn, ReqId),
     Reply = invoke_call(H, Args, KWArgs, Details),
-    Conn ! {handler_done, ReqId, Reply},
+    %% The worker builds the reply, so a reply that the constructors refuse
+    %% cannot raise in the connection process.
+    Conn ! {handler_done, ReqId, invocation_reply(ReqId, Reply)},
     %% After the reply so the emission seat cannot delay or break the
     %% data path (this worker's own DOWN after handler_done is a no-op
     %% in the dispatch).
@@ -78,10 +82,15 @@ run(#{kind := event, conn := Conn, sub_id := SubId} = Job) ->
 %% running; the handler's return value remains the final result. Without
 %% the flag the details are passed through untouched, so a handler must
 %% check for the fun before using it.
+%%
+%% The fun builds the YIELD in the process that calls it. A payload that the
+%% constructor refuses therefore raises in the handler.
 maybe_progress_fun(#{receive_progress := true} = Details, Conn, ReqId) ->
     Details#{
         progress => fun(Args, KWArgs) ->
-            Conn ! {handler_progress, ReqId, Args, KWArgs},
+            Conn !
+                {handler_progress, ReqId,
+                    progressive_yield(ReqId, Args, KWArgs)},
             ok
         end
     };
@@ -150,10 +159,10 @@ invoke_call(H, Args, KWArgs, Details) ->
         Return ->
             case bondy_connect_handler_spec:normalize_return(Return) of
                 invalid ->
+                    %% The warning omits the return, which holds the payload.
                     ?LOG_WARNING(#{
                         description =>
-                            "Callee handler returned an unexpected value.",
-                        return => Return
+                            "Callee handler returned an unexpected value."
                     }),
                     {error, ?BONDY_CONNECT_INTERNAL_ERROR, undefined,
                         undefined};
@@ -186,3 +195,41 @@ invoke_event(H, Args, KWArgs, Details) ->
             }),
             ok
     end.
+
+%% @private The progressive YIELD (`Options.progress = true`) for an in-flight
+%% invocation.
+progressive_yield(ReqId, Args, KWArgs) ->
+    case normalize_payload(Args, KWArgs) of
+        {undefined, undefined} ->
+            bondy_wamp_message:yield(ReqId, #{progress => true});
+        {A, K} ->
+            bondy_wamp_message:yield(ReqId, #{progress => true}, A, K)
+    end.
+
+%% @private The YIELD or ERROR that settles invocation `ReqId`.
+invocation_reply(ReqId, {yield, Args, KWArgs}) ->
+    case normalize_payload(Args, KWArgs) of
+        {undefined, undefined} ->
+            bondy_wamp_message:yield(ReqId, #{});
+        {A, K} ->
+            bondy_wamp_message:yield(ReqId, #{}, A, K)
+    end;
+invocation_reply(ReqId, {error, Uri, Args, KWArgs}) ->
+    {A, K} = normalize_payload(Args, KWArgs),
+    bondy_wamp_message:error(?INVOCATION, ReqId, #{}, Uri, A, K).
+
+%% @private Normalises a payload for the WAMP constructors. Empty keyword
+%% arguments become `undefined`. Keyword arguments that are not empty need an
+%% argument list, which can be empty.
+normalize_payload(undefined, undefined) ->
+    {undefined, undefined};
+normalize_payload(undefined, K) when is_map(K), map_size(K) == 0 ->
+    {undefined, undefined};
+normalize_payload(undefined, K) ->
+    {[], K};
+normalize_payload(A, undefined) ->
+    {A, undefined};
+normalize_payload(A, K) when is_map(K), map_size(K) == 0 ->
+    {A, undefined};
+normalize_payload(A, K) ->
+    {A, K}.

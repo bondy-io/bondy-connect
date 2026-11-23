@@ -254,14 +254,15 @@ do_encode(Term, Opts) ->
             json:encode_binary(
                 bondy_wamp_encoding:format_datetime({{Y, M, D}, {H, Mi, S}})
             );
-        ([{K, _} | _] = Value, Encode) when
-            ?IS_KEY_VALUE_KEY(K), Checked == true
-        ->
-            json:encode_key_value_list_checked(Value, Encode);
-        ([{K, _} | _] = Value, Encode) when
-            ?IS_KEY_VALUE_KEY(K), Checked == false
-        ->
-            json:encode_key_value_list(Value, Encode);
+        ([{K, _} | _] = Value, Encode) when ?IS_KEY_VALUE_KEY(K) ->
+            case {bondy_wamp_encoding:is_key_value_list(Value), Checked} of
+                {true, true} ->
+                    json:encode_key_value_list_checked(Value, Encode);
+                {true, false} ->
+                    json:encode_key_value_list(Value, Encode);
+                {false, _} ->
+                    json:encode_value(Value, Encode)
+            end;
         (Value, Encode) ->
             json:encode_value(Value, Encode)
     end,

@@ -27,6 +27,9 @@ all() ->
         an_invalid_id_is_an_invalid_message,
         a_field_of_the_wrong_type_is_an_invalid_message,
         a_partially_decoded_message_is_validated,
+        a_uri_that_is_not_utf8_is_an_invalid_uri,
+        a_hello_with_an_invalid_realm_is_a_protocol_violation,
+        a_callee_error_with_a_uri_that_is_not_utf8_is_a_protocol_violation,
         invalid_hello_roles_are_a_protocol_violation,
         invalid_cbor_is_a_decoding_error,
         throttle_disabled_by_default,
@@ -576,6 +579,136 @@ a_partially_decoded_message_is_validated(_Config) ->
         nomatch,
         binary:match(iolist_to_binary(Error), ~"is not a valid WAMP URI")
     ).
+
+%% WAMP URIs "MUST be Unicode strings" (WAMP §2.1.1), and a JSON frame cannot
+%% carry anything else. Over msgpack and cbor a REGISTER whose procedure is not
+%% valid UTF-8 is answered with `wamp.error.invalid_uri`, as any invalid URI
+%% is, and the session goes on to serve a valid REGISTER. The case covers an
+%% established session, not HELLO.
+a_uri_that_is_not_utf8_is_an_invalid_uri(_Config) ->
+    Realm = ~"com.example.test.wamp_protocol.non_utf8",
+    _ = bondy_realm:create(Realm),
+    ok = bondy_realm:disable_security(Realm),
+    lists:foreach(
+        fun(Enc) ->
+            Sub = {raw, binary, Enc},
+            Encode = fun(L) -> iolist_to_binary(raw_encode(L, Enc)) end,
+            Decode = fun(B) ->
+                {[M], <<>>} = bondy_wamp_encoding:decode(
+                    Sub, iolist_to_binary(B)
+                ),
+                M
+            end,
+            {ok, St0} = bondy_wamp_protocol:init(
+                Sub, {{127, 0, 0, 1}, 5000}, #{}
+            ),
+            Hello = bondy_wamp_message:hello(Realm, #{
+                roles => #{callee => #{}}, authmethods => [?WAMP_ANON_AUTH]
+            }),
+            {reply, [Welcome], St1} = bondy_wamp_protocol:handle_inbound(
+                iolist_to_binary(bondy_wamp_encoding:encode(Hello, Enc)), St0
+            ),
+            ?assertMatch(#welcome{}, Decode(Welcome)),
+            Bad = <<"com.example.non_utf8.", 255>>,
+            {reply, [Err], St2} = bondy_wamp_protocol:handle_inbound(
+                Encode([?REGISTER, 1, #{}, Bad]), St1
+            ),
+            ?assertMatch(
+                {Enc, #error{
+                    request_type = ?REGISTER,
+                    request_id = 1,
+                    error_uri = ?WAMP_INVALID_URI
+                }},
+                {Enc, Decode(Err)}
+            ),
+            Good = <<"com.example.non_utf8.", (atom_to_binary(Enc))/binary>>,
+            {noreply, _} = bondy_wamp_protocol:handle_inbound(
+                Encode([?REGISTER, 2, #{}, Good]), St2
+            ),
+            %% The router delivers REGISTERED to the session's process, here
+            %% the test process (`bondy_router_peer` builds the tuple).
+            receive
+                {'$bondy_request', _, Realm, #registered{request_id = 2}} ->
+                    ok
+            after 5000 ->
+                ct:fail({Enc, no_registered})
+            end
+        end,
+        [msgpack, cbor]
+    ).
+
+%% A HELLO whose realm is not a valid URI has no request to answer with an
+%% ERROR, so it is a protocol error (WAMP §2.3.3): the router sends ABORT
+%% `wamp.error.protocol_violation` and stops, for a malformed realm over JSON
+%% and a realm that is not valid UTF-8 over msgpack and cbor.
+a_hello_with_an_invalid_realm_is_a_protocol_violation(_Config) ->
+    Text = ~"An invalid URI was received.",
+    Details = #{~"roles" => #{~"caller" => #{}}},
+    assert_abort(
+        {ws, text, json}, Text, [~"[1,\"com..x\",{\"roles\":{\"caller\":{}}}]"]
+    ),
+    lists:foreach(
+        fun(Enc) ->
+            assert_abort(
+                {raw, binary, Enc},
+                Text,
+                [
+                    iolist_to_binary(
+                        raw_encode(
+                            [?HELLO, <<"com.example.", 255>>, Details], Enc
+                        )
+                    )
+                ]
+            )
+        end,
+        [msgpack, cbor]
+    ).
+
+%% An ERROR a callee sends for an INVOCATION is itself not a request, so one
+%% whose error URI is not valid UTF-8 has nothing to be answered with: on an
+%% established session, over msgpack and cbor, the router sends ABORT
+%% `wamp.error.protocol_violation` and stops. The URI is refused when the frame
+%% is decoded, so the case sends the ERROR with no INVOCATION outstanding; it
+%% does not cover what happens to a pending call.
+a_callee_error_with_a_uri_that_is_not_utf8_is_a_protocol_violation(_Config) ->
+    Realm = ~"com.example.test.wamp_protocol.non_utf8_error",
+    _ = bondy_realm:create(Realm),
+    ok = bondy_realm:disable_security(Realm),
+    Hello = bondy_wamp_message:hello(Realm, #{
+        roles => #{callee => #{}}, authmethods => [?WAMP_ANON_AUTH]
+    }),
+    lists:foreach(
+        fun(Enc) ->
+            Sub = {raw, binary, Enc},
+            {ok, St0} = bondy_wamp_protocol:init(
+                Sub, {{127, 0, 0, 1}, 5000}, #{}
+            ),
+            {reply, [Welcome], St1} = bondy_wamp_protocol:handle_inbound(
+                iolist_to_binary(bondy_wamp_encoding:encode(Hello, Enc)), St0
+            ),
+            {[#welcome{}], <<>>} = bondy_wamp_encoding:decode(
+                Sub, iolist_to_binary(Welcome)
+            ),
+            Error = [?ERROR, ?INVOCATION, 1, #{}, <<"com.example.", 255>>],
+            {stop, ?WAMP_PROTOCOL_VIOLATION, [Abort], _} =
+                bondy_wamp_protocol:handle_inbound(
+                    iolist_to_binary(raw_encode(Error, Enc)), St1
+                ),
+            ?assertNotEqual(
+                nomatch,
+                binary:match(
+                    iolist_to_binary(Abort), ~"An invalid URI was received."
+                ),
+                Enc
+            )
+        end,
+        [msgpack, cbor]
+    ).
+
+%% A WAMP message as a plain list, encoded without the message constructors,
+%% so it can carry a field they would refuse.
+raw_encode(L, msgpack) -> bondy_wamp_encoding:encode(L, msgpack);
+raw_encode(L, cbor) -> bondy_wamp_encoding:encode(L, cbor, []).
 
 invalid_hello_roles_are_a_protocol_violation(_Config) ->
     {ok, St} = bondy_wamp_protocol:init(

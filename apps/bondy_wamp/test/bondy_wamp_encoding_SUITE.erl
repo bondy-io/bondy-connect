@@ -2054,3 +2054,65 @@ datetime_list_encodes_as_strings_test(_) ->
             {{ws, binary, msgpack}, msgpack}
         ]
     ).
+
+%% `is_key_value_list/1` accepts a proper, non-empty list of pairs whose keys
+%% are binaries, atoms, integers or floats, and nothing else. The rows that
+%% return `false` are the ones a head-only check would accept.
+is_key_value_list_test(_) ->
+    Rows = [
+        {true, [{a, 1}]},
+        {true, [{~"k", 1}, {a, 2}, {3, 4}, {1.5, 6}]},
+        {false, []},
+        {false, [{a, 1}, 2]},
+        {false, [{a, 1}, {b, 2, 3}]},
+        {false, [{a, 1}, {{x}, 2}]},
+        {false, [{a, 1} | 2]},
+        {false, [{a, 1} | {b, 2}]},
+        {false, [{{x}, 1}]},
+        {false, [1, {a, 1}]},
+        {false, {a, 1}},
+        {false, #{a => 1}}
+    ],
+    [
+        ?assertEqual(
+            {T, Expected}, {T, bondy_wamp_encoding:is_key_value_list(T)}
+        )
+     || {Expected, T} <- Rows
+    ],
+    ok.
+
+%% Each serializer writes a list of pairs as a map. It writes a list that only
+%% starts with a pair as a list, so it refuses the pair as it refuses any
+%% tuple. It refuses an improper list that starts with a pair as it refuses any
+%% improper list. A serializer that checked only the first element would drop
+%% the other elements or raise `function_clause`. Decoding is not covered.
+a_list_that_only_starts_with_a_pair_is_not_a_map_test(_) ->
+    Encode = fun(T, Enc) ->
+        M = bondy_wamp_message:result(1, #{}, [T]),
+        iolist_to_binary(bondy_wamp_encoding:encode(M, Enc))
+    end,
+    Pairs = [{a, ~"b"}, {~"c", 1}],
+    lists:foreach(
+        fun({Sub, Enc}) ->
+            Opts = [
+                {partial_decode, false} | bondy_wamp_encoding:opts(Enc, decode)
+            ],
+            {[R], <<>>} = bondy_wamp_encoding:decode(
+                Sub, Encode(Pairs, Enc), Opts
+            ),
+            ?assertEqual([#{~"a" => ~"b", ~"c" => 1}], R#result.args, Enc)
+        end,
+        [
+            {{ws, text, json}, json},
+            {{ws, binary, cbor}, cbor},
+            {{ws, binary, msgpack}, msgpack}
+        ]
+    ),
+    Mixed = [{a, b}, 1],
+    ?assertError({unsupported_type, {a, b}}, Encode(Mixed, json)),
+    ?assertError({badarg, {a, b}}, Encode(Mixed, msgpack)),
+    ?assertError({badarg, {a, b}}, Encode(Mixed, cbor)),
+    Improper = [{a, b} | 1],
+    ?assertError({unsupported_type, {a, b}}, Encode(Improper, json)),
+    ?assertError(badarg, Encode(Improper, msgpack)),
+    ?assertError(badarg, Encode(Improper, cbor)).

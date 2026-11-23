@@ -78,10 +78,6 @@ effects are demonitors), and that pairing removes a whole class of lockstep bugs
 }.
 -type mon_tag() :: {invocation, pos_integer()} | {event, pos_integer()}.
 -type job() :: map().
--type reply() ::
-    {yield, list() | undefined, map() | undefined}
-    | {error, uri(), list() | undefined, map() | undefined}.
-
 -type effect() ::
     {spawn, invocation | event, Key :: pos_integer(), Job :: job()}
     | {spawn_nomon, Job :: job()}
@@ -103,7 +99,7 @@ effects are demonitors), and that pairing removes a whole class of lockstep bugs
 -export([has_invocation/2]).
 -export([worker_pid/2]).
 -export([interrupt/3]).
--export([progressive_yield/3]).
+-export([abort/3]).
 -export([worker_down/3]).
 -export([clear_subscription/2]).
 -export([kill_all/1]).
@@ -267,44 +263,26 @@ worker_pid(ReqId, #dispatch{invocations = Inv}) ->
     end.
 
 -doc """
-Build the progressive YIELD (`Options.progress = true`) a worker emits for
-an in-flight invocation. Unlike `handler_done/3` this releases nothing —
-the worker keeps running and its final reply still settles the invocation.
-""".
--spec progressive_yield(
-    ReqId :: pos_integer(),
-    Args :: list() | undefined,
-    KWArgs :: map() | undefined
-) -> wamp_yield().
-
-progressive_yield(ReqId, Args, KWArgs) ->
-    case normalize_payload(Args, KWArgs) of
-        {undefined, undefined} ->
-            bondy_wamp_message:yield(ReqId, #{progress => true});
-        {A, K} ->
-            bondy_wamp_message:yield(ReqId, #{progress => true}, A, K)
-    end.
-
--doc """
 The worker servicing invocation `ReqId` finished — release its load token, drop
-the monitor and answer the router with the worker's YIELD/ERROR. Unknown/already
--finished invocations are a no-op.
+the monitor and answer the router with the YIELD or ERROR the worker built.
+Unknown/already-finished invocations are a no-op.
 """.
--spec handler_done(ReqId :: pos_integer(), Reply :: reply(), t()) ->
+-spec handler_done(
+    ReqId :: pos_integer(), Reply :: wamp_yield() | wamp_error(), t()
+) ->
     {t(), [effect()]}.
 
 handler_done(ReqId, Reply, #dispatch{invocations = Inv, mons = Mons} = D) ->
     case maps:take(ReqId, Inv) of
         {{_Pid, MonRef}, Inv1} ->
             _ = demonitor_mon(MonRef),
-            Out = invocation_reply(ReqId, Reply),
             {
                 D#dispatch{
                     invocations = Inv1,
                     mons = maps:remove(MonRef, Mons),
                     load = bondy_connect_load:release(D#dispatch.load)
                 },
-                [{send, Out}]
+                [{send, Reply}]
             };
         error ->
             {D, []}
@@ -337,12 +315,24 @@ that a `kill` cancel waits for (WAMP "Call Canceling"). Unknown/already
 -spec interrupt(InvReqId :: pos_integer(), Opts :: map(), t()) ->
     {t(), [effect()]}.
 
-interrupt(InvReqId, _Opts, #dispatch{invocations = Inv, mons = Mons} = D) ->
+interrupt(InvReqId, _Opts, D) ->
+    abort(InvReqId, ?WAMP_CANCELLED, D).
+
+-doc """
+End an in-flight INVOCATION from this side. The function kills the worker,
+drops the monitor, releases the load token, and answers the INVOCATION with an
+ERROR that carries `ErrorUri`. It does nothing for an invocation that is
+unknown or finished.
+""".
+-spec abort(InvReqId :: pos_integer(), ErrorUri :: uri(), t()) ->
+    {t(), [effect()]}.
+
+abort(InvReqId, ErrorUri, #dispatch{invocations = Inv, mons = Mons} = D) ->
     case maps:take(InvReqId, Inv) of
         {{Pid, MonRef}, Inv1} ->
             _ = demonitor_mon(MonRef),
             Err = bondy_wamp_message:error(
-                ?INVOCATION, InvReqId, #{}, ?WAMP_CANCELLED
+                ?INVOCATION, InvReqId, #{}, ErrorUri
             ),
             {
                 D#dispatch{
@@ -508,31 +498,3 @@ demonitor_mon(Mon) when is_reference(Mon) ->
     ok;
 demonitor_mon(_) ->
     ok.
-
-%% @private Build the YIELD/ERROR a finished invocation worker reports back.
-invocation_reply(ReqId, {yield, Args, KWArgs}) ->
-    case normalize_payload(Args, KWArgs) of
-        {undefined, undefined} ->
-            bondy_wamp_message:yield(ReqId, #{});
-        {A, K} ->
-            bondy_wamp_message:yield(ReqId, #{}, A, K)
-    end;
-invocation_reply(ReqId, {error, Uri, Args, KWArgs}) ->
-    {A, K} = normalize_payload(Args, KWArgs),
-    bondy_wamp_message:error(?INVOCATION, ReqId, #{}, Uri, A, K).
-
-%% @private Normalise a (Args, KWArgs) payload for the WAMP constructors: empty
-%% kwargs collapse to `undefined`; non-empty kwargs require a (possibly empty)
-%% args list.
-normalize_payload(undefined, undefined) ->
-    {undefined, undefined};
-normalize_payload(undefined, K) when is_map(K), map_size(K) == 0 ->
-    {undefined, undefined};
-normalize_payload(undefined, K) ->
-    {[], K};
-normalize_payload(A, undefined) ->
-    {A, undefined};
-normalize_payload(A, K) when is_map(K), map_size(K) == 0 ->
-    {A, undefined};
-normalize_payload(A, K) ->
-    {A, K}.

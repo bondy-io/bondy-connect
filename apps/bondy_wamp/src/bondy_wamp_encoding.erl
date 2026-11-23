@@ -17,6 +17,7 @@ Handles the packing/unpacking and encoding/decoding of WAMP messages.
 -export([decode/3]).
 -export([opts/2]).
 -export([format_datetime/1]).
+-export([is_key_value_list/1]).
 -export([is_encoding/1]).
 
 -export([message_name/1]).
@@ -125,6 +126,23 @@ encode(Message, msgpack, _) when is_list(Message) ->
     bondy_msgpack:encode(Message, fun msgpack_encode/2);
 encode(Message, Format, _) when is_list(Message) ->
     error({unsupported_encoding, Format}).
+
+-doc """
+Returns `true` if `Term` is a key-value list.
+
+A key-value list is a proper, non-empty list in which every element is a pair.
+The key of each pair is a binary, an atom, an integer or a float. The
+serializers write a key-value list as a map. A list that only starts with such
+a pair is not a key-value list, and the serializers write it as a list.
+""".
+-spec is_key_value_list(term()) -> boolean().
+
+is_key_value_list([{K, _}]) when ?IS_KEY_VALUE_KEY(K) ->
+    true;
+is_key_value_list([{K, _} | Rest]) when ?IS_KEY_VALUE_KEY(K) ->
+    is_key_value_list(Rest);
+is_key_value_list(_) ->
+    false.
 
 -doc """
 Formats a `calendar:datetime()` as the RFC 3339 UTC string a WAMP peer
@@ -702,7 +720,10 @@ msgpack_encode({{Y, M, D}, {H, Mi, S}}, _Encode) when
 ->
     bondy_msgpack:encode_string(format_datetime({{Y, M, D}, {H, Mi, S}}));
 msgpack_encode([{K, _} | _] = Value, Encode) when ?IS_KEY_VALUE_KEY(K) ->
-    bondy_msgpack:encode_key_value_list(Value, Encode);
+    case is_key_value_list(Value) of
+        true -> bondy_msgpack:encode_key_value_list(Value, Encode);
+        false -> bondy_msgpack:encode_value(Value, Encode)
+    end;
 msgpack_encode(Value, Encode) ->
     bondy_msgpack:encode_value(Value, Encode).
 

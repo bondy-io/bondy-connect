@@ -22,17 +22,18 @@ For a **callee** the return value must be a `handler_return()`:
 - `{error, #{uri := Uri, args => Args, kwargs => KWArgs}}` (`uri` mandatory,
   `args`/`kwargs` optional) → `ERROR`.
 
-Anything else (including the pre-1.0 `{reply, _}` / `{reply, _, _}` /
-`noreply` forms) is malformed and yields
-`?BONDY_CONNECT_INTERNAL_ERROR`.
+`args` has to be a list, `kwargs` a map, and `uri` a valid URI: the YIELD and
+ERROR constructors refuse anything else. Any other return is malformed and
+yields `?BONDY_CONNECT_INTERNAL_ERROR`. That includes the pre-1.0 forms
+`{reply, _}`, `{reply, _, _}` and `noreply`.
 
 For a **subscriber** the return value is ignored (events have no reply).
 
 `validate/1` checks the *shape* of a `handler()` only (cheap, at
 register/subscribe time); `invoke/4` performs the call;
 `normalize_return/1` maps a callee's `handler_return()` onto the internal
-reply `bondy_connect_dispatch` consumes. This module is pure — it never
-spawns; the connection runs `invoke/4` inside an isolated, monitored worker
+reply the worker builds its YIELD or ERROR from. This module never spawns;
+the connection runs `invoke/4` inside an isolated, monitored worker
 (`bondy_connect_handler`).
 """.
 
@@ -80,10 +81,12 @@ invoke({M, F, Extra}, Args, KWArgs, Details) ->
     M:F(Args, KWArgs, Details, Extra).
 
 -doc """
-Map a callee's raw return value onto the internal reply
-`bondy_connect_dispatch:invocation_reply/2` consumes, or `invalid` if it is
-not a `handler_return()`. Pure — does not log or interpret `invalid`; the
-caller (`bondy_connect_handler:invoke_call/4`) decides how to report it.
+Map the return value of a callee onto the internal reply from which the worker
+(`bondy_connect_handler`) builds its YIELD or ERROR.
+
+Returns `invalid` for a value that is not a `handler_return()`, or that the
+constructors refuse. The function does not log or interpret `invalid`:
+`bondy_connect_handler:invoke_call/4` decides how to report it.
 """.
 -spec normalize_return(term()) ->
     {yield, list(), map() | undefined}
@@ -92,9 +95,28 @@ caller (`bondy_connect_handler:invoke_call/4`) decides how to report it.
 normalize_return(ok) ->
     {yield, [], undefined};
 normalize_return({ok, Reply}) when is_map(Reply) ->
-    {yield, maps:get(args, Reply, []), maps:get(kwargs, Reply, undefined)};
+    Args = maps:get(args, Reply, []),
+    KWArgs = maps:get(kwargs, Reply, undefined),
+    case is_payload(Args, KWArgs) of
+        true -> {yield, Args, KWArgs};
+        false -> invalid
+    end;
 normalize_return({error, #{uri := Uri} = Err}) when is_binary(Uri) ->
-    {error, Uri, maps:get(args, Err, undefined),
-        maps:get(kwargs, Err, undefined)};
+    Args = maps:get(args, Err, undefined),
+    KWArgs = maps:get(kwargs, Err, undefined),
+    case bondy_wamp_uri:is_valid(Uri) andalso is_payload(Args, KWArgs) of
+        true -> {error, Uri, Args, KWArgs};
+        false -> invalid
+    end;
 normalize_return(_Other) ->
     invalid.
+
+%% =============================================================================
+%% PRIVATE
+%% =============================================================================
+
+%% @private Returns `true` for a payload that `bondy_wamp_message:yield/4` and
+%% `error/6` accept.
+is_payload(Args, KWArgs) ->
+    (is_list(Args) orelse Args == undefined) andalso
+        (is_map(KWArgs) orelse KWArgs == undefined).

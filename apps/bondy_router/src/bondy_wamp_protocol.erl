@@ -245,6 +245,11 @@ handle_inbound(Data, St) ->
             stop(Reason, St);
         _:badarg ->
             stop(decoding_error, St);
+        _:{invalid_uri, _, #{request_id := undefined}} ->
+            %% The message has no request id for an ERROR to answer, so the
+            %% invalid URI is a protocol error (WAMP §2.3.3). The ABORT omits
+            %% the URI: the session can be unauthenticated.
+            stop({protocol_violation, <<"An invalid URI was received.">>}, St);
         _:{invalid_uri, Uri, ReqInfo} ->
             #{request_type := ReqType, request_id := ReqId} = ReqInfo,
             Error = bondy_wamp_message:error(

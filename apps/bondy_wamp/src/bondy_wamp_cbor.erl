@@ -197,14 +197,15 @@ do_encode(Term, Opts) ->
             bondy_cbor:encode_string(
                 bondy_wamp_encoding:format_datetime({{Y, M, D}, {H, Mi, S}})
             );
-        ([{K, _} | _] = Value, Encode) when
-            ?IS_KEY_VALUE_KEY(K), Checked == true
-        ->
-            bondy_cbor:encode_key_value_list_checked(Value, Encode);
-        ([{K, _} | _] = Value, Encode) when
-            ?IS_KEY_VALUE_KEY(K), Checked == false
-        ->
-            bondy_cbor:encode_key_value_list(Value, Encode);
+        ([{K, _} | _] = Value, Encode) when ?IS_KEY_VALUE_KEY(K) ->
+            case {bondy_wamp_encoding:is_key_value_list(Value), Checked} of
+                {true, true} ->
+                    bondy_cbor:encode_key_value_list_checked(Value, Encode);
+                {true, false} ->
+                    bondy_cbor:encode_key_value_list(Value, Encode);
+                {false, _} ->
+                    bondy_cbor:encode_value(Value, Encode)
+            end;
         (Bin, _Encode) when is_binary(Bin) ->
             encode_binary(Bin);
         (Value, Encode) ->
