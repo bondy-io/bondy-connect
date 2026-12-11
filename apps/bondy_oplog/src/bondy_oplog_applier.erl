@@ -196,9 +196,10 @@ TCSB-grade causal stability (Baquero, Almeida & Shoker, arXiv:1710.04469
     %% lifetime of the applier.
     validator_module :: module(),
     validator_state :: term(),
-    %% Substrate read-side wiring. Shards bumped via
-    %% `bondy_oplog_core_registry:bump_ae/4` after each successful
-    %% commit. Empty list disables the wiring.
+    %% The freshness targets of the instance. The applier does not stamp
+    %% them: it adds the targets of each table that `register_table/4`
+    %% joins and publishes the list to the registry, and each completed
+    %% anti-entropy round stamps them (`bondy_oplog_sync_session`).
     ae_targets = [] :: [shard_key()],
     %% Substrate subscription wiring. When both `publish_ns` and
     %% `publish_fun` are set, every verified event in an applied batch

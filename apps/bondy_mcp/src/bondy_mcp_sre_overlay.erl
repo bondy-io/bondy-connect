@@ -63,7 +63,13 @@ overlay document that operator wrote and can name in a change record.
 -include_lib("bondy_router/include/bondy_uris.hrl").
 
 -define(READ_ID, ~"bondy_sre_read").
--define(VSN, ~"1.0.0").
+-define(VSN, ~"1.1.0").
+%% Tells an agent how to read the next page of a tool that returns pages.
+-define(PAGE_HINT,
+    "This tool returns ONE PAGE. When a reply has `has_more` set to true, it "
+    "also has a `cursor`. To read the next page, call the tool again with "
+    "that `cursor`."
+).
 
 -export([documents/0]).
 -export([read_document/0]).
@@ -111,16 +117,18 @@ read_document() ->
 %% MCP untranslated — but only if DECLARED, since `tools/list` is all it knows.
 read_tools() ->
     [
-        {?BONDY_ALARM_LIST, [], undefined, <<
-            "List the alarms raised across the cluster. The reply names which "
-            "nodes answered and which were silent, so an empty list with a "
-            "silent node is not the same answer as an empty list with none."
+        {?BONDY_ALARM_LIST, [], page_kwargs(~"alarms"), <<
+            "List the alarms raised across the cluster, one page at a time. "
+            "Every page names the nodes that answered and the nodes that "
+            "were silent. An empty list with a silent node is not the same "
+            "answer as an empty list with none.\n\n",
+            ?PAGE_HINT
         >>},
         {?BONDY_ALARM_GET, [wire_alarm_id()], undefined, <<
             "Read one alarm by its wire id, with the trace of the occurrence "
             "that raised it when the raising path carried one."
         >>},
-        {?BONDY_ALARM_HISTORY, [], history_kwargs(), <<
+        {?BONDY_ALARM_HISTORY, [], page_kwargs(~"transitions"), <<
             "The most recent alarm transitions, newest first. A restatement "
             "of an alarm already raised is not a transition, so a condition "
             "that has been true for hours appears once. Each transition names "
@@ -130,8 +138,8 @@ read_tools() ->
             "node's ring does not fill the page. So a busy node can crowd a "
             "quiet peer out of the page: the absence of a node here is not "
             "evidence that nothing happened on it — the walk may not have "
-            "got to that node yet. Use bondy.alarm.list for a cluster-wide "
-            "answer in a single reply.\n\n"
+            "got to that node yet. Use bondy.alarm.list for the current "
+            "alarms of every node.\n\n"
             "Every page carries `not_reached`: the nodes this walk ASKED for "
             "history and did not hear from. Read it before you read "
             "`values`, because a page that is short because a node was "
@@ -143,16 +151,19 @@ read_tools() ->
             "in time as well as in size, so a page that stops early is "
             "resumed with its `cursor` rather than retried."
         >>},
-        {?BONDY_ALARM_CATALOGUE, [], undefined, <<
+        {?BONDY_ALARM_CATALOGUE, [], page_kwargs(~"entries"), <<
             "Every alarm condition this build can raise, with its severity, "
             "whether it affects readiness, what to observe and the "
-            "tasks sanctioned against it."
+            "tasks sanctioned against it.\n\n",
+            ?PAGE_HINT
         >>},
-        {?BONDY_TASK_CATALOGUE, [], undefined, <<
+        {?BONDY_TASK_CATALOGUE, [], page_kwargs(~"tasks"), <<
             "Every procedure sanctioned as an operational task, with its "
             "impact, blast radius and arguments, and the ordered "
-            "vocabularies those grade against. Read this to RECOMMEND a "
-            "remediation; running one is not part of this surface."
+            "vocabularies those grade against. Every page carries the "
+            "vocabularies. Read this to RECOMMEND a remediation. Running one "
+            "is not part of this surface.\n\n",
+            ?PAGE_HINT
         >>},
         {?BONDY_TASK_DESCRIBE, [task_uri()], undefined, <<
             "Whether one procedure is a sanctioned task, and its catalogue "
@@ -240,26 +251,28 @@ maybe_kwargs(Entry, Schema) ->
     Entry#{~"kwargs_schema" => Schema}.
 
 %% @private
-%% `bondy.alarm.history` is paginated, and its knobs are KWARGS rather than
-%% CALL options, which is what makes them declarable here: an agent cannot
-%% set a CALL option, but every non-`@args` key of its `arguments` object
-%% lands in KWArgs.
+%% A paginated procedure reads `limit` and `cursor` from KWArgs, not from CALL
+%% options. So this document can declare them. An agent cannot set a CALL
+%% option. Every key of its `arguments` other than `@args` becomes a KWArg.
+%% `Noun` names what the procedure pages.
 %%
-%% The bounds are READ from the procedure rather than restated, so a schema
-%% that disagrees with the clamp is not expressible.
-history_kwargs() ->
+%% This function reads the bounds from `bondy_wamp_api_utils`, which clamps
+%% every paginated `bondy.*` procedure. So the schema cannot disagree with the
+%% clamp.
+page_kwargs(Noun) ->
     #{
         ~"type" => ~"object",
         ~"properties" => #{
             ~"limit" => #{
                 ~"type" => ~"integer",
                 ~"minimum" => 1,
-                ~"maximum" => bondy_alarm_api:history_page_max(),
+                ~"maximum" => bondy_wamp_api_utils:page_max(),
                 ~"description" => <<
-                    "How many transitions to return. Out of range or absent "
-                    "means ",
+                    "How many ",
+                    Noun/binary,
+                    " to return. Out of range or absent means ",
                     (integer_to_binary(
-                        bondy_alarm_api:history_page_default()
+                        bondy_wamp_api_utils:page_default()
                     ))/binary,
                     "."
                 >>

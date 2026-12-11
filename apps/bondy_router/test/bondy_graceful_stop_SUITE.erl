@@ -261,7 +261,7 @@ connect(Port) ->
 
 procs() ->
     [
-        <<"com.bondy.graceful_stop.p", (integer_to_binary(I))/binary>>
+        <<"com.example.graceful_stop.p", (integer_to_binary(I))/binary>>
      || I <- lists:seq(1, 50)
     ].
 
@@ -347,10 +347,12 @@ recv_payload(Sock, Len) ->
 %% PEER-SIDE
 %% =============================================================================
 
-%% Security disabled, so an anonymous client opens a session.
+%% Security disabled, so an anonymous client opens a session. One write: a
+%% realm created and then opened can reach another node in two syncs, and a
+%% client connecting between them gets ABORT `authentication_failed'.
 do_create_open_realm(Uri) ->
-    Realm = bondy_realm:create(Uri),
-    bondy_realm:disable_security(Realm).
+    _ = bondy_realm:create(#{uri => Uri, security_enabled => false}),
+    ok.
 
 do_counts(Procs, Owner) ->
     Table = bondy_namespace_catalog:table(bondy_rib_registrations),

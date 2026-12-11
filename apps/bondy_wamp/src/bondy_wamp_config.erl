@@ -72,8 +72,10 @@ init_json_serialization_opts() ->
 
     ok.
 
+%% The list stays unfolded: `bondy_wamp_json:validate_opts/1` has no clause for
+%% a bare atom such as `wamp_binary`.
 validate_json_opts(Opts, Default) when is_list(Opts) ->
     validate_json_opts(maps:from_list(proplists:unfold(Opts)), Default);
 validate_json_opts(Opts, Default0) when is_map(Opts) ->
     Default1 = maps:from_list(proplists:unfold(Default0)),
-    proplists:compact(maps:to_list(maps:merge(Default1, Opts))).
+    bondy_wamp_json:validate_opts(maps:to_list(maps:merge(Default1, Opts))).

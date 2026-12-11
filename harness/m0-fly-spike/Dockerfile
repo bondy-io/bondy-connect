@@ -58,7 +58,6 @@ RUN rebar3 as docker tar && \
 FROM debian:trixie-20261005-slim AS runner
 
 ENV BONDY_ERL_NODENAME=bondy@127.0.0.1
-ENV BONDY_ERL_DISTRIBUTED_COOKIE=bondy
 ENV BONDY_LOG_CONSOLE=console
 ENV BONDY_LOG_LEVEL=info
 ENV ERL_CRASH_DUMP=/dev/null
@@ -94,7 +93,8 @@ RUN apt-get update && \
     && groupadd -g 1000 -r bondy \
     && useradd -u 1000 -r -g bondy -d /bondy -s /bin/bash -c "bondy" bondy \
     && mkdir -p /bondy/etc /bondy/data /bondy/log /bondy/tmp \
-    && chown -R bondy:bondy /bondy/etc /bondy/data /bondy/log /bondy/tmp
+    && chown -R bondy:bondy /bondy/etc /bondy/data /bondy/log /bondy/tmp \
+    && chown bondy:bondy /bondy
 
 # The M0 capability probe is NOT baked in: run-spike.sh pipes it over `fly ssh`
 # stdin (`bash -s`), so probe edits take effect without an image rebuild. Only

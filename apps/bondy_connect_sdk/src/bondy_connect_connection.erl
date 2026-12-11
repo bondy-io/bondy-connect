@@ -127,10 +127,19 @@ authenticating and cleared on `established`. Progressive calls
 -define(DEFAULT_CALL_TIMEOUT, 30000).
 -define(DEFAULT_ADMIN_TIMEOUT, 15000).
 -define(INPUT_STREAM_GRACE, 60000).
-%% Slack added to the WAMP call timeout when waiting on the gen_statem, so the
-%% inner CALL timeout fires first (returning a proper WAMP error) before the
-%% outer `gen_statem:call` would time out and exit the caller.
+%% A caller waits this much longer than the connection's timer for a request
+%% that the connection answers later (CALL, REGISTER, UNREGISTER, SUBSCRIBE,
+%% UNSUBSCRIBE, acknowledged PUBLISH). The connection's timer then decides the
+%% timeout, and removes the pending entry before the caller learns of it.
+%% When the two waits are equal the caller's ends first, and the connection
+%% accepts an answer that arrives between them:
+%% `bondy_connect_resilience_SUITE:a_late_confirmation_is_undone/1` delays the
+%% connection by 300 ms to cover that case for REGISTER and SUBSCRIBE. Not
+%% covered: the other requests, and a connection that takes a request more
+%% than the slack late.
 -define(CALL_TIMEOUT_SLACK, 5000).
+%% How long a caller waits for an answer bounded by `?DEFAULT_ADMIN_TIMEOUT`.
+-define(ADMIN_REPLY_TIMEOUT, (?DEFAULT_ADMIN_TIMEOUT + ?CALL_TIMEOUT_SLACK)).
 %% Self-notification tag for a transport-level send failure — see
 %% `notify_send_failure/1`.
 -define(SEND_FAILURE, '$bondy_connect_send_failure').
@@ -258,7 +267,7 @@ register(Pid, Uri, Handler, Opts) ->
     Msg = bondy_wamp_message:register(1, Opts, Uri),
     tag_error(
         call_safe(
-            Pid, {register, Msg, Uri, Handler, Opts}, ?DEFAULT_ADMIN_TIMEOUT
+            Pid, {register, Msg, Uri, Handler, Opts}, ?ADMIN_REPLY_TIMEOUT
         )
     ).
 
@@ -266,7 +275,7 @@ register(Pid, Uri, Handler, Opts) ->
 -spec unregister(pid(), pos_integer() | uri()) ->
     ok | {error, bondy_connect_client:call_error()}.
 unregister(Pid, RegRef) ->
-    tag_error(call_safe(Pid, {unregister, RegRef}, ?DEFAULT_ADMIN_TIMEOUT)).
+    tag_error(call_safe(Pid, {unregister, RegRef}, ?ADMIN_REPLY_TIMEOUT)).
 
 -doc "Subscribe to a topic with a handler. Returns `{ok, SubscriptionId}`.".
 -spec subscribe(pid(), uri(), bondy_connect_handler_spec:handler(), map()) ->
@@ -275,7 +284,7 @@ subscribe(Pid, Topic, Handler, Opts) ->
     Msg = bondy_wamp_message:subscribe(1, Opts, Topic),
     tag_error(
         call_safe(
-            Pid, {subscribe, Msg, Topic, Handler, Opts}, ?DEFAULT_ADMIN_TIMEOUT
+            Pid, {subscribe, Msg, Topic, Handler, Opts}, ?ADMIN_REPLY_TIMEOUT
         )
     ).
 
@@ -283,7 +292,7 @@ subscribe(Pid, Topic, Handler, Opts) ->
 -spec unsubscribe(pid(), pos_integer() | uri()) ->
     ok | {error, bondy_connect_client:call_error()}.
 unsubscribe(Pid, SubRef) ->
-    tag_error(call_safe(Pid, {unsubscribe, SubRef}, ?DEFAULT_ADMIN_TIMEOUT)).
+    tag_error(call_safe(Pid, {unsubscribe, SubRef}, ?ADMIN_REPLY_TIMEOUT)).
 
 -doc """
 Publish to a topic. With `Opts` `#{acknowledge => true}` it waits for the
@@ -297,7 +306,7 @@ either caller.
     ok | {ok, pos_integer()} | {error, term()}.
 publish(Pid, Topic, Args, KWArgs, Opts) ->
     Msg = bondy_wamp_message:publish(1, Opts, Topic, Args, KWArgs),
-    call_safe(Pid, {publish, Msg, Opts}, ?DEFAULT_ADMIN_TIMEOUT).
+    call_safe(Pid, {publish, Msg, Opts}, ?ADMIN_REPLY_TIMEOUT).
 
 -doc """
 Acknowledged publish — same wire behaviour as `publish/5` with
@@ -662,9 +671,8 @@ terminate(Reason, StateName, Data) ->
     %% credential, an exhausted retry budget and a router refusal each need
     %% their own reason.
     _ = reply_waiters({error, connect_error(Reason)}, Data),
-    %% No rate-limiter teardown: the dispatch's token bucket is unregistered
-    %% (`bondy_regulator_rate_limit:new/2`) and is freed with the state
-    %% (`bondy_connect_load_SUITE:rate_bucket_is_unregistered`).
+    %% No rate-limiter teardown: a `bondy_regulator_rate_limit` bucket has no
+    %% table row, and is freed with the state.
     ok.
 
 %% @private Unwrap a gen_statem termination reason into the error a caller

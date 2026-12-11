@@ -106,13 +106,13 @@ end_per_suite(Config) ->
 %% TESTS
 %% =============================================================================
 
-%% The load-bearing case: the alarm is raised ONLY on node 2 and read ONLY on
-%% node 1.
+%% The case that shows the fan-out: node 2 raises the alarm, and only node 1
+%% reads it.
 an_alarm_on_a_peer_reaches_the_local_reply(Config) ->
     [N1, N2] = nodes_of(Config),
     ok = erpc:call(N2, ?MODULE, do_raise, [<<"peer relay down">>]),
 
-    #{<<"alarms">> := Alarms, <<"nodes">> := Nodes} = list_on(N1),
+    #{<<"values">> := Alarms, <<"nodes">> := Nodes} = list_on(N1),
     N2Str = nodestring_of(N2),
 
     [A] = [X || X <- Alarms, maps:get(<<"node">>, X) == N2Str],
@@ -196,7 +196,7 @@ a_stopped_peer_is_silent_not_absent(Config) ->
 
     ok = stop_peer(Config, N2),
 
-    #{<<"alarms">> := Alarms, <<"nodes">> := Nodes} = list_on(N1),
+    #{<<"values">> := Alarms, <<"nodes">> := Nodes} = list_on(N1),
     Answered = maps:get(<<"answered">>, Nodes),
     Silent = maps:get(<<"silent">>, Nodes),
 
@@ -386,7 +386,12 @@ partisan_node_of(Node) ->
 %% chosen node FIRST, since the walk always starts with the node being asked.
 %% Fingerprint and payload come from a real cursor rather than being restated.
 reroute(Page, Nodes) ->
-    C = binary_to_term(base64:decode(maps:get(<<"cursor">>, Page)), [safe]),
+    C = binary_to_term(
+        base64:decode(
+            maps:get(<<"cursor">>, Page), #{mode => urlsafe, padding => false}
+        ),
+        [safe]
+    ),
     bondy_pagination:encode_cursor(
         bondy_pagination:new_cursor(
             bondy_pagination:fingerprint(C),

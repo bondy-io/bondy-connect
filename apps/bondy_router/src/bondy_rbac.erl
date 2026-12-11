@@ -40,6 +40,15 @@ build a context, and `authorize/3` to decide.
 - "wamp.disclose_caller"
 - "wamp.disclose_publisher"
 
+A grant can name "wamp.unregister" and "wamp.unsubscribe", but Bondy does not
+check them. A session removes its own registration or subscription without a
+grant. It cannot remove the registration or subscription of another session,
+with or without a grant. The reason is revocation: revoking a grant removes no
+registration or subscription. A check on removal could therefore only leave a
+session with an entry that it can no longer remove
+(`bondy_broker_SUITE:the_owner_unsubscribes_after_its_grants_are_revoked`,
+`bondy_dealer_SUITE:the_owner_unregisters_after_its_grants_are_revoked`).
+
 ### Reserved Names
 Reserved names are role (user or group) or resource names that act as
 keywords in RBAC in either binary or atom forms and thus cannot be used.
@@ -48,7 +57,7 @@ The following is the list of all reserved names.
 
 - all - group
 - anonymous - the anonymous user and group
-- any - use to denote a resource
+- any - not used
 - from - use to denote a resource
 - on - not used
 - to - use to denote a resource
@@ -124,8 +133,7 @@ end#{
         alias => uri,
         key => uri,
         required => true,
-        datatype => [binary, {in, [any]}],
-        validator => fun resource_validator/1
+        datatype => binary
     },
     <<"match">> => #{
         alias => match,
@@ -165,12 +173,10 @@ end#{
 -type context() :: #bondy_rbac_context{}.
 -type permission() :: binary().
 -type resource() ::
-    any
-    %% <<"any">>
-    | binary()
+    binary()
     | #{uri := binary(), strategy := binary()}
     | normalised_resource().
--type normalised_resource() :: any | {Uri :: uri(), MatchStrategy :: binary()}.
+-type normalised_resource() :: {Uri :: uri(), MatchStrategy :: binary()}.
 -type rolename() ::
     all
     | bondy_rbac_user:username()
@@ -201,15 +207,13 @@ end#{
 -export_type([request_data/0]).
 -export_type([resource/0]).
 
--export([authorize/2]).
 -export([check_permission/2]).
 %% Exported for the legacy-backup import translator (bondy_export): the grant
 %% key must be encoded byte-identically to the live write path.
 -export([encode_key/1]).
-
--ifdef(TEST).
+%% Exported for `scripts/export_to_legacy.escript', which decodes grant keys
+%% with the release's own codec.
 -export([decode_key/1]).
--endif.
 -export([authorize/3]).
 -export([externalize_grant/1]).
 -export([get_anonymous_context/1]).
@@ -224,6 +228,7 @@ end#{
 -export([grant/3]).
 -export([grants/2]).
 -export([grants_on_resource/2]).
+-export([has_grants/1]).
 -export([group_grants/2]).
 -export([is_reserved_name/1]).
 -export([normalise_name/1]).
@@ -241,13 +246,6 @@ end#{
 %% API
 %% =============================================================================
 
--doc "Returns 'ok' or an exception.".
--spec authorize(binary(), bondy_context:t() | context()) ->
-    ok | no_return().
-
-authorize(Permission, Ctxt) ->
-    authorize(Permission, any, Ctxt).
-
 -doc """
 Returns 'ok' or an exception.
 Failures:
@@ -255,7 +253,7 @@ Failures:
 - `{no_such_realm, uri()}`
 - `{not_authorized, Reason :: binary()}`
 """.
--spec authorize(binary(), binary() | any, bondy_context:t() | context()) ->
+-spec authorize(binary(), uri(), bondy_context:t() | context()) ->
     ok | no_return().
 
 authorize(Permission, Resource, #bondy_rbac_context{} = Ctxt) ->
@@ -575,7 +573,6 @@ request(Data) ->
 **Use cases**
 
 ```
-grant <permissions> on any to all|{<user>|<group>[,...]}
 grant <permissions> on {<resource>, <exact|prefix|wildcard>} to all|{<user>|<group>[,...]}
 ```
 """.
@@ -589,7 +586,6 @@ grant(RealmUri, Arg) ->
 **Use cases**
 
 ```
-grant <permissions> on any to all|{<user>|<group>[,...]}
 grant <permissions> on {<resource>, <exact|prefix|wildcard>} to all|{<user>|<group>[,...]}
 ```
 """.
@@ -599,14 +595,17 @@ grant <permissions> on {<resource>, <exact|prefix|wildcard>} to all|{<user>|<gro
     ok | {error, Reason :: any()} | no_return().
 
 grant(RealmUri, #{type := request} = Request, Opts) ->
-    bondy_realm:exists(RealmUri) orelse error({no_such_realm, RealmUri}),
-    #{
-        roles := Roles,
-        permissions := Permissions,
-        resources := Resources
-    } = Request,
-
-    grant(RealmUri, Roles, Resources, Permissions, Opts);
+    case bondy_realm:exists(RealmUri) of
+        true ->
+            #{
+                roles := Roles,
+                permissions := Permissions,
+                resources := Resources
+            } = Request,
+            grant(RealmUri, Roles, Resources, Permissions, Opts);
+        false ->
+            {error, {no_such_realm, RealmUri}}
+    end;
 grant(RealmUri, Data, Opts) when is_map(Data) ->
     grant(RealmUri, request(Data), Opts).
 
@@ -617,14 +616,14 @@ resource it names.
 Revocation is per permission: a grant carrying permissions this request does not
 name keeps them. Removing every permission removes the grant. Invalidates the
 realm's cached authorization contexts, so sessions lose the permission on their
-next authorization rather than when they next connect. Raises
-`{no_such_realm, _}` for an unknown realm.
+next authorization rather than when they next connect. Works on a realm URI
+with no realm, so grants left under one can be removed; a revoke only narrows
+or clears grants, never writes one.
 """.
 -spec revoke(RealmUri :: uri(), Request :: request() | map()) ->
     ok | {error, Reason :: any()} | no_return().
 
 revoke(RealmUri, #{type := request} = Request) ->
-    bondy_realm:exists(RealmUri) orelse error({no_such_realm, RealmUri}),
     #{
         roles := Roles,
         permissions := Permissions,
@@ -679,10 +678,23 @@ grants(RealmUri, Opts0) ->
     lists:append(GroupGrants, UserGrants).
 
 -doc """
+Returns whether `RealmUri` holds a user or group grant that the grant
+listings read. A grant on `any`, which authorizes nothing and cannot be
+revoked, does not count (`bondy_rbac_SUITE:a_create_into_leftovers_is_refused`).
+""".
+-spec has_grants(RealmUri :: uri()) -> boolean().
+
+has_grants(RealmUri) ->
+    lists:any(
+        fun(Type) -> has_read_grant(grant_table(Type), RealmUri, <<>>) end,
+        [user, group]
+    ).
+
+-doc """
 Returns every role holding a grant on exactly `Resource` in `RealmUri`, as
 `{{Rolename, Resource}, Permissions}` — the reverse of `grants/2`.
 
-`Resource` must be in stored, normalised form (`any | {Uri, Strategy}`), the
+`Resource` must be in stored, normalised form (`{Uri, Strategy}`), the
 same form `grant/2` writes; a resource built by hand will not match otherwise.
 
 Intended for administration and introspection, not for authorization, which
@@ -747,10 +759,9 @@ group_grants(RealmUri, Name) ->
     grants(RealmUri, Name, group).
 
 -doc """
-Resource must be a binary or the atom `any`.
-In the case the resource is `any`, the role needs to have this permission
-applied *globally*. This is for things with undetermined inputs or
-permissions that don't tie to a particular resource.
+Returns whether `Context` holds the permission `{Action, Resource}`, where
+`Resource` is a procedure or topic URI, refreshing the context first if it
+has grown stale.
 """.
 -spec check_permission(Permission :: permission(), Context :: context()) ->
     {true, context()} | {false, binary(), context()}.
@@ -758,7 +769,7 @@ permissions that don't tie to a particular resource.
 check_permission(
     {Action, Resource} = Permission, #bondy_rbac_context{} = Ctxt0
 ) when
-    is_binary(Resource) orelse Resource =:= any
+    is_binary(Resource)
 ->
     {_, Ctxt} = refresh_context(Ctxt0),
     case check_permission_exact(Permission, Ctxt) of
@@ -784,32 +795,25 @@ remove_all(RealmUri, _Opts) ->
     ok = clear_all_grants(grant_table(user), RealmUri),
     ok = clear_all_grants(grant_table(group), RealmUri).
 
--doc "To list the grants for a realm, a role (group or user) or a resource.".
--spec externalize_grant(grant()) -> map().
+-doc """
+Returns the external form of a grant, the one `bondy.grant.revoke` takes
+back: `resource` (`uri` and `match`) and `permissions`, and `roles` for a
+grant of a realm listing (`{{Role, Resource}, Permissions}`).
+""".
+-spec externalize_grant(
+    grant() | {{binary(), normalised_resource()}, [permission()]}
+) -> map().
 
 externalize_grant({{Role, {_, _} = Resource}, Permissions}) ->
     ResourceMap = externalize_grant({Resource, Permissions}),
     ResourceMap#{
         <<"roles">> => [Role]
     };
-%% To list the grants for a role (group or user)
-externalize_grant({{<<>>, Strategy}, Permissions}) ->
-    externalize_grant({{any, Strategy}, Permissions});
 externalize_grant({{Uri, Strategy}, Permissions}) ->
     #{
         <<"resource">> => #{
             <<"uri">> => Uri,
             <<"match">> => Strategy
-        },
-        <<"permissions">> => Permissions
-    };
-%% TODO: check if it is possible or necessary to remove this clause
-%% due to {<<>>, <<"prefix">>} is stored in this case matching the previous clause
-externalize_grant({any, Permissions}) ->
-    #{
-        <<"resource">> => #{
-            <<"uri">> => <<"">>,
-            <<"match">> => ?PREFIX_MATCH
         },
         <<"permissions">> => Permissions
     }.
@@ -838,11 +842,9 @@ build_context(RealmUri, Username, Grants) ->
 build_context(RealmUri, Username, Grants, ExplicitGroups) ->
     {Exact, Pattern} = lists:foldl(
         fun
-            ({any, Permissions}, {Map, L}) ->
-                {maps:put(any, Permissions, Map), L};
             ({{Uri, ?EXACT_MATCH}, Permissions}, {Map, L}) ->
                 {maps:put(Uri, Permissions, Map), L};
-            (Term, {Map, L}) ->
+            ({{_, _}, _} = Term, {Map, L}) ->
                 {Map, [Term | L]}
         end,
         {#{}, []},
@@ -870,34 +872,19 @@ do_authorize(Permission, Resource, Ctxt) ->
     end.
 
 %% @private
+%% The permissions of every pattern grant that matches `Resource`.
 match_grants(Resource, Grants) ->
-    match_grants(Resource, Grants, []).
-
-%% @private
-match_grants(any, Grants, Acc) ->
-    case lists:keyfind(any, 1, Grants) of
-        {any, Permissions} ->
-            Acc ++ Permissions;
-        false ->
-            Acc
-    end;
-match_grants(Resource, Grants, Acc) ->
-    %% find the first grant that matches the resource name
-    %% and then merge in the 'any' grants, if any
-    Fun = fun
-        ({{Uri, Strategy}, Permissions}, IAcc) ->
+    lists:foldl(
+        fun({{Uri, Strategy}, Permissions}, Acc) ->
             case bondy_wamp_uri:match(Resource, Uri, Strategy) of
                 true ->
-                    Permissions ++ IAcc;
+                    Permissions ++ Acc;
                 false ->
-                    IAcc
-            end;
-        (_, IAcc) ->
-            IAcc
-    end,
-    lists:umerge(
-        lists:sort(lists:foldl(Fun, Acc, Grants)),
-        lists:sort(match_grants(any, Grants))
+                    Acc
+            end
+        end,
+        [],
+        Grants
     ).
 
 %% @private
@@ -907,8 +894,6 @@ to_bin(Bin) when is_binary(Bin) -> Bin.
 %% @private
 resource_to_iolist({Type, Bucket}) ->
     [Type, "/", Bucket];
-resource_to_iolist(any) ->
-    "any";
 resource_to_iolist(Bucket) ->
     Bucket.
 
@@ -917,13 +902,7 @@ permission_denied_message(
     Permission, Resource, #bondy_rbac_context{is_anonymous = false} = Ctxt
 ) ->
     Username = to_bin(Ctxt#bondy_rbac_context.username),
-    Tail =
-        case Resource == any of
-            true ->
-                ["'"];
-            false ->
-                ["' on '", resource_to_iolist(Resource), "'"]
-        end,
+    Tail = ["' on '", resource_to_iolist(Resource), "'"],
 
     unicode:characters_to_binary(
         [
@@ -941,13 +920,7 @@ permission_denied_message(
     Permission, Resource, #bondy_rbac_context{is_anonymous = true} = Ctxt
 ) ->
     Username = to_bin(Ctxt#bondy_rbac_context.username),
-    Tail =
-        case Resource == any of
-            true ->
-                ["'"];
-            false ->
-                ["' on '", resource_to_iolist(Resource), "'"]
-        end,
+    Tail = ["' on '", resource_to_iolist(Resource), "'"],
     unicode:characters_to_binary(
         [
             "Permission denied. ",
@@ -966,13 +939,13 @@ permission_denied_message(
 %% traversal; not part of the module's public surface.
 -doc false.
 do_get_metadata([H | T], {RealmUri, ProtoUri} = RealmProto, Acc0) ->
-    case bondy_rbac_group:lookup(RealmUri, H) of
+    case bondy_rbac_group:lookup(RealmUri, ProtoUri, H) of
         {error, not_found} when ProtoUri == undefined ->
             %% Group not found and no prototype realm — skip and continue
             do_get_metadata(T, RealmProto, Acc0);
         {error, not_found} ->
             %% Try the prototype realm
-            case bondy_rbac_group:lookup(ProtoUri, H) of
+            case bondy_rbac_group:lookup(ProtoUri, undefined, H) of
                 {error, not_found} ->
                     %% Not in prototype either — skip and continue
                     do_get_metadata(T, RealmProto, Acc0);
@@ -1022,22 +995,14 @@ permission_validator(Term) ->
     bondy_wamp_uri:is_valid(Term, loose).
 
 %% @private
-resource_validator(any) ->
-    {ok, any};
-resource_validator(<<"any">>) ->
-    {ok, any};
-resource_validator(Term) ->
-    %% We need to know the match strategy to validate the URI
-    is_binary(Term).
-
-%% @private
+%% A request with `resources` is in the current format; one without is in
+%% the format before it, which names one resource with `uri` and `match`.
+validate(#{<<"resources">> := _} = Data) ->
+    validate_v2(Data);
+validate(#{resources := _} = Data) ->
+    validate_v2(Data);
 validate(Data) ->
-    try
-        validate_v2(Data)
-    catch
-        error:Error when is_map(Error) ->
-            validate_v1(Data)
-    end.
+    validate_v1(Data).
 
 %% @private
 validate_v1(Data) ->
@@ -1056,16 +1021,24 @@ validate_resources(Resources) ->
     [validate_uri_match(normalise_resource(R)) || R <- Resources].
 
 %% @private
-normalise_resource(any) ->
-    any;
-normalise_resource(#{uri := any}) ->
-    any;
 normalise_resource(#{uri := Uri, match := Strategy}) ->
     {Uri, Strategy}.
 
 %% @private
-validate_uri_match(any) ->
-    any;
+validate_uri_match({<<"any">>, _}) ->
+    %% Refused rather than read as a URI or as every URI: a grant on `any`
+    %% authorized nothing up to 1.2.1, and a configuration file naming it is
+    %% applied at every start, so either reading would change what it grants
+    %% without an operator deciding it
+    %% (`bondy_rbac_SUITE:a_grant_on_any_is_refused`).
+    error(
+        bondy_connect_error:from_term(
+            {invalid_value, ~"uri", ~"any", <<
+                "`any` is not a resource. To cover every URI, use the empty "
+                "uri with match prefix."
+            >>}
+        )
+    );
 validate_uri_match({<<"*">>, S}) ->
     validate_uri_match({<<>>, S});
 validate_uri_match({<<>>, undefined}) ->
@@ -1233,7 +1206,13 @@ revoke(RealmUri, all, Resources, Permissions) ->
         RealmUri
     );
 revoke(RealmUri, RoleList, Resources, Permissions) ->
-    ProtoUri = bondy_realm:prototype_uri(RealmUri),
+    %% A missing realm has no prototype; `prototype_uri/1` raises for one
+    %% (`bondy_rbac_SUITE:leftovers_can_be_removed_without_their_realm`).
+    ProtoUri =
+        case bondy_realm:lookup(RealmUri) of
+            {ok, Realm} -> bondy_realm:prototype_uri(Realm);
+            {error, not_found} -> undefined
+        end,
     RealmProto = {RealmUri, ProtoUri},
 
     RoleTypes = lists:map(
@@ -1317,8 +1296,12 @@ chop_name(Name) ->
     Name.
 
 %% When we need to know whether a role name is a group or user (or
-%% both), use this. `anonymous` names the reserved group anonymous sessions
-%% authorize against (`get_anonymous_context/2`), never the anonymous user.
+%% both), use this. `all` and `anonymous` name reserved groups: `all` holds
+%% the grants every session gets, and `anonymous` the grants anonymous
+%% sessions authorize against (`get_anonymous_context/2`), never the
+%% anonymous user.
+role_type(_, all) ->
+    group;
 role_type(_, anonymous) ->
     group;
 role_type({RealmUri, _}, <<"user/", Name/binary>>) ->
@@ -1451,10 +1434,16 @@ acc_grants_find({Rolename, RealmUri}, group = Type, _) ->
     %% We know the groups exists as we have a qualified name
     find_grants(RealmUri, {Rolename, '_'}, Type);
 acc_grants_find(Rolename, group = Type, {RealmUri, ProtoUri}) ->
-    case bondy_rbac_group:exists(RealmUri, Rolename) of
-        true ->
+    case bondy_rbac_group:resolve(RealmUri, ProtoUri, Rolename) of
+        realm ->
             find_grants(RealmUri, {Rolename, '_'}, Type);
-        false ->
+        built_in ->
+            %% A built-in group belongs to no realm, so a grant on it made in
+            %% the realm or in its prototype applies, as for `all` above
+            %% (`bondy_rbac_SUITE:a_prototype_grant_on_a_built_in_group_applies`).
+            find_grants(RealmUri, {Rolename, '_'}, Type) ++
+                find_grants(ProtoUri, {Rolename, '_'}, Type);
+        prototype ->
             find_grants(ProtoUri, {Rolename, '_'}, Type)
     end.
 
@@ -1488,7 +1477,7 @@ do_role_groupnames(Rolename, user, {RealmUri, _}) ->
             []
     end;
 do_role_groupnames(Rolename, group, {RealmUri, ProtoUri}) ->
-    case bondy_rbac_group:lookup(RealmUri, Rolename) of
+    case bondy_rbac_group:lookup(RealmUri, ProtoUri, Rolename) of
         {error, not_found} when ProtoUri == undefined ->
             [];
         {error, not_found} ->
@@ -1534,11 +1523,33 @@ find_grants(Realm, '_', Type, _Opts) ->
 %% @private
 %% Decode the fact-map rows of a grant scan into `{{Rolename, Resource}, Perms}`;
 %% the `#{permissions := _}` generator pattern skips cleared (non-map) cells.
+%% Only `{Uri, Strategy}` resources are read. A grant on the atom `any`
+%% (stored by 1.2.1 or earlier, or imported from a 1.2 export or a legacy
+%% backup) authorized nothing, and is skipped here so it stays without
+%% effect and leaves listings and contexts
+%% (`bondy_rbac_SUITE:a_stored_grant_on_any_is_not_read`).
 grant_rows(Rows) ->
     [
-        {decode_key(EncKey), Permissions}
-     || {EncKey, #{permissions := Permissions}, _Hlc} <- Rows
+        Grant
+     || {EncKey, #{permissions := Permissions}, _Hlc} <- Rows,
+        {{_, {_, _}}, _} = Grant <- [{decode_key(EncKey), Permissions}]
     ].
+
+%% @private
+%% Pages the table in key order until it finds a grant `grant_rows/1` reads.
+has_read_grant(Table, RealmUri, Low) ->
+    case bondy_db:range_all(Table, RealmUri, Low, infinity, #{limit => 16}) of
+        {ok, []} ->
+            false;
+        {ok, Rows} ->
+            case grant_rows(Rows) of
+                [_ | _] ->
+                    true;
+                [] ->
+                    {Last, _, _} = lists:last(Rows),
+                    has_read_grant(Table, RealmUri, <<Last/binary, 0>>)
+            end
+    end.
 
 %% @private
 concat_role(user, Name) ->
@@ -1649,10 +1660,10 @@ encode_key({Rolename, Resource}) ->
         (term_to_binary(Resource, [deterministic]))/binary
     >>.
 
-%% @private
 %% Inverse of `encode_key/1`: split at the single `0x00` separator (the role
 %% column is `0x00`-free), decode the role column, then plain-decode the
 %% resource — own-persisted bytes (rationale in `bondy_oplog_cell_kernel`).
+-doc false.
 decode_key(Bin) when is_binary(Bin) ->
     {ColBin, ResBin} = split_key(Bin),
     {bondy_oplog_index_key:decode_col(ColBin), binary_to_term(ResBin)}.

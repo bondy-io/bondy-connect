@@ -62,6 +62,7 @@ all() ->
         config_merge_user_over_defaults,
         config_rejects_bad_option,
         config_handler_options,
+        config_handler_rate_is_checked_when_configured,
 
         %% live
         ping_keepalive_survives_idle,
@@ -193,6 +194,39 @@ config_handler_options(_) ->
             realm => ?REALM, handler => #{bogus => 1}
         })
     ).
+
+%% A `handler.rate` the token bucket cannot hold is refused when the client is
+%% configured, with `{invalid_option, handler, rate, Value}`, instead of raising
+%% `badarg` later in the connection process. The check builds the bucket as the
+%% connection does, so it accepts exactly what the connection can use: a
+%% `rate` without `capacity` takes the default burst. Covers a zero rate, a zero
+%% capacity, a rate over the bucket's bound and a value that is not a map.
+config_handler_rate_is_checked_when_configured(_) ->
+    [
+        ?assertEqual(
+            {error, {invalid_option, handler, rate, Rate}},
+            bondy_connect_config:validate(#{
+                realm => ?REALM, handler => #{rate => Rate}
+            }),
+            Rate
+        )
+     || Rate <- [
+            #{rate => 0},
+            #{capacity => 0},
+            #{rate => 1_000_000_001, capacity => 1},
+            fast
+        ]
+    ],
+    [
+        ?assertMatch(
+            {ok, #{handler := #{rate := Rate}}},
+            bondy_connect_config:validate(#{
+                realm => ?REALM, handler => #{rate => Rate}
+            }),
+            Rate
+        )
+     || Rate <- [#{rate => 20, capacity => 100}, #{capacity => 5}, #{}]
+    ].
 
 %% =============================================================================
 %% LIVE
@@ -1323,8 +1357,12 @@ is declared, and a registration left on the router would be answered with
 `no_such_registration`. A late SUBSCRIBED that carries the id of a
 subscription the connection holds is left alone: the router answers a second
 SUBSCRIBE to a topic with the id of the first, so undoing it would remove the
-first. The mock server is scripted by the case. Not covered: a late answer to
-a request replayed after a reconnect.
+first. The mock server is scripted by the case.
+
+The case holds the connection for 300 ms while the callers issue the requests,
+so each caller starts to wait before the connection does. A caller whose wait
+ended first would be told `timeout` while the connection still accepted the
+answer. Not covered: a late answer to a request replayed after a reconnect.
 """.
 a_late_confirmation_is_undone(_) ->
     Server = start_scripted_server(),
@@ -1358,7 +1396,13 @@ a_late_confirmation_is_undone(_) ->
             fun() -> Subscribe(Other) end,
             fun() -> Subscribe(Held) end
         ],
+        %% The connection takes the requests 300 ms after the callers issue
+        %% them, so each caller starts waiting 300 ms before the connection
+        %% does.
+        ok = sys:suspend(conn_pid(Conn)),
         _ = [spawn_link(fun() -> Test ! {late, Op()} end) || Op <- Ops],
+        ok = timer:sleep(300),
+        ok = sys:resume(conn_pid(Conn)),
         Requests = [scripted_next(Server, 5000) || _ <- Ops],
         TimedOut = {error, #{kind => client, reason => timeout}},
         [

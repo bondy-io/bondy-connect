@@ -44,6 +44,34 @@ three_element_id_renders_as_a_three_element_list_test() ->
 %% TESTS — encodability
 %% =============================================================================
 
+%% A binary that is not valid UTF-8 renders as its lowercase hexadecimal
+%% digits, as a value and as a map key, at any depth. JSON carries text only,
+%% and the `json` encoder raises on other bytes; a client that asked for the
+%% alarms would lose its connection. The key is a 16-byte origin id, as the
+%% `bondy_oplog_frontier_hole` alarm carried one. Text, including text that is
+%% not ASCII, stays itself.
+a_binary_that_is_not_text_renders_as_hex_test() ->
+    Origin = <<16#C3, 16#28, 255, 254, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 200>>,
+    ?assertError(_, json:encode(#{Origin => 1})),
+    A = alarm(?FUNCTION_NAME, ~"desc", #{
+        details => #{
+            origins => #{Origin => #{prefix => 3}},
+            fingerprint => <<255, 0, 16>>,
+            truncated => <<"caf", 16#C3>>,
+            name => ~"café"
+        }
+    }),
+    R = bondy_alarm_api:render_alarm(A),
+    Details = maps:get(~"details", R),
+    ?assertEqual(
+        #{~"c328fffe0102030405060708090a0bc8" => #{~"prefix" => 3}},
+        maps:get(~"origins", Details)
+    ),
+    ?assertEqual(~"ff0010", maps:get(~"fingerprint", Details)),
+    ?assertEqual(~"636166c3", maps:get(~"truncated", Details)),
+    ?assertEqual(~"café", maps:get(~"name", Details)),
+    ?assert(encodes(R)).
+
 %% The load-bearing one. A tuple, a pid and a ref in the details map are all
 %% terms JSON cannot carry; each must arrive as a printed binary rather than
 %% reaching the encoder.

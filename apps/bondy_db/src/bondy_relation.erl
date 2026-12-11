@@ -58,10 +58,15 @@ in `global` mode the shard is `undefined` and resumption moves a
 `range_all/5` open bound past the key. Either way the lower bound moves to
 `<<Key, 0>>` (the key's immediate successor), so pages never skip or
 duplicate a row even when rejected rows
-(see `t:decoder/0`) are interleaved between accepted ones. `encode_cursor/1`
-/ `decode_cursor/2` ship the cursor over the wire (base64 of
-`term_to_binary/1`), rejecting a cursor minted for a different relation —
-or a different mode — with `{error, stale}`.
+(see `t:decoder/0`) are interleaved between accepted ones.
+
+`list/3` mints each cursor under `fingerprint/2`, which covers the schema hash
+and the realm. So a cursor of one realm is `stale` in another realm. It does
+not resume there at a position that means nothing. `list/3` refuses a cursor
+it cannot resume:
+- `{error, stale}` for a cursor of another relation, mode or realm;
+- `{error, malformed}` for a cursor whose position this relation does not
+  mint.
 
 ## Forward-map
 
@@ -89,10 +94,11 @@ adapter's `paginated_select`.
 -opaque relation() :: #relation{}.
 
 %% The resumption token is a `bondy_pagination:cursor()`. Its fingerprint is
-%% this relation's `schema_hash` (so a re-key / re-shard / mode change rejects
-%% it); its payload is the walk position: `#{key := binary()}` in `global`
-%% mode, plus `shard := non_neg_integer()` in `partition` mode (so resumption
-%% continues that shard before walking the rest).
+%% `fingerprint/2` of this relation and of the realm that minted it. A re-key,
+%% a re-shard, a mode change or another realm makes the cursor stale. The
+%% payload is the walk position: `#{key := binary()}` in `global` mode. In
+%% `partition` mode it also holds `shard := non_neg_integer()`, so resumption
+%% continues that shard before it walks the rest.
 -type cursor() :: bondy_pagination:cursor().
 
 %% How `list/3` assembles a page from a multi-shard relation. `partition`
@@ -131,8 +137,7 @@ adapter's `paginated_select`.
 %% collision negligible.
 -define(HASH_BYTES, 16).
 
--export([decode_cursor/2]).
--export([encode_cursor/1]).
+-export([fingerprint/2]).
 -export([fold/4]).
 -export([list/3]).
 -export([lookup/3]).
@@ -218,15 +223,19 @@ Keyset page over the tuples of `Relation` in `Realm`.
 - `limit` (required) — page size; the relation is scanned for at most
   `limit + 1` accepted rows so `has_more` needs no count.
 - `cursor` — a `t:cursor/0` from a previous page's `next`, or `undefined`
-  (the first page). The cursor MUST have been minted by this relation.
+  (the first page).
 
 Pages are in ascending storage-key order (partition mode: within each
 shard). There is no descending mode — the projection adapters scan
 ascending only.
 
 Returns `{ok, ResultSet}` where `ResultSet` is a `t:result_set/0`
-(`values`, `next`, `has_more`), or a substrate `{error, _}`. `next` is
-`undefined` exactly when `has_more` is `false`.
+(`values`, `next`, `has_more`). `next` is `undefined` exactly when `has_more`
+is `false`. The errors are:
+- `{error, stale}` for a cursor minted by another relation, mode or realm;
+- `{error, malformed}` for a cursor under the fingerprint of this relation,
+  with a position that this relation does not mint;
+- a substrate `{error, _}`.
 """.
 -spec list(
     Relation :: relation(),
@@ -235,33 +244,14 @@ Returns `{ok, ResultSet}` where `ResultSet` is a `t:result_set/0`
 ) ->
     {ok, result_set()} | {error, term()}.
 
-list(#relation{mode = global} = Relation, Realm, #{limit := Limit} = Opts) when
+list(#relation{} = Relation, Realm, #{limit := Limit} = Opts) when
     is_binary(Realm), is_integer(Limit), Limit > 0
 ->
-    After = maps:get(cursor, Opts, undefined),
-    ok = assert_cursor(Relation, After),
-    Lo = scan_low(After),
-    case collect(Relation, Realm, Lo, infinity, Limit + 1, []) of
-        {ok, AccRev} ->
-            {ok, finalize_page(Relation, lists:reverse(AccRev), Limit)};
-        {error, _} = Err ->
-            Err
-    end;
-list(
-    #relation{mode = partition} = Relation, Realm, #{limit := Limit} = Opts
-) when
-    is_binary(Realm), is_integer(Limit), Limit > 0
-->
-    After = maps:get(cursor, Opts, undefined),
-    ok = assert_cursor(Relation, After),
-    NShards = bondy_db:shard_count(Relation#relation.table),
-    Walk = lists:seq(start_shard(After), NShards - 1),
-    Lo0 = scan_low(After),
-    case collect_partition(Relation, Realm, Walk, Lo0, Limit + 1, []) of
-        {ok, AccRev} ->
-            {ok, finalize_page_p(Relation, lists:reverse(AccRev), Limit)};
-        {error, _} = Err ->
-            Err
+    case position(Relation, Realm, maps:get(cursor, Opts, undefined)) of
+        {ok, Position} ->
+            walk(Relation, Realm, Position, Limit);
+        {error, _} = Error ->
+            Error
     end.
 
 -doc """
@@ -312,28 +302,20 @@ fold(#relation{mode = global} = Relation, Realm, Fun, Acc0) when
     do_fold(Relation, Realm, <<>>, Fun, Acc0).
 
 -doc """
-Encode `Cursor` to an opaque, URL-safe-ish binary for transport on a list
-endpoint. The inverse is `decode_cursor/2`.
+Returns the fingerprint of every cursor that `list/3` mints for `Relation` in
+`Realm`. The fingerprint covers the schema hash of `Relation` and the realm.
+The schema hash covers the tag, the mode, the schema and the shard count of
+the table.
+
+A caller decodes a wire cursor with this fingerprint
+(`bondy_pagination:decode_cursor/2`). It then passes the decoded cursor to
+`list/3`.
 """.
--spec encode_cursor(Cursor :: cursor()) -> binary().
+-spec fingerprint(Relation :: relation(), Realm :: bondy_db:realm()) ->
+    binary().
 
-encode_cursor(Cursor) ->
-    bondy_pagination:encode_cursor(Cursor).
-
--doc """
-Decode a wire cursor produced by `encode_cursor/1`, validating that it was
-minted by `Relation`.
-
-Returns `{ok, Cursor}`, `{error, stale}` if the cursor's `schema_hash`
-does not match the relation (the relation was re-keyed, or the cursor
-belongs to a different relation — the caller should restart from the first
-page), or `{error, malformed}` if the binary is not a decodable cursor.
-""".
--spec decode_cursor(Relation :: relation(), Bin :: binary()) ->
-    {ok, cursor()} | {error, stale | malformed}.
-
-decode_cursor(#relation{schema_hash = Hash}, Bin) when is_binary(Bin) ->
-    bondy_pagination:decode_cursor(Hash, Bin).
+fingerprint(#relation{schema_hash = Hash}, Realm) when is_binary(Realm) ->
+    bondy_pagination:source_fingerprint({?MODULE, Hash, Realm}).
 
 %% =============================================================================
 %% PRIVATE
@@ -382,24 +364,81 @@ advance(LastKey) ->
 %% The initial inclusive lower bound. The whole realm band starts at `<<>>`
 %% (the facade folds the realm in); a cursor resumes just past the last
 %% emitted key.
-scan_low(undefined) ->
+scan_low(start) ->
     <<>>;
-scan_low(Cursor) ->
-    #{key := Key} = bondy_pagination:payload(Cursor),
+scan_low({_Shard, Key}) ->
     <<Key/binary, 0>>.
+
+%% @private
+%% Where a page starts: `start`, or `{Shard, Key}` from a cursor of this
+%% relation and realm. `Shard` is `undefined` in `global` mode. A cursor is
+%% wire input, so this function refuses a position that the relation does
+%% not mint.
+position(_, _, undefined) ->
+    {ok, start};
+position(#relation{mode = Mode, table = Table} = Relation, Realm, Cursor) ->
+    Fingerprint = fingerprint(Relation, Realm),
+    case
+        {bondy_pagination:fingerprint(Cursor), bondy_pagination:payload(Cursor)}
+    of
+        {Fingerprint, #{key := Key} = P} when
+            Mode == global, is_binary(Key), map_size(P) == 1
+        ->
+            {ok, {undefined, Key}};
+        {Fingerprint, #{key := Key, shard := Shard} = P} when
+            Mode == partition,
+            is_binary(Key),
+            is_integer(Shard),
+            Shard >= 0,
+            map_size(P) == 2
+        ->
+            case Shard < bondy_db:shard_count(Table) of
+                true -> {ok, {Shard, Key}};
+                false -> {error, malformed}
+            end;
+        {Fingerprint, _} ->
+            {error, malformed};
+        {Other, _} when is_binary(Other) ->
+            {error, stale}
+    end.
+
+%% @private
+walk(#relation{mode = global} = Relation, Realm, Position, Limit) ->
+    case
+        collect(Relation, Realm, scan_low(Position), infinity, Limit + 1, [])
+    of
+        {ok, AccRev} ->
+            {ok, finalize_page(Relation, Realm, lists:reverse(AccRev), Limit)};
+        {error, _} = Err ->
+            Err
+    end;
+walk(#relation{mode = partition} = Relation, Realm, Position, Limit) ->
+    NShards = bondy_db:shard_count(Relation#relation.table),
+    Walk = lists:seq(start_shard(Position), NShards - 1),
+    case
+        collect_partition(
+            Relation, Realm, Walk, scan_low(Position), Limit + 1, []
+        )
+    of
+        {ok, AccRev} ->
+            {ok,
+                finalize_page_p(Relation, Realm, lists:reverse(AccRev), Limit)};
+        {error, _} = Err ->
+            Err
+    end.
 
 %% @private
 %% Build the result set from up to `Target = Limit + 1` accepted rows in
 %% scan order. More than `Limit` ⇒ there is a next page; the cursor is the
 %% last in-page key. The `Limit + 1` fetch makes `has_more` exact without a
 %% count.
-finalize_page(Relation, Accepted, Limit) ->
+finalize_page(Relation, Realm, Accepted, Limit) ->
     case length(Accepted) > Limit of
         true ->
             Page = lists:sublist(Accepted, Limit),
             {LastKey, _} = lists:last(Page),
             bondy_pagination:result(
-                values(Page), mk_cursor(Relation, LastKey)
+                values(Page), mk_cursor(Relation, Realm, #{key => LastKey})
             );
         false ->
             bondy_pagination:result(values(Accepted), undefined)
@@ -469,16 +508,17 @@ decode_rows_p(#relation{decode = Decode}, Shard, Rows, Acc0) ->
     ).
 
 %% @private
-%% As `finalize_page/3` but for shard-tagged accepted rows: the cursor records
+%% As `finalize_page/4` but for shard-tagged accepted rows: the cursor records
 %% the shard of the last in-page row so resumption continues there before
 %% walking the remaining shards.
-finalize_page_p(Relation, Accepted, Limit) ->
+finalize_page_p(Relation, Realm, Accepted, Limit) ->
     case length(Accepted) > Limit of
         true ->
             Page = lists:sublist(Accepted, Limit),
             {Shard, LastKey, _} = lists:last(Page),
             bondy_pagination:result(
-                values_p(Page), mk_cursor_p(Relation, Shard, LastKey)
+                values_p(Page),
+                mk_cursor(Relation, Realm, #{key => LastKey, shard => Shard})
             );
         false ->
             bondy_pagination:result(values_p(Accepted), undefined)
@@ -489,16 +529,11 @@ values_p(Triples) ->
     [Tuple || {_Shard, _Key, Tuple} <- Triples].
 
 %% @private
-mk_cursor_p(#relation{schema_hash = Hash}, Shard, Key) ->
-    bondy_pagination:new_cursor(Hash, #{key => Key, shard => Shard}).
-
-%% @private
 %% The shard the page starts at: a cursor pins its shard; a fresh page
 %% starts at shard 0.
-start_shard(undefined) ->
+start_shard(start) ->
     0;
-start_shard(Cursor) ->
-    #{shard := Shard} = bondy_pagination:payload(Cursor),
+start_shard({Shard, _Key}) ->
     Shard.
 
 %% @private
@@ -538,21 +573,10 @@ values(Pairs) ->
     [Tuple || {_Key, Tuple} <- Pairs].
 
 %% @private
-mk_cursor(#relation{schema_hash = Hash}, Key) ->
-    bondy_pagination:new_cursor(Hash, #{key => Key}).
+mk_cursor(Relation, Realm, Payload) ->
+    bondy_pagination:new_cursor(fingerprint(Relation, Realm), Payload).
 
 %% @private
 schema_hash(Tag, Schema) ->
     Full = crypto:hash(sha256, term_to_binary({Tag, Schema})),
     binary:part(Full, 0, ?HASH_BYTES).
-
-%% @private
-%% A supplied cursor MUST belong to this relation — a mismatch means the
-%% caller threaded a foreign or pre-re-key cursor, a programming error.
-assert_cursor(_Relation, undefined) ->
-    ok;
-assert_cursor(#relation{schema_hash = Hash, tag = Tag}, Cursor) ->
-    case bondy_pagination:fingerprint(Cursor) of
-        Hash -> ok;
-        _ -> error({stale_cursor, Tag})
-    end.

@@ -30,7 +30,6 @@ the API Gateway spec defaults read it here.
 -export([parse_authorization/1]).
 -export([is_public_ip/1]).
 -export([peer/1]).
--export([throttle/2]).
 -export([throttle/3]).
 
 %% COOKIES
@@ -87,16 +86,10 @@ the WS handler throttles on). When the proxy protocol cannot resolve a
 source IP the throttle keys on the socket peer instead — a real fact, so
 a malformed forwarding header can neither bypass the limit nor take the
 endpoint down. `ok` whenever the feature or class is off (the default).
-""".
--spec throttle(bondy_rate_limit:class(), cowboy_req:req()) -> ok | throttled.
 
-throttle(Class, Req) ->
-    throttle(Class, Req, #{}).
-
--doc """
-Like `throttle/2` with extra rate-limit dimensions from the caller —
-in practice `realm`, for the handlers whose request addresses one (the
-listener dimension is derived here from the request itself).
+`Dims` carries the dimensions only the caller knows — in practice `realm`, for
+the handlers whose request addresses one. The listener dimension is derived
+here from the request itself.
 """.
 -spec throttle(
     bondy_rate_limit:class(), cowboy_req:req(), bondy_rate_limit:dims()

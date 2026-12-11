@@ -95,7 +95,7 @@ while :; do
         IP=$(fly machines list --app "$APP" --json \
             | jq -r --arg m "$M" '.[]|select(.id==$m)|.private_ip')
         fly ssh console --app "$APP" --machine "$M" \
-            --command "env BONDY_ERL_NODENAME=bondy@$IP /bondy/bin/bondy-connect eval ok." \
+            --command "env HOME=/bondy BONDY_ERL_NODENAME=bondy@$IP /bondy/bin/bondy-connect eval ok." \
             >/dev/null 2>&1 || PENDING=$((PENDING + 1))
     done
     [ "$PENDING" -eq 0 ] && { green "  all $(echo "$MACHINES" | wc -w | tr -d ' ') nodes answering"; break; }
@@ -127,7 +127,7 @@ for M in $MACHINES; do
     IP=$(fly machines list --app "$APP" --json \
         | jq -r --arg m "$M" '.[]|select(.id==$m)|.private_ip')
     NODE=$(fly ssh console --app "$APP" --machine "$M" \
-            --command "env BONDY_ERL_NODENAME=bondy@$IP /bondy/bin/bondy-connect eval partisan:node()." \
+            --command "env HOME=/bondy BONDY_ERL_NODENAME=bondy@$IP /bondy/bin/bondy-connect eval partisan:node()." \
             2>/dev/null \
           | tr -d " '\r" | grep -oE '^bondy@.+$' | tail -1)
     if [ -z "$NODE" ]; then
@@ -158,7 +158,7 @@ for M in $MACHINES; do
     IP=$(fly machines list --app "$APP" --json \
         | jq -r --arg m "$M" '.[]|select(.id==$m)|.private_ip')
     RAW=$(fly ssh console --app "$APP" --machine "$M" \
-            --command "env BONDY_ERL_NODENAME=bondy@$IP /bondy/bin/bondy-connect eval $READ" \
+            --command "env HOME=/bondy BONDY_ERL_NODENAME=bondy@$IP /bondy/bin/bondy-connect eval $READ" \
             2>/dev/null \
           | tr -d ' \r' | grep -oE '\{-?[0-9]+,-?[0-9]+,-?[0-9]+\}' | tail -1)
 
@@ -180,7 +180,7 @@ for M in $MACHINES; do
     if [ "$G" -gt 0 ]; then
         red "  -- in-node forensic ring --"
         fly ssh console --app "$APP" --machine "$M" \
-            --command "env BONDY_ERL_NODENAME=bondy@$IP /bondy/bin/bondy-connect eval bondy_mst:gc_aborts()." \
+            --command "env HOME=/bondy BONDY_ERL_NODENAME=bondy@$IP /bondy/bin/bondy-connect eval bondy_mst:gc_aborts()." \
             2>/dev/null | sed 's/^/    /'
     fi
 done

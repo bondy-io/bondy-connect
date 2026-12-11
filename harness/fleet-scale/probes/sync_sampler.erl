@@ -147,7 +147,7 @@ Loop = fun Loop(Fd) ->
         owes => case All of
             true ->
                 [
-                    {I, Safe(fun() -> bondy_oplog_instance:owes_install(I) end)}
+                    {I, Safe(fun() -> bondy_oplog_registry:owes_install(I) end)}
                  || I <- Safe(fun() -> bondy_oplog:list_instances() end)
                 ];
             false ->

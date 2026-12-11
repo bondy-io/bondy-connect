@@ -80,6 +80,10 @@ all() ->
         sustained_writes_registry_history_stays_bounded,
         silent_member_holds_compaction_and_rejoins,
         truncated_prefix_is_held_and_repaired_by_rebootstrap,
+        rebootstrap_request_survives_a_refused_session,
+        rebootstrap_moves_past_a_refusing_peer,
+        rebootstrap_install_with_failed_tail_answers_the_request,
+        owed_install_moves_past_a_refusing_peer,
         write_volume_reclaims_durable_packs_before_the_interval
     ].
 
@@ -695,13 +699,553 @@ do_prefix_hole_enforced([N1, N2, N3] = Nodes) ->
             ok
     end.
 
+%% A live replica that has asked for a catalogue re-bootstrap keeps asking
+%% until an install happens: a bootstrap session that ends without one
+%% leaves the request in place. The case records N3's request for one
+%% `main` instance from N1, as `maybe_flag_rebootstrap/3` does, and refuses
+%% the re-bootstrap with each reply a responder gives short of a snapshot,
+%% in turn. It reads the request after each refused session ends. When a
+%% refusal drops the request, the case records it again so that the next
+%% refusal is still observed. Then the peers serve again, and the request
+%% must end in an install.
+%%
+%% The request is recorded directly, not by building a gap: the scheduler
+%% keeps or drops it on the session's exit reason alone. A gap built by
+%% truncating history repaired itself within one live round, before the
+%% scheduler asked for a re-bootstrap.
+%%
+%% `busy` comes first. The scheduler already keeps the request on `busy`, so
+%% a request lost after it means the observation is broken, not the
+%% scheduler.
+%%
+%% The refusals are injected at N3's transport (`request/4` below): every
+%% other request goes to the peer over the node's own transport. The
+%% scheduler and the session are the production ones. The model is
+%% `proofs/quint/specs/BootstrapDispatch.qnt` (`requestKept`).
+%%
+%% Covered: one requested instance, the three refusals in this order, from
+%% one peer. Not covered: the peer chosen after a refusal, a session that
+%% crashes, the detectors that record the request.
+rebootstrap_request_survives_a_refused_session(Config) ->
+    [N1, _, N3] = nodes_of(Config),
+    ok = erpc:call(N3, ?MODULE, do_start_dispatch_collector, []),
+    Saved = erpc:call(N3, ?MODULE, do_refusal_setup, []),
+    try
+        do_rebootstrap_refused(N1, N3, Saved)
+    after
+        ok = erpc:call(N3, ?MODULE, do_refusal_teardown, [Saved]),
+        ok = erpc:call(N3, ?MODULE, do_restore_sync_defaults, [])
+    end.
+
+do_rebootstrap_refused(N1, N3, Saved) ->
+    ok = erpc:call(N3, ?MODULE, do_restore_sync_defaults, []),
+    Peer = erpc:call(N1, partisan, node, []),
+    Instance = erpc:call(N3, ?MODULE, do_flag_main_rebootstrap, [Peer]),
+    Outcomes = [
+        refuse_and_reflag(N3, Saved, Instance, Peer, Refusal)
+     || Refusal <- [busy, tables_not_registered, no_snapshot]
+    ],
+    ct:pal(
+        "re-bootstrap of ~ts on ~ts from ~p, refused in turn:~n~ts~n~ts",
+        [
+            Instance,
+            N3,
+            Peer,
+            hole_fmt(Outcomes),
+            hole_fmt(scheduler_summary(N3))
+        ]
+    ),
+    ?assertEqual(
+        [{busy, true}, {tables_not_registered, true}, {no_snapshot, true}],
+        [{Refusal, Kept} || {Refusal, _, Kept} <- Outcomes],
+        "a bootstrap session that installed nothing dropped the request"
+    ),
+
+    %% The peers serve again: the kept request ends in an install, and the
+    %% install clears it.
+    ok = erpc:call(N3, ?MODULE, do_refusal_inject, [none, Saved]),
+    ok = stale_wait(
+        fun() ->
+            ok = erpc:call(N3, ?MODULE, do_tick_settled, []),
+            erpc:call(N3, ?MODULE, do_rebootstrap_flag, [Instance]) =:= []
+        end,
+        {rebootstrap_request_never_cleared, N3, Instance}
+    ),
+    ?assertNotEqual(
+        [],
+        catalogue_installs(N3, Instance),
+        "the request was cleared, but not by an install"
+    ),
+    ok.
+
+%% @private
+%% Refuses one re-bootstrap session of `Instance` on `Node` with `Refusal`.
+%% Returns the session's exit reason and whether the request survived it.
+%% A dropped request is recorded again, from `Peer`.
+refuse_and_reflag(Node, Saved, Instance, Peer, Refusal) ->
+    ok = erpc:call(Node, ?MODULE, do_refusal_inject, [Refusal, Saved]),
+    {Reason, Kept} = refuse_rebootstrap_once(Node, Instance),
+    case Kept of
+        true ->
+            ok;
+        false ->
+            Instance = erpc:call(
+                Node, ?MODULE, do_flag_main_rebootstrap, [Peer]
+            )
+    end,
+    {Refusal, Reason, Kept}.
+
+%% An install answers a re-bootstrap request even when the sync round that
+%% follows it fails. The case records N3's request for one `main` instance
+%% and fails every `get_root` of that instance, so the install succeeds and
+%% the trailing round of `finish_bootstrap/4` does not. The request has to be
+%% gone after that one session, and further ticks must not install again:
+%% a kept request would stream the whole catalogue again, and keep the
+%% instance out of live syncs meanwhile.
+%%
+%% Covered: one instance, a trailing round that fails at `get_root`. Not
+%% covered: a trailing round that fails later, at `get_pages` or
+%% `confirm_frontier`.
+rebootstrap_install_with_failed_tail_answers_the_request(Config) ->
+    [N1, _, N3] = nodes_of(Config),
+    ok = erpc:call(N3, ?MODULE, do_start_dispatch_collector, []),
+    Saved = erpc:call(N3, ?MODULE, do_refusal_setup, []),
+    try
+        do_install_with_failed_tail(N1, N3, Saved)
+    after
+        ok = erpc:call(N3, ?MODULE, do_refusal_teardown, [Saved]),
+        ok = erpc:call(N3, ?MODULE, do_restore_sync_defaults, [])
+    end.
+
+do_install_with_failed_tail(N1, N3, Saved) ->
+    ok = erpc:call(N3, ?MODULE, do_restore_sync_defaults, []),
+    Peer = erpc:call(N1, partisan, node, []),
+    Instance = erpc:call(N3, ?MODULE, do_flag_main_rebootstrap, [Peer]),
+    ok = erpc:call(N3, ?MODULE, do_fail_root_inject, [Instance, Saved]),
+    {Reason, Kept} = refuse_rebootstrap_once(N3, Instance),
+    _ = [
+        ok = erpc:call(N3, ?MODULE, do_tick_settled, [])
+     || _ <- lists:seq(1, 5)
+    ],
+    Installs = length(catalogue_installs(N3, Instance)),
+    ct:pal(
+        "re-bootstrap of ~ts on ~ts with a failing trailing round: first "
+        "session ended ~p, request kept ~p, installs after 5 more ticks ~p",
+        [Instance, N3, Reason, Kept, Installs]
+    ),
+    ?assertNot(Kept, "an install did not answer the request"),
+    ?assertEqual(1, Installs, "the instance was installed again"),
+    ok.
+
+%% An instance that owes an install (its last catalogue stream failed after
+%% the install began) runs no live sync until one lands, as a flagged one
+%% does, but it has no request row. Its first peer answers `no_snapshot` to
+%% every request; the second serves. The install has to come from the second
+%% peer: under `first` an owed install asked the first peer forever.
+%%
+%% Covered: two peers, the first refusing with `no_snapshot`, under `first`.
+%% Not covered: an owed instance with a request row as well, `pre_bootstrap`
+%% instances (Bondy's tables never start there).
+owed_install_moves_past_a_refusing_peer(Config) ->
+    [N1, _, N3] = nodes_of(Config),
+    ok = erpc:call(N3, ?MODULE, do_start_dispatch_collector, []),
+    Saved = erpc:call(N3, ?MODULE, do_refusal_setup, []),
+    try
+        do_owed_install_moves_past(N1, N3, Saved)
+    after
+        ok = erpc:call(N3, ?MODULE, do_refusal_teardown, [Saved]),
+        ok = erpc:call(N3, ?MODULE, do_restore_sync_defaults, [])
+    end.
+
+do_owed_install_moves_past(N1, N3, Saved) ->
+    ok = erpc:call(N3, ?MODULE, do_restore_sync_defaults, []),
+    Flagger = erpc:call(N1, partisan, node, []),
+    Instance = erpc:call(N3, ?MODULE, do_flag_main_rebootstrap, [Flagger]),
+    %% One re-bootstrap whose stream fails leaves the install owed.
+    ok = erpc:call(N3, ?MODULE, do_fail_stream_inject, [Instance, Saved]),
+    _ = refuse_rebootstrap_once(N3, Instance),
+    ok = erpc:call(N3, ?MODULE, do_drop_rebootstrap_state, [Instance]),
+    {true, [Head, Other]} = erpc:call(N3, ?MODULE, do_owed_state, [Instance]),
+    Before = length(bootstrap_peers(N3, Instance)),
+    ok = erpc:call(
+        N3, ?MODULE, do_refusal_inject, [no_snapshot, [Head], Saved]
+    ),
+    ok = stale_wait(
+        fun() ->
+            ok = erpc:call(N3, ?MODULE, do_tick_settled, []),
+            catalogue_installs(N3, Instance) =/= []
+        end,
+        {owed_install_never_landed, N3, Instance},
+        fun() ->
+            Asked = lists:nthtail(Before, bootstrap_peers(N3, Instance)),
+            ct:pal(
+                "owed install of ~ts on ~ts asked ~p times: ~p",
+                [Instance, N3, length(Asked), lists:usort(Asked)]
+            )
+        end
+    ),
+    Asked = lists:nthtail(Before, bootstrap_peers(N3, Instance)),
+    ct:pal("owed install of ~ts on ~ts asked: ~p", [Instance, N3, Asked]),
+    ?assertMatch([Head | _], Asked),
+    ?assert(lists:member(Other, Asked)),
+    {false, _} = erpc:call(N3, ?MODULE, do_owed_state, [Instance]),
+    ok.
+
+%% A re-bootstrap request that one peer keeps refusing moves on to the next
+%% peer, and another peer's install answers it. The case records N3's request
+%% for one `main` instance from N1, as `maybe_flag_rebootstrap/3` does, and
+%% has N1 answer `no_snapshot` to every request; N2 serves. Under `first`, a
+%% request that stayed on N1 asked N1 forever, with no live syncs for the
+%% instance meanwhile. The model is `proofs/quint/specs/BootstrapDispatch.qnt`
+%% (`_FixedRotate_Live_NoProjection`, `live`).
+%%
+%% Covered: two peers, the flagging one refusing with `no_snapshot`, under
+%% `first`. Three peers and `round_robin` are in
+%% `bondy_oplog_sync_scheduler_SUITE`. Not covered: `random`, a peer list that
+%% changes between ticks.
+rebootstrap_moves_past_a_refusing_peer(Config) ->
+    [N1, N2, N3] = nodes_of(Config),
+    ok = erpc:call(N3, ?MODULE, do_start_dispatch_collector, []),
+    Saved = erpc:call(N3, ?MODULE, do_refusal_setup, []),
+    try
+        do_rebootstrap_moves_past(N1, N2, N3, Saved)
+    after
+        ok = erpc:call(N3, ?MODULE, do_refusal_teardown, [Saved]),
+        ok = erpc:call(N3, ?MODULE, do_restore_sync_defaults, [])
+    end.
+
+do_rebootstrap_moves_past(N1, N2, N3, Saved) ->
+    ok = erpc:call(N3, ?MODULE, do_restore_sync_defaults, []),
+    Refuser = erpc:call(N1, partisan, node, []),
+    Server = erpc:call(N2, partisan, node, []),
+    ok = erpc:call(
+        N3, ?MODULE, do_refusal_inject, [no_snapshot, [Refuser], Saved]
+    ),
+    Instance = erpc:call(N3, ?MODULE, do_flag_main_rebootstrap, [Refuser]),
+    ok = stale_wait(
+        fun() ->
+            ok = erpc:call(N3, ?MODULE, do_tick_settled, []),
+            erpc:call(N3, ?MODULE, do_rebootstrap_flag, [Instance]) =:= []
+        end,
+        {rebootstrap_request_never_cleared, N3, Instance},
+        fun() ->
+            ct:pal(
+                "bootstrap dispatches of ~ts on ~ts: ~p",
+                [Instance, N3, bootstrap_peers(N3, Instance)]
+            )
+        end
+    ),
+    Asked = bootstrap_peers(N3, Instance),
+    ct:pal("bootstrap dispatches of ~ts on ~ts: ~p", [Instance, N3, Asked]),
+    ?assertMatch([Refuser | _], Asked, "the first dispatch skipped N1"),
+    ?assert(lists:member(Server, Asked)),
+    ?assertNotEqual([], catalogue_installs(N3, Instance)),
+    ok.
+
+%% @private
+%% The peers `Instance`'s bootstrap dispatches on `Node` asked, oldest first.
+bootstrap_peers(Node, Instance) ->
+    [
+        maps:get(peer, Meta)
+     || {[bondy_oplog, sync_scheduler, dispatch_bootstrap], _, Meta} <-
+            erpc:call(Node, ?MODULE, do_drain_dispatch_collector, []),
+        maps:get(instance_id, Meta) =:= Instance
+    ].
+
+%% @private
+%% Ticks N3's scheduler until one more bootstrap session of `Instance` has
+%% ended. Returns that session's exit reason and whether the flag survived
+%% it. No tick runs between the session's end and the read of the flag:
+%% `do_tick_settled/0` returns only once the scheduler has handled every
+%% session's `'DOWN'`, and the scheduler's own interval is an hour.
+refuse_rebootstrap_once(Node, Instance) ->
+    Before = length(bootstrap_end_reasons(Node, Instance)),
+    ok = stale_wait(
+        fun() ->
+            ok = erpc:call(Node, ?MODULE, do_tick_settled, []),
+            length(bootstrap_end_reasons(Node, Instance)) > Before
+        end,
+        {rebootstrap_never_dispatched, Node, Instance}
+    ),
+    Reason = lists:nth(Before + 1, bootstrap_end_reasons(Node, Instance)),
+    Kept = erpc:call(Node, ?MODULE, do_rebootstrap_flag, [Instance]) =/= [],
+    {Reason, Kept}.
+
+%% @private
+%% Per collected event on `Node`, how often it fired; for the session ends,
+%% how often each exit reason (its tag) occurred.
+scheduler_summary(Node) ->
+    Events = erpc:call(Node, ?MODULE, do_drain_dispatch_collector, []),
+    Tag = fun
+        (R) when is_tuple(R), tuple_size(R) > 0 ->
+            case element(1, R) of
+                T when T =:= sync_failed; T =:= bootstrap_catalogue_failed ->
+                    {T, reason_tag(element(2, R))};
+                T ->
+                    T
+            end;
+        (R) ->
+            R
+    end,
+    Count = fun(Keys) ->
+        lists:sort(
+            maps:to_list(
+                lists:foldl(
+                    fun(K, Acc) ->
+                        maps:update_with(K, fun(N) -> N + 1 end, 1, Acc)
+                    end,
+                    #{},
+                    Keys
+                )
+            )
+        )
+    end,
+    #{
+        events => Count([E || {E, _, _} <- Events]),
+        session_ends => Count([
+            {Kind, Tag(maps:get(reason, Meta))}
+         || {[bondy_oplog, sync_scheduler, Kind, ended], _, Meta} <- Events
+        ])
+    }.
+
+%% @private
+reason_tag(R) when is_tuple(R), tuple_size(R) > 0 ->
+    element(1, R);
+reason_tag(R) ->
+    R.
+
+%% @private
+%% The catalogue installs of `Instance` on `Node`, oldest first.
+catalogue_installs(Node, Instance) ->
+    [
+        Measurements
+     || {[bondy_oplog, sync, catalogue_bootstrap, complete], Measurements, Meta} <-
+            erpc:call(Node, ?MODULE, do_drain_dispatch_collector, []),
+        maps:get(instance_id, Meta) =:= Instance
+    ].
+
+%% @private
+%% The exit reasons of `Instance`'s bootstrap sessions on `Node`, oldest
+%% first.
+bootstrap_end_reasons(Node, Instance) ->
+    [
+        maps:get(reason, Meta)
+     || {[bondy_oplog, sync_scheduler, bootstrap, ended], _, Meta} <-
+            erpc:call(Node, ?MODULE, do_drain_dispatch_collector, []),
+        maps:get(instance_id, Meta) =:= Instance
+    ].
+
+%% @private
+%% Runs ON N3. Records what the case changes and sets it: an hour-long
+%% scheduler interval (the case ticks by hand), a short, jitter-free
+%% bootstrap retry backoff (each refusal puts the instance in backoff), and
+%% the default peer strategy `first`, the one that asked a refusing peer
+%% forever.
+do_refusal_setup() ->
+    #{transport := bondy_oplog_transport_partisan} =
+        Opts = bondy_oplog_config:sync_session_opts(),
+    #{interval_ms := IntervalMs} = bondy_oplog_sync_scheduler:info(),
+    Saved = #{
+        sync_session_opts => Opts,
+        interval_ms => IntervalMs,
+        retry_base_ms => bondy_oplog_config:bootstrap_retry_base_ms(),
+        retry_max_ms => bondy_oplog_config:bootstrap_retry_max_ms(),
+        retry_jitter => bondy_oplog_config:bootstrap_retry_jitter(),
+        peer_strategy => bondy_oplog_config:bootstrap_peer_strategy()
+    },
+    ok = bondy_oplog_config:set_bootstrap_peer_strategy(first),
+    ok = bondy_oplog_config:set_bootstrap_retry_base_ms(50),
+    ok = bondy_oplog_config:set_bootstrap_retry_max_ms(200),
+    ok = bondy_oplog_config:set_bootstrap_retry_jitter(false),
+    ok = bondy_oplog_sync_scheduler:set_interval_ms(3_600_000),
+    Saved.
+
+%% @private
+do_refusal_teardown(#{
+    sync_session_opts := Opts,
+    interval_ms := IntervalMs,
+    retry_base_ms := Base,
+    retry_max_ms := Max,
+    retry_jitter := Jitter,
+    peer_strategy := Strategy
+}) ->
+    ok = application:set_env(bondy_oplog, sync_session_opts, Opts),
+    ok = bondy_oplog_config:set_bootstrap_peer_strategy(Strategy),
+    ok = bondy_oplog_config:set_bootstrap_retry_base_ms(Base),
+    ok = bondy_oplog_config:set_bootstrap_retry_max_ms(Max),
+    ok = bondy_oplog_config:set_bootstrap_retry_jitter(Jitter),
+    ok = bondy_oplog_sync_scheduler:set_interval_ms(IntervalMs).
+
+%% @private
+%% Runs ON N3. `none` restores the node's own transport. Every peer refuses.
+do_refusal_inject(none, #{sync_session_opts := Opts}) ->
+    application:set_env(bondy_oplog, sync_session_opts, Opts);
+do_refusal_inject(Refusal, Saved) ->
+    do_refusal_inject(Refusal, all, Saved).
+
+%% @private
+%% Runs ON N3. Only the peers in `Refusers`, or `all`, refuse.
+do_refusal_inject(Refusal, Refusers, #{sync_session_opts := Opts}) ->
+    application:set_env(
+        bondy_oplog,
+        sync_session_opts,
+        #{
+            transport => ?MODULE,
+            transport_opts => #{
+                refuse_init => Refusal, refusers => Refusers, inner => Opts
+            }
+        }
+    ).
+
+%% @private
+%% Runs ON N3. Every catalogue stream of `Instance` fails at its first chunk,
+%% after the install has begun.
+do_fail_stream_inject(Instance, #{sync_session_opts := Opts}) ->
+    application:set_env(
+        bondy_oplog,
+        sync_session_opts,
+        #{
+            transport => ?MODULE,
+            transport_opts => #{fail_next => Instance, inner => Opts}
+        }
+    ).
+
+%% @private
+%% Runs ON N3. Whether `Instance` owes an install, and the peers the
+%% scheduler offers it, in order.
+do_owed_state(Instance) ->
+    Opts = application:get_env(bondy_oplog, peer_source_opts, #{}),
+    {
+        bondy_oplog_registry:owes_install(Instance),
+        bondy_oplog_peer_source_partisan:peers_for(Instance, Opts)
+    }.
+
+%% @private
+%% Runs ON N3. Drops `Instance`'s re-bootstrap request row and its last
+%% refuser, so that only the owed install drives the next dispatch.
+do_drop_rebootstrap_state(Instance) ->
+    true = ets:delete(bondy_oplog_sync_scheduler_rebootstrap, Instance),
+    true = ets:delete(bondy_oplog_sync_scheduler_refusers, Instance),
+    ok.
+
+%% @private
+%% Runs ON N3. Every sync round of `Instance` fails at `get_root`; installs
+%% are untouched.
+do_fail_root_inject(Instance, #{sync_session_opts := Opts}) ->
+    application:set_env(
+        bondy_oplog,
+        sync_session_opts,
+        #{
+            transport => ?MODULE,
+            transport_opts => #{fail_root => Instance, inner => Opts}
+        }
+    ).
+
+%% @private
+%% Runs ON N3. One scheduler tick, returning once every session it started
+%% has ended and the scheduler has handled its `'DOWN'`. The first `info/0`
+%% is ordered after the `tick` cast, so the sessions are in the in-flight
+%% table before it is polled; the second is ordered after every `'DOWN'`.
+do_tick_settled() ->
+    ok = bondy_oplog_sync_scheduler:trigger(),
+    _ = bondy_oplog_sync_scheduler:info(),
+    ok = await_no_inflight(erlang:monotonic_time(millisecond) + 60_000),
+    _ = bondy_oplog_sync_scheduler:info(),
+    ok.
+
+%% @private
+await_no_inflight(Deadline) ->
+    case ets:info(bondy_oplog_sync_scheduler_inflight, size) of
+        0 ->
+            ok;
+        N when is_integer(N) ->
+            case erlang:monotonic_time(millisecond) =< Deadline of
+                true ->
+                    timer:sleep(50),
+                    await_no_inflight(Deadline);
+                false ->
+                    error({sessions_still_inflight, N})
+            end
+    end.
+
+%% @private
+%% Runs ON N3. The scheduler's re-bootstrap flag of `Instance`:
+%% `[{Instance, Peer}]` or `[]`.
+do_rebootstrap_flag(Instance) ->
+    ets:lookup(bondy_oplog_sync_scheduler_rebootstrap, Instance).
+
+%% @private
+%% Runs ON N3. Records a re-bootstrap request from `Peer` for the first
+%% `main` instance, as `bondy_oplog_sync_scheduler:maybe_flag_rebootstrap/3`
+%% does. Returns the instance.
+do_flag_main_rebootstrap(Peer) ->
+    [Id | _] = lists:sort([
+        I
+     || I <- bondy_oplog:list_instances(),
+        binary:match(I, <<"main-">>) =/= nomatch
+    ]),
+    true = ets:insert(bondy_oplog_sync_scheduler_rebootstrap, {Id, Peer}),
+    Id.
+
+%% =============================================================================
+%% REFUSING TRANSPORT (peer-side, N3 only)
+%% =============================================================================
+
+%% A `bondy_oplog_transport` for the re-bootstrap refusal cases. It answers
+%% `get_catalogue_snapshot_init` from a peer in `refusers` (or from any peer,
+%% with `all`) with the configured refusal, shaped as the responder shapes it
+%% (`bondy_oplog_responder`). With `fail_root`, it fails `get_root` for that
+%% instance: only a sync round sends `get_root`, never an install. It forwards
+%% every other request to the node's own transport.
+request(_Peer, Instance, get_root, #{fail_root := Instance}) ->
+    {error, injected_root_failure};
+request(_Peer, Instance, {get_catalogue_snapshot_next, _}, #{
+    fail_next := Instance
+}) ->
+    {error, injected_stream_failure};
+request(
+    Peer,
+    Instance,
+    get_catalogue_snapshot_init = Request,
+    #{refuse_init := R, refusers := Refusers} = Opts
+) ->
+    case Refusers =:= all orelse lists:member(Peer, Refusers) of
+        true -> refusal(R, Instance);
+        false -> forward(Peer, Instance, Request, Opts)
+    end;
+request(Peer, Instance, Request, Opts) ->
+    forward(Peer, Instance, Request, Opts).
+
+%% @private
+forward(Peer, Instance, Request, #{inner := #{transport := Mod} = Inner}) ->
+    Mod:request(Peer, Instance, Request, maps:get(transport_opts, Inner, #{})).
+
+%% @private
+%% `do_refusal_setup/0` asserts the node's own transport is this one.
+self_id(Instance) ->
+    bondy_oplog_transport_partisan:self_id(Instance).
+
+%% @private
+refusal(busy, _Instance) ->
+    {error, busy};
+refusal(tables_not_registered, Instance) ->
+    {error, {tables_not_registered, Instance}};
+refusal(no_snapshot, _Instance) ->
+    {ok, no_snapshot}.
+
 %% @private
 %% Steps 1-5 of `do_prefix_hole_enforced/1`: seed+converge all
 %% three, silence N3, write EARLY confirmed by the live pair only, age
 %% N3 out of the recency filter, truncate past EARLY on both live nodes,
 %% then write LATE so the live pair's trees keep their per-origin
 %% maxima with the EARLY prefix truncated out from under them.
-hole_scenario([N1, N2, N3] = Nodes) ->
+hole_scenario(Nodes) ->
+    hole_scenario(Nodes, <<"hole">>).
+
+%% @private
+%% `Prefix` names the key space, so that two cases can each build the
+%% scenario against the one cluster.
+hole_scenario([N1, N2, N3] = Nodes, Prefix) ->
     Bands = [stale_band(B) || B <- lists:seq(1, ?STALE_BANDS)],
     %% Origins and seqs are PER INSTANCE (per shard), and each key routes
     %% to one shard — so a same-origin prefix hole needs an EARLY and a
@@ -720,7 +1264,7 @@ hole_scenario([N1, N2, N3] = Nodes) ->
 
     %% 1. SEED on N1; converge all three so N3 is a fully-confirmed member
     %%    with real history, not a fresh joiner.
-    Seed = Triples(<<"hole_seed">>, 1),
+    Seed = Triples(<<Prefix/binary, "_seed">>, 1),
     _ = [
         ok = erpc:call(N1, ?MODULE, do_stale_apply, [Band, K, V])
      || {Band, K, V} <- Seed
@@ -729,7 +1273,7 @@ hole_scenario([N1, N2, N3] = Nodes) ->
 
     %% 2. SILENCE. N3 is excluded from every round from here on. N1 writes
     %%    the EARLY batch and confirms it with N2 only.
-    Early = Triples(<<"hole_early">>, ?HOLE_TAGS_PER_BAND),
+    Early = Triples(<<Prefix/binary, "_early">>, ?HOLE_TAGS_PER_BAND),
     _ = [
         ok = erpc:call(N1, ?MODULE, do_stale_apply, [Band, K, V])
      || {Band, K, V} <- Early
@@ -760,7 +1304,7 @@ hole_scenario([N1, N2, N3] = Nodes) ->
     %%    shippable tree. This is what makes the two maxima meet: the live
     %%    pair's frontier for N1's origin now sits at the LATE sequences,
     %%    with the EARLY ones truncated out from under it.
-    Late = Triples(<<"hole_late">>, ?HOLE_TAGS_PER_BAND),
+    Late = Triples(<<Prefix/binary, "_late">>, ?HOLE_TAGS_PER_BAND),
     _ = [
         ok = erpc:call(N1, ?MODULE, do_stale_apply, [Band, K, V])
      || {Band, K, V} <- Late
@@ -1791,6 +2335,10 @@ dispatch_collector_init(Parent) ->
             [bondy_oplog, sync_scheduler, rebootstrap_scheduled],
             [bondy_oplog, sync_scheduler, dispatch_bootstrap],
             [bondy_oplog, sync_scheduler, bootstrap, started],
+            [bondy_oplog, sync_scheduler, bootstrap, ended],
+            [bondy_oplog, sync_scheduler, live, ended],
+            %% An install: only the snapshot path emits it.
+            [bondy_oplog, sync, catalogue_bootstrap, complete],
             [bondy_oplog, compaction, retention],
             %% Frontier-gap forensics: the session-level event carries
             %% the full per-origin deficit (peer vs local sequence), and

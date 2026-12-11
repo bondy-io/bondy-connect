@@ -83,7 +83,7 @@ for _ in $(seq 1 "$SAMPLES"); do
     TS=$(date -u +%H:%M:%S)
     for M in $MACHINES; do
         RAW=$(fly ssh console --app "$APP" --machine "$M" \
-                --command "env BONDY_ERL_NODENAME=bondy@$(ip_of "$M") /bondy/bin/bondy-connect eval $(printf '%s' "$READ" | tr -d '\n')" \
+                --command "env HOME=/bondy BONDY_ERL_NODENAME=bondy@$(ip_of "$M") /bondy/bin/bondy-connect eval $(printf '%s' "$READ" | tr -d '\n')" \
                 2>/dev/null \
               | tr -d ' \r' | grep -oE '\{-?[0-9]+,-?[0-9]+,-?[0-9]+,-?[0-9]+\}' | tail -1)
         if [ -z "$RAW" ]; then

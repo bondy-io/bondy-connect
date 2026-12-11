@@ -29,6 +29,9 @@
 -export([end_per_suite/1]).
 -export([admin_api_is_served_on_the_admin_listener/1]).
 -export([admin_api_is_absent_from_the_public_listener/1]).
+-export([admin_api_admits_a_bearer_token_with_the_fence_closed/1]).
+-export([token_endpoint_admits_an_operator_with_the_fence_closed/1]).
+-export([auth_fence_is_read_and_set_over_http/1]).
 -export([stored_specs_are_absent_from_the_admin_listeners/1]).
 -export([admin_local_is_injected_without_configuration/1]).
 -export([admin_local_socket_is_bound_and_serves/1]).
@@ -75,6 +78,7 @@ all() ->
         listener_scope_http_budget_is_enforced,
         realm_scope_http_budget_is_enforced,
         oauth2_draws_from_the_auth_class,
+        oauth2_preflight_checks_no_credential_and_draws_from_http,
         refused_requests_draw_from_the_budget,
         throttled_requests_keep_their_route_label,
         the_ready_probe_follows_a_blocking_alarm,
@@ -82,6 +86,9 @@ all() ->
         admin_local_is_not_locked_out_by_rbac,
         only_admin_local_routes_run_as_the_local_operator,
         admin_api_requires_a_master_realm_bearer_token,
+        admin_api_admits_a_bearer_token_with_the_fence_closed,
+        token_endpoint_admits_an_operator_with_the_fence_closed,
+        auth_fence_is_read_and_set_over_http,
         admin_api_listeners_mount_the_oauth2_endpoints,
         admin_api_accepts_the_master_realm_ticket_cookie,
         only_admin_api_routes_accept_the_ticket_cookie,
@@ -291,6 +298,7 @@ realm_scope_http_budget_is_enforced(_) ->
             http => #{per_caller => #{rate => 1, capacity => 2}}
         }
     }),
+    ok = await_realm_forgotten(Master),
     try
         Results = [
             get_path(?ADMIN, ?ADMIN_API_PATH, operator_token())
@@ -301,15 +309,32 @@ realm_scope_http_budget_is_enforced(_) ->
         ?assertMatch({_, _}, lists:keyfind(<<"retry-after">>, 1, Headers))
     after
         _ = bondy_realm:update(Master, #{rate_limit => undefined}),
+        ok = await_realm_forgotten(Master),
         ok = bondy_config:set([security, rate_limit], undefined)
     end,
     {ok, After, _, _} = get_path(?ADMIN, ?ADMIN_API_PATH, operator_token()),
     ?assertNotEqual(429, After).
 
+%% Waits until the node's view of realm budgets no longer holds `Uri`, so the
+%% realm's changed budgets apply to the next request.
+await_realm_forgotten(Uri) ->
+    await_realm_forgotten(Uri, 100).
+
+await_realm_forgotten(Uri, 0) ->
+    error({still_remembered, Uri});
+await_realm_forgotten(Uri, N) ->
+    case lists:member(Uri, bondy_rate_limit:remembered_realms()) of
+        false ->
+            ok;
+        true ->
+            ok = timer:sleep(50),
+            await_realm_forgotten(Uri, N - 1)
+    end.
+
 %% The OAuth2 endpoints draw from the `auth` class, the per-IP
 %% credential-guessing budget WAMP AUTHENTICATE also consumes, and gateway
-%% routes do not. With only `auth` enabled the Admin API is never throttled;
-%% with only `http` enabled `/oauth/token` is never throttled. The positive
+%% routes do not. With `auth` tightened the Admin API is never throttled;
+%% with `http` tightened `/oauth/token` is never throttled. The positive
 %% sides are in `refused_requests_draw_from_the_budget`.
 oauth2_draws_from_the_auth_class(_) ->
     Gateway = burst(auth, fun() ->
@@ -320,6 +345,20 @@ oauth2_draws_from_the_auth_class(_) ->
         {false, false},
         {lists:member(429, Gateway), lists:member(429, Oauth2)},
         {Gateway, Oauth2}
+    ).
+
+%% A preflight to `/oauth/token` carrying bad client credentials is not
+%% refused, so the endpoint checks no credential on `OPTIONS`. That is what
+%% lets `bondy_http_admission` charge it to `http` instead of `auth`: only
+%% `http` trips 429 for it.
+oauth2_preflight_checks_no_credential_and_draws_from_http(_) ->
+    {ok, Status, _, _} = bad_client_preflight(),
+    Observed = [
+        {Class, lists:member(429, burst(Class, fun bad_client_preflight/0))}
+     || Class <- [auth, http]
+    ],
+    ?assertEqual(
+        {200, [{auth, false}, {http, true}]}, {Status, Observed}
     ).
 
 %% Requests that authentication refuses must still spend the budget, or a flood
@@ -527,8 +566,10 @@ registry_routes_read_the_named_realm(_Config) ->
     Token = operator_token(),
     Path = ["/realms/", Realm, "/registrations/", integer_to_list(Id)],
     ?assertMatch(#{~"id" := Id}, json_body(get_path(?ADMIN, Path, Token))),
+    %% A callback registration has no session, so no callee to report.
     ?assertEqual(
-        [], json_body(get_path(?ADMIN, [Path, "/callees"], Token))
+        #{~"values" => [], ~"has_more" => false},
+        json_body(get_path(?ADMIN, [Path, "/callees"], Token))
     ),
     ?assertMatch(
         {ok, 404, _, _},
@@ -635,6 +676,178 @@ admin_api_requires_a_master_realm_bearer_token(_Config) ->
         get_path(?ADMIN, ?ADMIN_API_PATH, issue_token(?FOREIGN_REALM))
     ),
     ?assertEqual(200, uds_get(admin_local_path(), ?ADMIN_API_PATH)).
+
+%% The `admin` listener serves the Admin API, so by default its fence does not
+%% apply to the master realm (`listeners.<name>.auth_fence`). With the node's
+%% fence closed, a master realm
+%% request on it that carries a valid bearer token is still served, which is
+%% what lets an operator reach a node that refuses every other authentication.
+%% This drives a real request, so it covers the handler passing its listener
+%% to `bondy_auth:init/6`. It does not cover a fenced HTTP listener; that side
+%% is `bondy_auth_password_SUITE:aae_fence_follows_the_listener`.
+admin_api_admits_a_bearer_token_with_the_fence_closed(_Config) ->
+    Token = operator_token(),
+    ok = application:set_env(bondy_oplog, aae_enabled, true),
+    ok = application:set_env(bondy_router, auth_fence_on_isolation, refuse),
+    ok = bondy_ct:aae_mock_unreachable_peer(),
+    try
+        ok = bondy_ct:aae_reset_all_stale(),
+        ok = bondy_ct:aae_bump_isolated_all(),
+        ?assertEqual(
+            {error, temporarily_unavailable}, bondy_auth:security_fence()
+        ),
+        ?assertMatch(
+            {ok, 200, _, _}, get_path(?ADMIN, ?ADMIN_API_PATH, Token)
+        )
+    after
+        ok = bondy_ct:aae_unmock_unreachable_peer(),
+        ok = application:set_env(bondy_oplog, aae_enabled, false)
+    end.
+
+%% The operator's login itself: with the node's fence closed, the token
+%% endpoint of the `admin` listener still authenticates a master realm client
+%% and issues a token. The request authenticates in the master realm, which
+%% that listener exempts by default.
+token_endpoint_admits_an_operator_with_the_fence_closed(_Config) ->
+    Client = ~"adminsplit-fence-client",
+    Secret = ~"adminsplit-Secr3t",
+    {ok, _} = bondy_rbac_user:add(
+        ?MASTER_REALM_URI,
+        bondy_rbac_user:new(#{
+            username => Client,
+            password => Secret,
+            groups => [~"api_clients"]
+        })
+    ),
+    {ok, _} = bondy_rbac_source:add(?MASTER_REALM_URI, #{
+        ~"usernames" => [Client],
+        ~"authmethod" => ?PASSWORD_AUTH,
+        ~"cidr" => ~"127.0.0.0/8",
+        ~"meta" => #{}
+    }),
+    Request = fun() ->
+        hackney:request(
+            post,
+            url(?ADMIN, "/oauth/token"),
+            [
+                {~"content-type", ~"application/x-www-form-urlencoded"},
+                {
+                    ~"authorization",
+                    <<"Basic ",
+                        (base64:encode(<<Client/binary, ":", Secret/binary>>))/binary>>
+                }
+            ],
+            ~"grant_type=client_credentials",
+            []
+        )
+    end,
+    ?assertMatch({ok, 200, _, _}, Request()),
+    ok = application:set_env(bondy_oplog, aae_enabled, true),
+    ok = application:set_env(bondy_router, auth_fence_on_isolation, refuse),
+    ok = bondy_ct:aae_mock_unreachable_peer(),
+    try
+        ok = bondy_ct:aae_reset_all_stale(),
+        ok = bondy_ct:aae_bump_isolated_all(),
+        ?assertEqual(
+            {error, temporarily_unavailable}, bondy_auth:security_fence()
+        ),
+        ?assertMatch({ok, 200, _, _}, Request())
+    after
+        ok = bondy_ct:aae_unmock_unreachable_peer(),
+        ok = application:set_env(bondy_oplog, aae_enabled, false)
+    end.
+
+%% `GET` and `PUT /cluster/auth_fence` on the Admin API reach
+%% `bondy.cluster.auth_fence.get` and `.set`. The `PUT` body carries the policy
+%% under `on_isolation`, and the change is the one the fence reads.
+auth_fence_is_read_and_set_over_http(_Config) ->
+    Token = operator_token(),
+    Headers = [
+        {~"authorization", <<"Bearer ", Token/binary>>},
+        {~"content-type", ~"application/json"}
+    ],
+    Request = fun(Method, Body) ->
+        {ok, Status, _, Ref} = hackney:request(
+            Method, url(?ADMIN, "/cluster/auth_fence"), Headers, Body, []
+        ),
+        {ok, Reply} = hackney:body(Ref),
+        {Status, Reply}
+    end,
+    try
+        {200, Got} = Request(get, <<>>),
+        ?assertMatch(
+            #{~"on_isolation" := ~"refuse", ~"admits" := _},
+            json:decode(Got)
+        ),
+        {200, Set} = Request(put, ~"{\"on_isolation\": \"proceed\"}"),
+        ?assertMatch(#{~"on_isolation" := ~"proceed"}, json:decode(Set)),
+        ?assertEqual(proceed, bondy_auth:fence_on_isolation()),
+        {Refused, _} = Request(put, ~"{\"on_isolation\": \"sometimes\"}"),
+        ?assertEqual(400, Refused),
+        ?assertMatch({400, _}, Request(put, ~"{}")),
+        ?assertEqual(proceed, bondy_auth:fence_on_isolation()),
+
+        %% The internal admin socket serves both without credentials, which
+        %% is the path left to an operator who cannot authenticate.
+        Socket = admin_local_path(),
+        ?assertEqual(200, uds_get(Socket, "/cluster/auth_fence")),
+        ?assertEqual(
+            200,
+            uds_put(
+                Socket, "/cluster/auth_fence", ~"{\"on_isolation\": \"quorum\"}"
+            )
+        ),
+        ?assertEqual(quorum, bondy_auth:fence_on_isolation()),
+
+        %% One listener: `GET` and `PUT /listeners/:name/auth_fence` reach
+        %% `bondy.listener.auth_fence.get` and `.set`. The body carries
+        %% `enabled`, where null returns the listener to its configured
+        %% setting. An unknown listener is a `404`, and a body without
+        %% `enabled` is a `400`.
+        One = fun(Method, Body) ->
+            {ok, Status, _, Ref} = hackney:request(
+                Method,
+                url(?ADMIN, "/listeners/api_gateway_http/auth_fence"),
+                Headers,
+                Body,
+                []
+            ),
+            {ok, Reply} = hackney:body(Ref),
+            {Status, json:decode(Reply)}
+        end,
+        ?assertMatch({200, #{~"mode" := ~"on"}}, One(get, <<>>)),
+        ?assertMatch(
+            {200, #{~"mode" := ~"off"}}, One(put, ~"{\"enabled\": false}")
+        ),
+        ?assertEqual({ok, off}, bondy_auth:listener_fence(api_gateway_http)),
+        ?assertMatch(
+            {200, #{~"mode" := ~"on"}}, One(put, ~"{\"enabled\": null}")
+        ),
+        ?assertEqual({ok, on}, bondy_auth:listener_fence(api_gateway_http)),
+        ?assertMatch({400, _}, One(put, ~"{}")),
+        ?assertMatch(
+            {ok, 404, _, _},
+            hackney:request(
+                get,
+                url(?ADMIN, "/listeners/nosuch/auth_fence"),
+                Headers,
+                <<>>,
+                []
+            )
+        ),
+        ?assertEqual(
+            200,
+            uds_put(
+                Socket,
+                "/listeners/api_gateway_http/auth_fence",
+                ~"{\"enabled\": false}"
+            )
+        ),
+        ?assertEqual({ok, off}, bondy_auth:listener_fence(api_gateway_http))
+    after
+        ok = application:unset_env(bondy_router, auth_fence_listeners),
+        ok = bondy_auth:set_fence_on_isolation(refuse)
+    end.
 
 %% The `oauth2` scheme mounts its token and revocation endpoints next to the
 %% Admin API, so a client of a listener carrying `admin_api` can obtain a
@@ -1306,10 +1519,38 @@ uds_get(Path, Target) ->
     ok = gen_tcp:close(Sock),
     Status.
 
-%% Six rapid requests with only `Class` enabled at one token a second and a
-%% capacity of two; returns their statuses. A bucket keeps the limits it was
-%% created with (`bondy_rate_limiter:allow/3`), so the node-scope buckets of
-%% this source IP are forgotten first and every burst starts from its own.
+%% As `uds_get/2`, for a `PUT` with a JSON body.
+uds_put(Path, Target, Body) ->
+    {ok, Sock} = gen_tcp:connect(
+        {local, Path}, 0, [binary, {active, false}, {packet, http_bin}], 5000
+    ),
+    Request = [
+        "PUT ",
+        Target,
+        " HTTP/1.1\r\n",
+        "Host: localhost\r\n",
+        "Content-Type: application/json\r\n",
+        "Content-Length: ",
+        integer_to_list(byte_size(Body)),
+        "\r\n",
+        "Connection: close\r\n\r\n",
+        Body
+    ],
+    ok = gen_tcp:send(Sock, Request),
+    Status =
+        case gen_tcp:recv(Sock, 0, 5000) of
+            {ok, {http_response, _Vsn, Code, _Reason}} -> Code;
+            Other -> Other
+        end,
+    ok = gen_tcp:close(Sock),
+    Status.
+
+%% Six rapid requests with the node scope on and `Class` at one token a second
+%% and a capacity of two; returns their statuses. The node switch enables
+%% every class, so the others run at their defaults, which six requests cannot
+%% exhaust. Bursts with the same class and limits share a bucket, so the
+%% node-scope buckets of this source IP are forgotten first and every burst
+%% starts from a full one.
 burst(Class, Request) ->
     ok = lists:foreach(
         fun(C) ->
@@ -1332,6 +1573,22 @@ burst(Class, Request) ->
     after
         ok = bondy_config:set([security, rate_limit], undefined)
     end.
+
+bad_client_preflight() ->
+    hackney:request(
+        options,
+        url(?ADMIN, "/oauth/token"),
+        [
+            {~"origin", ~"http://127.0.0.1"},
+            {~"access-control-request-method", ~"POST"},
+            {
+                ~"authorization",
+                <<"Basic ", (base64:encode(~"nobody:wrong"))/binary>>
+            }
+        ],
+        <<>>,
+        []
+    ).
 
 bad_client_token_request() ->
     hackney:request(

@@ -58,7 +58,8 @@ end_per_suite(Config) ->
 %% =============================================================================
 
 catalogue_lists_every_declared_task(_) ->
-    #{<<"tasks">> := Tasks} = call(?MASTER_REALM_URI, catalogue),
+    #{<<"values">> := Tasks, <<"has_more">> := false} =
+        call(?MASTER_REALM_URI, catalogue),
     ?assertEqual(length(bondy_task_catalogue:list()), length(Tasks)),
     [Stop] = [T || T <- Tasks, maps:get(<<"id">>, T) == ?A_TASK],
     ?assertEqual(<<"disruptive">>, maps:get(<<"impact">>, Stop)),
@@ -86,7 +87,8 @@ catalogue_publishes_the_ordered_vocabularies(_) ->
     %% The property: a vocabulary is published in FULL, not derived from the
     %% values today's rows happen to use. `session` is the blast radius no
     %% task carries.
-    #{<<"tasks">> := Tasks} = call(?MASTER_REALM_URI, catalogue),
+    #{<<"values">> := Tasks, <<"has_more">> := false} =
+        call(?MASTER_REALM_URI, catalogue),
     ?assertEqual(
         [],
         [T || T <- Tasks, maps:get(<<"blast_radius">>, T) == <<"session">>],

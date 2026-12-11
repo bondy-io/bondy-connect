@@ -355,18 +355,35 @@ connected to any realm.
 %% (ONE shared bucket for the whole realm — the tenant quota, bounded
 %% PER NODE in v1). A class block's presence enables it; `enabled: false`
 %% parks it without deleting the numbers.
+%%
+%% The token bucket decides the upper bounds: each number is checked by building
+%% a bucket (`rate_limit_budget_check/1`). `capacity` is checked at a rate of
+%% 1, the slowest integer rate, where a token takes longest to refill; a
+%% capacity the bucket holds there it holds at every integer rate
+%% (`bondy_rate_limit_SUITE:invalid_budget_is_refused`,
+%% `bondy_rate_limit_SUITE:budget_at_the_bucket_bounds_makes_a_bucket`).
+%% Those bounds are the two macros below, which `from_term/1` migrates stored
+%% budgets to.
+-define(MAX_BUDGET_RATE, 1_000_000).
+-define(MAX_BUDGET_CAPACITY, 4_611_686_018).
 -define(RATE_LIMIT_BUDGET_VALIDATOR, #{
     <<"rate">> => #{
         alias => rate,
         key => rate,
         required => true,
-        datatype => pos_integer
+        datatype => pos_integer,
+        validator => fun(N) ->
+            rate_limit_budget_check(#{rate => N, capacity => 1})
+        end
     },
     <<"capacity">> => #{
         alias => capacity,
         key => capacity,
         required => true,
-        datatype => pos_integer
+        datatype => pos_integer,
+        validator => fun(N) ->
+            rate_limit_budget_check(#{rate => 1, capacity => N})
+        end
     }
 }).
 
@@ -829,7 +846,7 @@ connected to any realm.
     info = #{} :: map(),
     %% The realm-scope rate-limit budgets (?RATE_LIMIT_VALIDATOR shape,
     %% atom keys) or `undefined` (no realm budgets). Read by
-    %% `bondy_rate_limit` through `rate_limit/1`.
+    %% `bondy_rate_limit` through `lookup_rate_limit/1`.
     rate_limit :: optional(map())
 }).
 
@@ -880,7 +897,7 @@ connected to any realm.
 -export([get_random_private_key/1]).
 -export([get_oidc_provider/2]).
 -export([info/1]).
--export([rate_limit/1]).
+-export([lookup_rate_limit/1]).
 -export([is_allowed_authmethod/2]).
 -export([is_allowed_sso_realm/2]).
 -export([is_prototype/1]).
@@ -893,6 +910,8 @@ connected to any realm.
 -export([auth_realm_uri/1]).
 -export([auth_realm_uris/0]).
 -export([list/0]).
+-export([page/2]).
+-export([page_fingerprint/0]).
 -export([lookup/1]).
 -export([password_opts/1]).
 -export([private_keys/1]).
@@ -915,9 +934,7 @@ connected to any realm.
 -export([grants/1]).
 -export([grants/2]).
 -export([groups/1]).
--export([groups/2]).
 -export([sources/1]).
--export([sources/2]).
 -export([users/1]).
 -export([users/2]).
 
@@ -1505,17 +1522,31 @@ info(Uri) when is_binary(Uri) ->
     info(fetch(Uri)).
 
 -doc """
-Returns the realm's rate-limit budgets (the `rate_limit` property,
-?RATE_LIMIT_VALIDATOR shape with atom keys) or `undefined` when the
-realm sets none. The realm SCOPE of the rate-limiting chain
-(`bondy_rate_limit`) reads it here.
-""".
--spec rate_limit(t() | uri()) -> optional(map()).
+Returns the rate-limit budgets of the realm identified by `Uri` (the
+`rate_limit` property, ?RATE_LIMIT_VALIDATOR shape with atom keys, or
+`undefined` when the realm sets none), or `{error, not_found}`. The realm
+scope of the rate-limiting chain (`bondy_rate_limit`) reads it here.
 
-rate_limit(#realm{rate_limit = Val}) ->
-    Val;
-rate_limit(Uri) when is_binary(Uri) ->
-    rate_limit(fetch(Uri)).
+It reads the realm's record alone, not its key material, which `lookup/1` also
+reads and decrypts: the budgets are a field of the record. It migrates them as
+`lookup/1` does, and a realm stored in an older form is read with `lookup/1`.
+""".
+-spec lookup_rate_limit(uri()) -> {ok, optional(map())} | {error, not_found}.
+
+lookup_rate_limit(Uri) when is_binary(Uri) ->
+    Key = string:casefold(Uri),
+    case bondy_db:read(table(), ?REALM_BAND, Key) of
+        {ok, {#realm{} = Stored, _Hlc}} ->
+            #realm{rate_limit = Val} = from_term(Stored),
+            {ok, Val};
+        {ok, {_Older, _Hlc}} ->
+            case do_lookup(Key) of
+                {ok, #realm{rate_limit = Val}} -> {ok, Val};
+                {error, not_found} = Error -> Error
+            end;
+        {error, not_found} = Error ->
+            Error
+    end.
 
 -doc """
 Returns the OIDC providers configuration map for the given realm.
@@ -1642,7 +1673,24 @@ create(Map0) when is_map(Map0) ->
         true ->
             error({already_exists, Uri});
         false ->
-            do_create(Map1, #{})
+            %% A created realm starts with no RBAC data: data left under the
+            %% URI (by a realm delete that did not finish, or written while no
+            %% realm existed) would be inherited
+            %% (`bondy_rbac_SUITE:a_create_into_leftovers_is_refused`).
+            case leftover_kinds(Uri) of
+                [] ->
+                    create_whole(Map1);
+                Kinds ->
+                    error(
+                        bondy_connect_error:new(conflict, #{
+                            message => <<
+                                "The realm URI holds RBAC data no realm "
+                                "owns. Remove it before creating the realm."
+                            >>,
+                            details => #{realm_uri => Uri, kinds => Kinds}
+                        })
+                    )
+            end
     end;
 create(Uri) when is_binary(Uri) ->
     create(#{uri => Uri}).
@@ -1737,43 +1785,7 @@ delete(#realm{uri = Uri} = Realm, Opts0) ->
             ok = on_delete(Uri),
 
             %% We order the removal of all associated data
-            Work = fun() ->
-                Opts1 = Opts0#{dirty => true},
-
-                %% The other half of the realm record: key material lives in
-                %% its own cell, so clearing the identity cell above does not
-                %% take it with it.
-                ok = delete_keys(Uri),
-
-                ok = bondy_rbac:remove_all(Uri, Opts1),
-
-                %% Delete all tickets and tokens. Both are bucketed by the
-                %% AUTH realm, so for an SSO-backed realm they live in the SSO
-                %% realm's bucket alongside its sibling realms' — each revokes
-                %% only what is scoped to `Uri`, never the whole bucket.
-                ok = bondy_ticket:revoke_all(Uri),
-                ok = bondy_oauth_token:revoke_all(Uri),
-
-                bondy_rbac_source:remove_all(Uri),
-
-                %% Delete all retained messages. They are keyed by topic within
-                %% the realm, so one left behind is delivered to the subscribers
-                %% of whatever realm next claims this URI.
-                _ = bondy_retained_message:remove_all(Uri),
-
-                bondy_rbac_group:remove_all(Uri, Opts1),
-
-                bondy_rbac_user:remove_all(Uri, Opts1),
-
-                %% Everything above is a bondy_db write, so every node
-                %% converges on it. This last step is the node-local half —
-                %% see `teardown/1`, which each peer runs for itself. Its
-                %% `close/2` is a no-op here: the sessions were kicked before
-                %% the clear above.
-                ok = teardown(Uri),
-
-                ok
-            end,
+            Work = fun() -> remove_data(Uri, Opts0#{dirty => true}) end,
 
             case bondy_router_worker:cast(Work) of
                 ok ->
@@ -1891,6 +1903,26 @@ list() ->
     [from_term(V) || {_K, V, _Hlc} <- Rows, is_tuple(V)].
 
 -doc """
+Returns one keyset page of the realms that `list/0` reads. `Cursor` is the
+`next` of a prior page, decoded with `page_fingerprint/0`. It is `undefined`
+for the first page. The realms follow storage order within each shard.
+""".
+-spec page(
+    Limit :: pos_integer(), Cursor :: bondy_pagination:cursor() | undefined
+) -> {ok, bondy_pagination:result_set()} | {error, term()}.
+
+page(Limit, Cursor) ->
+    bondy_relation:list(
+        relation(), ?REALM_BAND, #{limit => Limit, cursor => Cursor}
+    ).
+
+-doc "The fingerprint every cursor of `page/2` carries.".
+-spec page_fingerprint() -> binary().
+
+page_fingerprint() ->
+    bondy_relation:fingerprint(relation(), ?REALM_BAND).
+
+-doc """
 The distinct realms that hold authentication state — tickets, OAuth2 tokens.
 
 Those are bucketed by a user's AUTHENTICATION realm, which is a realm's SSO
@@ -1983,46 +2015,24 @@ users(Uri, Opts) when is_binary(Uri) ->
     users(fetch(Uri), Opts).
 
 -doc """
-Returns the list of users belonging to realm `Realm`.
-These includes the groups inherited from the prototype (if defined).
+Returns every group of realm `Realm`, as `bondy_rbac_group:list/1` does.
 """.
--spec groups(Realm :: t() | uri()) -> list(bondy_rbac_user:t()).
+-spec groups(Realm :: t() | uri()) -> list(bondy_rbac_group:t()).
 
-groups(Realm) ->
-    groups(Realm, #{}).
+groups(#realm{uri = Uri}) ->
+    bondy_rbac_group:list(Uri);
+groups(Uri) when is_binary(Uri) ->
+    groups(fetch(Uri)).
 
 -doc """
-Returns the list of groups belonging to realm `Realm`.
-These includes the groups inherited from the prototype (if defined).
+Returns every source of realm `Realm`, as `bondy_rbac_source:list/1` does.
 """.
--spec groups(Realm :: t() | uri(), Opts :: map()) -> list(bondy_rbac_user:t()).
+-spec sources(Realm :: t() | uri()) -> list(bondy_rbac_source:t()).
 
-groups(#realm{uri = Uri}, Opts) ->
-    %% TODO change this with continuation return
-    bondy_rbac_group:list(Uri, Opts);
-groups(Uri, Opts) when is_binary(Uri) ->
-    groups(fetch(Uri), Opts).
-
--doc """
-Returns the list of sources belonging to realm `Realm`.
-These includes the sources inherited from the prototype (if defined).
-""".
--spec sources(Realm :: t() | uri()) -> list(bondy_rbac_user:t()).
-
-sources(Realm) ->
-    sources(Realm, #{}).
-
--doc """
-Returns the list of sources belonging to realm `Realm`.
-These includes the sources inherited from the prototype (if defined).
-""".
--spec sources(Realm :: t() | uri(), Opts :: map()) -> list(bondy_rbac_user:t()).
-
-sources(#realm{uri = Uri}, Opts) ->
-    %% TODO change this with continuation return
-    bondy_rbac_source:list(Uri, Opts);
-sources(Uri, Opts) when is_binary(Uri) ->
-    sources(fetch(Uri), Opts).
+sources(#realm{uri = Uri}) ->
+    bondy_rbac_source:list(Uri);
+sources(Uri) when is_binary(Uri) ->
+    sources(fetch(Uri)).
 
 -doc """
 Returns the list of grants belonging to realm `Realm`.
@@ -2049,6 +2059,14 @@ grants(Uri, Opts) when is_binary(Uri) ->
 %% =============================================================================
 %% PRIVATE
 %% =============================================================================
+
+%% @private
+%% The bucket's rule in the validator's terms, which take `true`, not `ok`.
+rate_limit_budget_check(Opts) ->
+    case bondy_regulator_rate_limit:check(Opts) of
+        ok -> true;
+        {error, _} = Error -> Error
+    end.
 
 %% @private
 add_master_realm() ->
@@ -2299,35 +2317,71 @@ apply_rbac_config(#realm{uri = Uri}, Map, Opts) ->
         sources := SourcesAssignments,
         grants := Grants
     } = Map,
-
-    _ = [
-        ok = maybe_error(
-            bondy_rbac_group:add(Uri, Group, Opts), Uri
-        )
-     || Group <- Groups
-    ],
-
-    _ = [
-        ok = maybe_error(
-            bondy_rbac_user:add(
-                Uri,
-                User,
-                Opts#{update_credentials => true, forward_credentials => true}
+    UserOpts = Opts#{update_credentials => true, forward_credentials => true},
+    %% Stops at the first refusal and answers it, so a create can undo what
+    %% the earlier adds wrote (`bondy_rbac_SUITE:a_refused_create_leaves_nothing`).
+    maybe
+        ok ?=
+            each_added(
+                fun(G) -> bondy_rbac_group:add(Uri, G, Opts) end, Groups
             ),
-            Uri
-        )
-     || User <- Users
-    ],
+        ok ?=
+            each_added(
+                fun(U) -> bondy_rbac_user:add(Uri, U, UserOpts) end, Users
+            ),
+        ok ?=
+            each_added(
+                fun(A) -> bondy_rbac_source:add(Uri, A, Opts) end,
+                SourcesAssignments
+            ),
+        each_added(fun(G) -> bondy_rbac:grant(Uri, G, Opts) end, Grants)
+    end.
 
-    _ = [
-        ok = maybe_error(bondy_rbac_source:add(Uri, Assignment, Opts), Uri)
-     || Assignment <- SourcesAssignments
-    ],
+%% @private
+each_added(Add, [H | T]) ->
+    case Add(H) of
+        ok -> each_added(Add, T);
+        {ok, _} -> each_added(Add, T);
+        {error, _} = Error -> Error
+    end;
+each_added(_, []) ->
+    ok.
 
-    _ = [
-        ok = maybe_error(bondy_rbac:grant(Uri, Grant, Opts), Uri)
-     || Grant <- Grants
-    ],
+%% @private
+%% Removes everything a realm holds besides its identity cell: key material,
+%% RBAC data, tickets, tokens and retained messages, then this node's local
+%% state. `delete/2` runs it deferred; a refused create runs it at once.
+remove_data(Uri, Opts) ->
+    %% The other half of the realm record: key material lives in its own
+    %% cell, so the caller's clear of the identity cell does not take it.
+    ok = delete_keys(Uri),
+
+    ok = bondy_rbac:remove_all(Uri, Opts),
+
+    %% Delete all tickets and tokens. Both are bucketed by the
+    %% AUTH realm, so for an SSO-backed realm they live in the SSO
+    %% realm's bucket alongside its sibling realms' — each revokes
+    %% only what is scoped to `Uri`, never the whole bucket.
+    ok = bondy_ticket:revoke_all(Uri),
+    ok = bondy_oauth_token:revoke_all(Uri),
+
+    bondy_rbac_source:remove_all(Uri),
+
+    %% Delete all retained messages. They are keyed by topic within
+    %% the realm, so one left behind is delivered to the subscribers
+    %% of whatever realm next claims this URI.
+    _ = bondy_retained_message:remove_all(Uri),
+
+    bondy_rbac_group:remove_all(Uri, Opts),
+
+    bondy_rbac_user:remove_all(Uri, Opts),
+
+    %% Everything above is a bondy_db write, so every node converges on it.
+    %% This last step is the node-local half — see `teardown/1`, which each
+    %% peer runs for itself. After `delete/2` its `close/2` is a no-op (the
+    %% sessions were kicked before the realm cell was cleared); after a
+    %% refused create it closes any session opened in the window.
+    ok = teardown(Uri),
 
     ok.
 
@@ -2351,10 +2405,30 @@ check_is_property(_) ->
 maybe_create(Uri, Opts) ->
     case bondy_config:get([security, automatically_create_realms]) of
         true ->
-            create(Opts#{<<"uri">> => Uri});
+            case leftover_kinds(Uri) of
+                [] -> create(Opts#{<<"uri">> => Uri});
+                [_ | _] -> {error, not_found}
+            end;
         false ->
             {error, not_found}
     end.
+
+%% @private
+%% The kinds of RBAC data stored under `Uri`, from one bounded read of each.
+%% The group page holds the synthetic `anonymous` group first.
+leftover_kinds(Uri) ->
+    {ok, #{values := Groups}} = bondy_rbac_group:page(Uri, 2, undefined),
+    {ok, #{values := Sources}} = bondy_rbac_source:page(Uri, 1, undefined),
+    {Users, _} = bondy_rbac_user:list(Uri, #{limit => 1}),
+    [
+        Kind
+     || {Kind, true} <- [
+            {groups, length(Groups) > 1},
+            {users, Users =/= []},
+            {sources, Sources =/= []},
+            {grants, bondy_rbac:has_grants(Uri)}
+        ]
+    ].
 
 %% @private
 add_or_update(#{<<"uri">> := Uri} = Data0, Opts) ->
@@ -2365,6 +2439,45 @@ add_or_update(#{<<"uri">> := Uri} = Data0, Opts) ->
         {error, not_found} ->
             Data = validate(Data0, ?REALM_VALIDATOR),
             do_create(Data, Opts)
+    end.
+
+%% @private
+%% An API create: a refusal in the RBAC phase removes what the create wrote
+%% and raises the refusal, so a refused create leaves nothing
+%% (`bondy_rbac_SUITE:a_refused_create_leaves_nothing`). A crash is not undone.
+create_whole(#{uri := Uri} = Map0) ->
+    Map = maybe_gen_keys(Map0, #{}),
+    {Realm, RBACConfig} = prepare_and_store(#realm{uri = Uri}, Map),
+    NewSSOUsers = [
+        {SSOUri, bondy_rbac_user:username(U)}
+     || #{users := Users} <- [RBACConfig],
+        U <- Users,
+        SSOUri <- [bondy_rbac_user:sso_realm_uri(U)],
+        SSOUri =/= undefined,
+        not bondy_rbac_user:exists(SSOUri, bondy_rbac_user:username(U))
+    ],
+    case apply_rbac_config(Realm, RBACConfig, #{}) of
+        ok ->
+            ok = on_create(Realm),
+            Realm;
+        {error, Reason} ->
+            %% The realm cell first, so a session cannot open on it while its
+            %% data goes; `on_delete/1` is not called, as `on_create/1` never
+            %% ran.
+            ok = bondy_db:apply(table(), ?REALM_BAND, Uri, clear),
+            ok = remove_data(Uri, #{dirty => true}),
+            ok = lists:foreach(fun remove_new_sso_user/1, NewSSOUsers),
+            error({Reason, Uri})
+    end.
+
+%% @private
+%% An SSO user a refused create added. One another realm linked meanwhile
+%% stays (`in_use`); one the refusal came before was never added.
+remove_new_sso_user({SSOUri, Username}) ->
+    case bondy_rbac_user:remove(SSOUri, Username) of
+        ok -> ok;
+        {error, {in_use, _}} -> ok;
+        {error, {no_such_user, _}} -> ok
     end.
 
 %% @private
@@ -2409,7 +2522,7 @@ ensure_keys(Keys, _) -> Keys.
 do_lookup(Uri) ->
     case do_get(Uri) of
         #realm{} = Realm ->
-            {ok, Realm};
+            {ok, from_term(Realm)};
         undefined ->
             {error, not_found};
         Term ->
@@ -2427,6 +2540,18 @@ do_lookup(Uri) ->
                     {error, not_found}
             end
     end.
+
+%% @private
+%% The realm table as a relation of realms that `bondy_relation` can page. A
+%% cleared cell is not a realm tuple, so the decoder skips it, as `list/0` does.
+relation() ->
+    bondy_relation:new(?BONDY_DB_REALM_TAB, #{
+        table => table(),
+        decode => fun
+            ({_Uri, V, _Hlc}) when is_tuple(V) -> {ok, from_term(V)};
+            ({_Uri, V, _Hlc}) when not is_tuple(V) -> skip
+        end
+    }).
 
 %% @private
 %% The open bondy_db `bondy_realm` table handle. Raises if the catalogue has not
@@ -2463,6 +2588,22 @@ do_update(Realm0, Map, Opts) ->
 
 %% @private
 merge_and_store(Realm0, Map, Opts) ->
+    {Realm, RBACConfig} = prepare_and_store(Realm0, Map),
+
+    %% We finally apply all the RBAC objects that have been validated
+    %% but for them we do use the Opts as we received it (potentially the
+    %% `declarative` config-apply flag).
+    ok = maybe_error(
+        apply_rbac_config(Realm, RBACConfig, Opts), Realm#realm.uri
+    ),
+
+    Realm.
+
+%% @private
+%% Merges `Map` into the realm, validates it and its RBAC data, and stores the
+%% realm's identity and key cells. Answers the realm and the validated RBAC
+%% data, which nothing has written yet.
+prepare_and_store(Realm0, Map) ->
     Realm1 = maps:fold(fun fold_props/3, Realm0, Map),
 
     ok = check_integrity_constraints(Realm1),
@@ -2482,12 +2623,7 @@ merge_and_store(Realm0, Map, Opts) ->
     ok = store(Uri, Realm),
     ok = store_keys(Uri, Realm),
 
-    %% We finally apply all the RBAC objects that have been validated
-    %% but for them we do use the Opts as we received it (potentially the
-    %% `declarative` config-apply flag).
-    ok = apply_rbac_config(Realm, RBACConfig, Opts),
-
-    Realm.
+    {Realm, RBACConfig}.
 
 %% @private
 %% Writes the realm IDENTITY record (key material stripped) to the global band
@@ -3262,8 +3398,8 @@ check_realm_type(Uri, Type) ->
     ok.
 
 %% @private
-from_term(#realm{} = Realm) ->
-    Realm;
+from_term(#realm{rate_limit = RateLimit} = Realm) ->
+    Realm#realm{rate_limit = migrate_rate_limit(RateLimit)};
 from_term(Term) when
     is_tuple(Term), element(1, Term) == realm, tuple_size(Term) == 15
 ->
@@ -3345,6 +3481,30 @@ from_term({realm, Uri, Desc, Authmethods, PrivKeys, PubKeys, PassOpts}) ->
     };
 from_term(_) ->
     throw(badarg).
+
+%% @private
+%% Release 1.2 accepted any positive integer for a budget's numbers, and its
+%% bucket took rates up to 10^9 a second. Today's bucket refuses numbers past
+%% the validator's bounds, so they read at the bounds
+%% (`bondy_rate_limit_SUITE:budget_past_the_bounds_migrates_to_them`).
+migrate_rate_limit(undefined) ->
+    undefined;
+migrate_rate_limit(#{} = RateLimit) ->
+    maps:map(
+        fun(_Class, #{} = Block) -> maps:map(fun migrate_budget/2, Block) end,
+        RateLimit
+    ).
+
+%% @private
+migrate_budget(enabled, Enabled) ->
+    Enabled;
+migrate_budget(Kind, #{rate := Rate, capacity := Capacity}) when
+    Kind == per_caller; Kind == total
+->
+    #{
+        rate => min(Rate, ?MAX_BUDGET_RATE),
+        capacity => min(Capacity, ?MAX_BUDGET_CAPACITY)
+    }.
 
 %% @private
 badarg(Uri, prototype, not_found) ->

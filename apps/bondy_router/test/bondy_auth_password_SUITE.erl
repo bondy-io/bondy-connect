@@ -7,6 +7,7 @@
 -include_lib("common_test/include/ct.hrl").
 -include_lib("stdlib/include/assert.hrl").
 
+-include("bondy.hrl").
 -include("bondy_security.hrl").
 
 -define(U1, <<"user_1">>).
@@ -60,6 +61,10 @@ all() ->
 
         %% The AE fence refuses non-bearer methods too
         aae_fence_refuses_password_when_stale,
+        aae_fence_follows_the_listener,
+        aae_fence_is_switched_per_listener_at_runtime,
+        aae_fence_refuses_without_the_security_tables,
+        aae_fence_alarm_measures_the_refusal,
         aae_fence_alarm_follows_the_fence,
 
         oidc_is_not_an_authmethod,
@@ -423,7 +428,7 @@ aae_fence_refuses_password_when_stale(Config) ->
     ),
 
     ok = application:set_env(bondy_oplog, aae_enabled, true),
-    ok = application:set_env(bondy_oplog, aae_fence_on_isolation, refuse),
+    ok = application:set_env(bondy_router, auth_fence_on_isolation, refuse),
     try
         %% Clustering disabled: no peer to lag, so password auth still works
         %% with AAE on.
@@ -452,7 +457,7 @@ aae_fence_refuses_password_when_stale(Config) ->
         end
     after
         ok = application:set_env(bondy_cluster, enabled, true),
-        ok = application:set_env(bondy_oplog, aae_fence_on_isolation, refuse),
+        ok = application:set_env(bondy_router, auth_fence_on_isolation, refuse),
         ok = application:set_env(bondy_oplog, aae_enabled, false)
     end,
 
@@ -466,14 +471,273 @@ aae_fence_refuses_password_when_stale(Config) ->
 %% PASSWORD VERIFICATION
 %% =============================================================================
 
+%% The fence is set per listener (`listeners.<name>.auth_fence`). On this node
+%% `admin` serves the Admin API and states no value, so it exempts the master
+%% realm only; `admin_api_https` states `off`; `api_gateway_http` is fenced.
+%% With the security tables stale:
+%% - `bondy_auth:security_fence/2` admits the master realm on `admin`, and any
+%%   realm on `admin_api_https`, and refuses every other combination, an
+%%   unknown listener, a binary name and no listener included;
+%% - `bondy_auth:authenticate/4` follows it: a user of this suite's realm is
+%%   admitted on `admin_api_https` and refused on `admin`, on
+%%   `api_gateway_http` and with no listener;
+%% - a decoy on `admin_api_https` is not refused by the fence, and one on
+%%   `api_gateway_http` is, as a stored user is on each.
+%% Not covered: that the decoy's error on an unfenced listener equals a stored
+%% user's wrong-password error, and the transports that set the listener.
+aae_fence_follows_the_listener(Config) ->
+    RealmUri = ?config(realm_uri, Config),
+    IP = {127, 0, 0, 1},
+    ?assertMatch(
+        {ok, #{auth_fence := master_realm}},
+        bondy_listener_manager:listener(admin)
+    ),
+    ?assertMatch(
+        {ok, #{auth_fence := off}},
+        bondy_listener_manager:listener(admin_api_https)
+    ),
+    ?assertMatch(
+        {ok, #{auth_fence := on}},
+        bondy_listener_manager:listener(api_gateway_http)
+    ),
+    Auth = fun(Opts) ->
+        {ok, Ctxt} = bondy_auth:init(
+            bondy_session_id:new(), RealmUri, ?U1, [], IP, Opts
+        ),
+        bondy_auth:authenticate(?PASSWORD_AUTH, ?P1, undefined, Ctxt)
+    end,
+    Refused = {error, temporarily_unavailable},
+
+    ok = application:set_env(bondy_oplog, aae_enabled, true),
+    ok = application:set_env(bondy_router, auth_fence_on_isolation, refuse),
+    ok = bondy_ct:aae_mock_unreachable_peer(),
+    try
+        ok = bondy_ct:aae_reset_all_stale(),
+        ok = bondy_ct:aae_bump_isolated_all(),
+        ?assertEqual(Refused, bondy_auth:security_fence()),
+
+        Master = ?MASTER_REALM_URI,
+        lists:foreach(
+            fun({Listener, Uri, Expected}) ->
+                ?assertEqual(
+                    Expected,
+                    bondy_auth:security_fence(Listener, Uri),
+                    {Listener, Uri}
+                )
+            end,
+            [
+                {admin, Master, ok},
+                {admin, RealmUri, Refused},
+                {admin_api_https, Master, ok},
+                {admin_api_https, RealmUri, ok},
+                {api_gateway_http, Master, Refused},
+                {api_gateway_http, RealmUri, Refused},
+                {no_such_listener, Master, Refused},
+                {~"admin", Master, Refused},
+                {undefined, Master, Refused}
+            ]
+        ),
+
+        ?assertMatch({ok, _, _}, Auth(#{listener => admin_api_https})),
+        lists:foreach(
+            fun(Opts) -> ?assertEqual(Refused, Auth(Opts), Opts) end,
+            [#{listener => admin}, #{listener => api_gateway_http}, #{}]
+        ),
+
+        {ok, Realm} = bondy_realm:lookup(RealmUri),
+        Decoy = fun(Listener) ->
+            D0 = bondy_auth:decoy(
+                bondy_session_id:new(),
+                Realm,
+                ~"ghost",
+                undefined,
+                ?WAMP_CRA_AUTH,
+                IP,
+                #{listener => Listener}
+            ),
+            {true, _, D1} = bondy_auth:challenge(?WAMP_CRA_AUTH, #{}, D0),
+            bondy_auth:authenticate(?WAMP_CRA_AUTH, ~"bad", undefined, D1)
+        end,
+        ?assertEqual(Refused, Decoy(api_gateway_http)),
+        {error, Unfenced} = Decoy(admin_api_https),
+        ?assertNotEqual(temporarily_unavailable, Unfenced)
+    after
+        ok = bondy_ct:aae_unmock_unreachable_peer(),
+        ok = application:set_env(bondy_router, auth_fence_on_isolation, refuse),
+        ok = application:set_env(bondy_oplog, aae_enabled, false)
+    end.
+
+%% The listener setting is a gate in front of the node's policy, and it can be
+%% changed at runtime (`bondy_auth:set_listener_fence/2`). With the security
+%% tables stale and no peer connected:
+%% - turning the fence off on `api_gateway_http` admits there, and `wamp_tcp`
+%%   still refuses;
+%% - turning it on on `admin_api_https`, which is configured `off`, refuses
+%%   there;
+%% - `default` returns each listener to its configured setting;
+%% - a listener has no policy of its own: with the fence on it follows the
+%%   node's policy, so `proceed` on the node admits on every fenced listener.
+aae_fence_is_switched_per_listener_at_runtime(Config) ->
+    RealmUri = ?config(realm_uri, Config),
+    Refused = {error, temporarily_unavailable},
+    Fence = fun(Listener) -> bondy_auth:security_fence(Listener, RealmUri) end,
+    ?assertEqual(
+        {error, not_found},
+        bondy_auth:set_listener_fence(no_such_listener, off)
+    ),
+    ok = application:set_env(bondy_oplog, aae_enabled, true),
+    ok = bondy_ct:aae_mock_unreachable_peer(),
+    try
+        ok = bondy_ct:aae_reset_all_stale(),
+        ?assertEqual(
+            [Refused, Refused, ok],
+            [Fence(L) || L <- [api_gateway_http, wamp_tcp, admin_api_https]]
+        ),
+
+        ok = bondy_auth:set_listener_fence(api_gateway_http, off),
+        ok = bondy_auth:set_listener_fence(admin_api_https, on),
+        ?assertEqual({ok, off}, bondy_auth:listener_fence(api_gateway_http)),
+        ?assertEqual(
+            [ok, Refused, Refused],
+            [Fence(L) || L <- [api_gateway_http, wamp_tcp, admin_api_https]]
+        ),
+
+        ok = bondy_auth:set_listener_fence(api_gateway_http, default),
+        ok = bondy_auth:set_listener_fence(admin_api_https, default),
+        ?assertEqual({ok, on}, bondy_auth:listener_fence(api_gateway_http)),
+        ?assertEqual({ok, off}, bondy_auth:listener_fence(admin_api_https)),
+        ?assertEqual(
+            [Refused, Refused, ok],
+            [Fence(L) || L <- [api_gateway_http, wamp_tcp, admin_api_https]]
+        ),
+
+        ok = bondy_auth:set_fence_on_isolation(proceed),
+        ?assertEqual(
+            [ok, ok, ok],
+            [Fence(L) || L <- [api_gateway_http, wamp_tcp, admin_api_https]]
+        )
+    after
+        ok = application:unset_env(bondy_router, auth_fence_listeners),
+        ok = bondy_auth:set_fence_on_isolation(refuse),
+        ok = bondy_ct:aae_unmock_unreachable_peer(),
+        ok = application:set_env(bondy_oplog, aae_enabled, false)
+    end.
+
+%% While the catalogue has not provisioned the security tables the fence
+%% refuses under every policy and with clustering disabled: there is no view to
+%% read. The catalogue lookup is mocked to answer `undefined` for every table.
+aae_fence_refuses_without_the_security_tables(_Config) ->
+    Refused = {error, temporarily_unavailable},
+    ok = application:set_env(bondy_oplog, aae_enabled, true),
+    ok = meck:new(bondy_namespace_catalog, [passthrough, no_link]),
+    ok = meck:expect(bondy_namespace_catalog, table, fun(_) -> undefined end),
+    try
+        ?assertEqual({stale, []}, bondy_auth:fence_freshness()),
+        lists:foreach(
+            fun(Policy) ->
+                ok = bondy_auth:set_fence_on_isolation(Policy),
+                ?assertEqual(Refused, bondy_auth:security_fence(), Policy)
+            end,
+            [refuse, proceed, quorum]
+        ),
+        ok = application:set_env(bondy_cluster, enabled, false),
+        ?assertEqual(Refused, bondy_auth:security_fence())
+    after
+        ok = application:set_env(bondy_cluster, enabled, true),
+        ok = meck:unload(bondy_namespace_catalog),
+        ok = bondy_auth:set_fence_on_isolation(refuse),
+        ok = application:set_env(bondy_oplog, aae_enabled, false)
+    end.
+
+%% The alarm measures how long the fence has refused
+%% (`bondy_aae_reactor`), with a threshold of 200 ms here:
+%% - a first check that sees the fence refuse raises nothing, and a check
+%%   after the threshold raises;
+%% - once the fence admits, the alarm clears and the measure starts again, so
+%%   the next refusal is not raised at once;
+%% - a node whose every enabled listener has the fence off raises nothing,
+%%   and `bondy_auth:fenced_listeners_refuse/0` is `false` there;
+%% - under `quorum` without a majority the fence refuses on a fresh view, and
+%%   the alarm's `namespaces` detail is then empty.
+aae_fence_alarm_measures_the_refusal(_Config) ->
+    Check = fun() -> ok = bondy_aae_reactor:check_auth_fence() end,
+    Fresh = fun() ->
+        ok = application:set_env(bondy_cluster, enabled, false),
+        ok = bondy_ct:aae_bump_isolated_all(),
+        ok = application:set_env(bondy_cluster, enabled, true)
+    end,
+    ok = application:set_env(bondy_oplog, aae_enabled, true),
+    ok = application:set_env(bondy_router, auth_fence_alarm_ms, 200),
+    ok = bondy_ct:aae_mock_unreachable_peer(),
+    try
+        Fresh(),
+        Check(),
+        ?assertEqual(none, await_fence_alarm(cleared)),
+
+        ok = bondy_ct:aae_reset_all_stale(),
+        Check(),
+        timer:sleep(50),
+        ?assertEqual(none, fence_alarm()),
+        timer:sleep(200),
+        Check(),
+        ?assertMatch(
+            #{details := #{namespaces := [_ | _]}}, await_fence_alarm(raised)
+        ),
+
+        Fresh(),
+        Check(),
+        ?assertEqual(none, await_fence_alarm(cleared)),
+        ok = bondy_ct:aae_reset_all_stale(),
+        Check(),
+        timer:sleep(50),
+        ?assertEqual(none, fence_alarm()),
+
+        timer:sleep(200),
+        Enabled = [
+            N
+         || #{name := N, enabled := true} <- bondy_listener_manager:listeners()
+        ],
+        [ok = bondy_auth:set_listener_fence(N, off) || N <- Enabled],
+        ?assertEqual(false, bondy_auth:fenced_listeners_refuse()),
+        Check(),
+        ?assertEqual(none, await_fence_alarm(cleared)),
+        [ok = bondy_auth:set_listener_fence(N, default) || N <- Enabled],
+        ?assertEqual(true, bondy_auth:fenced_listeners_refuse()),
+
+        Fresh(),
+        ok = bondy_auth:set_fence_on_isolation(quorum),
+        ?assertEqual(ok, bondy_auth:fence_freshness()),
+        Check(),
+        timer:sleep(250),
+        Check(),
+        ?assertMatch(
+            #{details := #{namespaces := []}}, await_fence_alarm(raised)
+        )
+    after
+        ok = application:unset_env(bondy_router, auth_fence_listeners),
+        ok = bondy_auth:set_fence_on_isolation(refuse),
+        ok = bondy_ct:aae_unmock_unreachable_peer(),
+        ok = application:unset_env(bondy_router, auth_fence_alarm_ms),
+        ok = application:set_env(bondy_oplog, aae_enabled, false),
+        ok = bondy_aae_reactor:check_auth_fence()
+    end.
+
+%% The alarm follows the fence and its threshold: it is raised once the fence
+%% has refused for the threshold, cleared and held off by a threshold of `0`,
+%% raised again when the threshold returns, and cleared when the fence admits
+%% (here, with clustering disabled).
 aae_fence_alarm_follows_the_fence(_Config) ->
     ok = application:set_env(bondy_oplog, aae_enabled, true),
-    ok = application:set_env(bondy_oplog, aae_fence_on_isolation, refuse),
+    ok = application:set_env(bondy_router, auth_fence_on_isolation, refuse),
     ok = application:set_env(bondy_router, auth_fence_alarm_ms, 1),
     try
         ok = bondy_ct:aae_mock_unreachable_peer(),
         try
             ok = bondy_ct:aae_reset_all_stale(),
+            %% The first check records when the fence was seen to refuse; the
+            %% alarm is raised by a check at least the threshold later.
+            ok = bondy_aae_reactor:check_auth_fence(),
+            timer:sleep(5),
             ok = bondy_aae_reactor:check_auth_fence(),
             ?assertMatch(
                 #{details := #{namespaces := [_ | _], threshold_ms := 1}},

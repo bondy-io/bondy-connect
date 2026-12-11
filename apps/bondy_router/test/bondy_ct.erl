@@ -135,6 +135,11 @@
     ]},
     {partisan, [
         {exchange_tick_period, 60000},
+        %% A clustered node refuses to start without an authenticated peer
+        %% plane (`bondy_router_app:guard_peer_plane/0`), so every test node
+        %% holds this key.
+        {peer_auth_methods, [hmac_secret]},
+        {peer_auth_secret, ~"the peer key of every bondy_ct node"},
         {tls_server_options, [
             {cacertfile, "./etc/ssl/server/cacert.pem"},
             {keyfile, "./etc/ssl/server/key.pem"},
@@ -157,7 +162,6 @@
         {uri_strictness, loose}
     ]},
     {bondy_router, [
-        {json, [{float_format, [short]}]},
         %% Each name matches its option block further down, which is what makes
         %% the block reach it: a listener's options are read under its CURRENT
         %% name. The admin listener is `admin' -- the reserved name -- so
@@ -176,6 +180,9 @@
                 protocol => http,
                 port => 18084,
                 start_phase => early,
+                %% Explicit, so one listener of the test node has the fence
+                %% off for every realm (`bondy_auth:security_fence/2`).
+                auth_fence => false,
                 services => [admin_api, wamp_ws, admin, metrics]
             }},
             {api_gateway_http, #{

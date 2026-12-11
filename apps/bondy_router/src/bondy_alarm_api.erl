@@ -55,10 +55,15 @@ alarms is raised when the durable store is unavailable, so a subsystem that
 needed that store in order to report on it would have a hole exactly where it
 is most needed.
 
-The reply says which nodes answered and which did not. `alarms: []` with
-`silent: []` means the cluster is clean; `alarms: []` with `silent: ["n2"]`
-means n2 was not heard from and nothing is known about it. A caller that cannot
-tell those apart eventually pages on the wrong one.
+The reply says which nodes answered and which did not. Every page of
+`bondy.alarm.list` carries `nodes` beside its `values`:
+- `values: []` with `silent: []` means that the cluster is clean;
+- `values: []` with `silent: ["n2"]` means that n2 did not answer, and nothing
+  is known about it.
+
+A caller that cannot tell those apart eventually pages on the wrong one. Each
+page asks every node again, so a later page can name a different `silent` set
+than an earlier page.
 
 Three properties, each held by structure rather than by care, and each pinned
 in `bondy_alarm_cluster_SUITE` — which needs a second node, because on one node
@@ -148,19 +153,10 @@ readings.
 %% payload or the node-walk order changes this value, so a cursor from an
 %% older release is rejected as stale rather than paged wrongly.
 -define(HISTORY_FP, ~"bondy_alarm_history_v2").
--define(HISTORY_PAGE_DEFAULT, 100).
--define(HISTORY_PAGE_MAX, 1000).
 
 -export([handle_call/3]).
 
 -export([to_external/1]).
-
-%% The page-size bounds this procedure enforces. Exported so the MCP overlay
-%% can DECLARE them (`bondy_mcp_sre_overlay`) instead of restating them: a
-%% tool schema is prompt, and a `maximum` that has drifted from the clamp is a
-%% lie told to an agent that has no way to check it.
--export([history_page_default/0]).
--export([history_page_max/0]).
 
 %% The fan-out target, called on every member by `cluster_alarms/0`.
 -export([local_alarms/0]).
@@ -177,16 +173,6 @@ readings.
 %% API
 %% =============================================================================
 
--spec history_page_default() -> pos_integer().
-
-history_page_default() ->
-    ?HISTORY_PAGE_DEFAULT.
-
--spec history_page_max() -> pos_integer().
-
-history_page_max() ->
-    ?HISTORY_PAGE_MAX.
-
 -spec handle_call(
     Proc :: uri(), M :: bondy_wamp_message:call(), Ctxt :: bondy_context:t()
 ) ->
@@ -201,10 +187,24 @@ history_page_max() ->
 
 handle_call(?BONDY_ALARM_LIST, #call{} = M, Ctxt) ->
     [] = bondy_wamp_api_utils:admin_call_args(M, Ctxt, 0),
-    {reply, result(M, [cluster_alarms(call_deadline(M))])};
+    bondy_wamp_api_utils:keyset_reply(M, ?BONDY_ALARM_LIST, fun() ->
+        %% A node raises an alarm id at most once. Two ids can render to one
+        %% wire id (see the moduledoc), so `numbered/2` tells them apart. It
+        %% uses `raised_at`, which an update does not change.
+        #{~"alarms" := Alarms} = Envelope = cluster_alarms(call_deadline(M)),
+        {
+            bondy_pagination:numbered(fun(#{~"raised_at" := At}) -> At end, [
+                {{N, Id}, A}
+             || #{~"node" := N, ~"id" := Id} = A <- Alarms
+            ]),
+            maps:without([~"alarms"], Envelope)
+        }
+    end);
 handle_call(?BONDY_ALARM_GET, #call{} = M, Ctxt) ->
     [WireId] = bondy_wamp_api_utils:admin_call_args(M, Ctxt, 1),
-    %% The same envelope as `list`, filtered. An alarm id can be raised on
+    %% The fan-out that `list` pages, filtered to one id, in one reply with
+    %% `alarms` and `nodes`. A node raises an id at most once, so the cluster
+    %% size bounds the reply. An alarm id can be raised on
     %% several nodes at once, so `get` answers WHERE the condition holds, and a
     %% miss is an ordinary empty result rather than an error: with a non-empty
     %% `silent` set "no node reports it" is genuinely uncertain, and an error
@@ -213,43 +213,44 @@ handle_call(?BONDY_ALARM_GET, #call{} = M, Ctxt) ->
     {reply, result(M, [filtered(cluster_alarms(call_deadline(M)), WireId)])};
 handle_call(?BONDY_ALARM_HISTORY, #call{} = M, Ctxt) ->
     [] = bondy_wamp_api_utils:admin_call_args(M, Ctxt, 0),
-    Limit = history_limit(M),
     %% ONE deadline for the whole call, read once. Each PAGE takes its own
     %% `?FANOUT_TIMEOUT` under it, which is why the pager is handed the call's
     %% deadline rather than a page's: a progressive stream is many pages and
     %% only the caller's own deadline bounds the lot.
     Deadline = call_deadline(M),
-    Pager = fun(Cursor) -> history_page(Deadline, Limit, Cursor) end,
+    Pager = fun(Limit, Cursor) -> history_page(Deadline, Limit, Cursor) end,
     case bondy_wamp_api_utils:wants_progress(M) of
         true ->
             %% The caller asked for progressive results, so it gets the whole
             %% walk as a stream and never handles a cursor. Same pager, so the
             %% two modes cannot disagree about what the history IS.
-            case bondy_wamp_api_utils:stream_pages(M, Ctxt, Pager) of
+            Limit = bondy_wamp_api_utils:page_limit(
+                M,
+                bondy_wamp_api_utils:page_default(),
+                bondy_wamp_api_utils:page_max()
+            ),
+            Stream = fun(Cursor) -> Pager(Limit, Cursor) end,
+            case bondy_wamp_api_utils:stream_pages(M, Ctxt, Stream) of
                 ok -> ok;
-                {error, Reason} -> {reply, page_error(Reason, M)}
+                {error, Reason} -> {reply, stream_error(Reason, M)}
             end;
         false ->
-            case decode_history_cursor(M) of
-                {ok, Cursor} ->
-                    case Pager(Cursor) of
-                        {ok, Page} ->
-                            Ext = maps:merge(
-                                bondy_pagination:to_external(Page),
-                                bondy_wamp_api_utils:page_extras(Page)
-                            ),
-                            {reply, result(M, [Ext])};
-                        {error, Reason} ->
-                            {reply, page_error(Reason, M)}
-                    end;
-                {error, Reason} ->
-                    {reply, page_error(Reason, M)}
-            end
+            bondy_wamp_api_utils:page_reply(M, ?HISTORY_FP, Pager)
     end;
 handle_call(?BONDY_ALARM_CATALOGUE, #call{} = M, Ctxt) ->
     [] = bondy_wamp_api_utils:admin_call_args(M, Ctxt, 0),
-    Entries = [render_entry(E) || E <- bondy_alarm_catalogue:list()],
-    {reply, result(M, [#{~"entries" => Entries}])};
+    bondy_wamp_api_utils:keyset_reply(M, ?BONDY_ALARM_CATALOGUE, fun() ->
+        {
+            [
+                {Pattern, Entry}
+             || #{~"id_pattern" := Pattern} = Entry <- [
+                    render_entry(E)
+                 || E <- bondy_alarm_catalogue:list()
+                ]
+            ],
+            #{}
+        }
+    end);
 handle_call(_, #call{} = M, _) ->
     E = bondy_wamp_api_utils:no_such_procedure_error(M),
     {reply, E}.
@@ -397,11 +398,30 @@ wire_id(Id) ->
 history_page(Deadline, Limit, undefined) ->
     walk(history_nodes(), undefined, Limit, page_deadline(Deadline), []);
 history_page(Deadline, Limit, Cursor) ->
+    %% A cursor is wire input, and `?HISTORY_FP` is not a secret. So this
+    %% function refuses a payload that `cursor/3` does not mint.
     case bondy_pagination:payload(Cursor) of
-        #{nodes := Nodes0, after_seq := After0, unreached := Unreached} ->
-            {Nodes, After} = still_members(Nodes0, After0),
-            walk(Nodes, After, Limit, page_deadline(Deadline), Unreached);
-        _ ->
+        #{nodes := Nodes0, after_seq := After0, unreached := Unreached} = P when
+            map_size(P) == 3,
+            is_list(Nodes0),
+            is_list(Unreached),
+            (After0 == undefined orelse is_integer(After0))
+        ->
+            case
+                lists:all(fun erlang:is_atom/1, Nodes0) andalso
+                    lists:all(fun erlang:is_atom/1, Unreached)
+            of
+                true ->
+                    {Nodes, After} = still_members(Nodes0, After0),
+                    walk(
+                        Nodes, After, Limit, page_deadline(Deadline), Unreached
+                    );
+                false ->
+                    {error, malformed}
+            end;
+        #{} ->
+            {error, malformed};
+        Payload when not is_map(Payload) ->
             {error, malformed}
     end.
 
@@ -580,26 +600,6 @@ last_seq(Events) ->
     maps:get(~"seq", lists:last(Events)).
 
 %% @private
-history_limit(M) ->
-    bondy_wamp_api_utils:page_limit(
-        M, history_page_default(), history_page_max()
-    ).
-
-%% @private
-%% A cursor this procedure did not mint is refused rather than ignored: paging
-%% on from a position that means something else would silently skip or repeat
-%% transitions, and a caller cannot tell which happened.
-decode_history_cursor(M) ->
-    case bondy_wamp_api_utils:page_cursor(M) of
-        undefined ->
-            {ok, undefined};
-        Bin when is_binary(Bin) ->
-            bondy_pagination:decode_cursor(?HISTORY_FP, Bin);
-        _ ->
-            {error, malformed}
-    end.
-
-%% @private
 %% The caller asked for a bound and the walk reached it. `transient` and
 %% `wamp.error.timeout`, because retrying with a larger `_deadline` — or with
 %% `limit` low enough that a page fits inside the one they gave — is a
@@ -609,7 +609,7 @@ decode_history_cursor(M) ->
 %% deliberately does NOT get a clause: that one is a pager that never reports
 %% `has_more => false`, which is a defect in this module rather than anything
 %% the caller did, and it falls through to an internal error.
-page_error(stream_deadline_exceeded, M) ->
+stream_error(stream_deadline_exceeded, M) ->
     Error = bondy_connect_error:new(timeout, #{
         message => ~"The alarm history walk ran out of time.",
         description =>
@@ -622,23 +622,7 @@ page_error(stream_deadline_exceeded, M) ->
     bondy_wamp_error:to_wamp(
         Error, ?CALL, bondy_wamp_message:request_id(M), #{}
     );
-%% @private
-%% A bad cursor is the caller's, not the node's.
-page_error(Reason, M) when Reason == stale; Reason == malformed ->
-    Error = bondy_connect_error:new(invalid_argument, #{
-        message => ~"Invalid pagination cursor.",
-        description =>
-            <<
-                "The `cursor` argument is not a cursor this procedure minted, "
-                "or was minted by an incompatible release. Restart from the "
-                "first page by omitting it."
-            >>,
-        details => #{reason => Reason}
-    }),
-    bondy_wamp_error:to_wamp(
-        Error, ?CALL, bondy_wamp_message:request_id(M), #{}
-    );
-page_error(Reason, M) ->
+stream_error(Reason, M) ->
     bondy_wamp_api_utils:error(Reason, M).
 
 %% @private

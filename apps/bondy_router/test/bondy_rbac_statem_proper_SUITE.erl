@@ -49,7 +49,7 @@ explicit-groups normalization.
 }).
 
 -type grant_key() :: {user | group, binary() | all}.
--type resource() :: any | {binary(), binary()}.
+-type resource() :: {binary(), binary()}.
 
 %% =============================================================================
 %% CT CALLBACKS
@@ -115,7 +115,6 @@ gen_resource() ->
         {4, gen_exact_resource()},
         {4, gen_prefix_resource()},
         {2, gen_wildcard_resource()},
-        {1, exactly(any)},
         {1, exactly({<<>>, <<"prefix">>})}
     ]).
 
@@ -170,13 +169,9 @@ gen_test_uri(#model{granted_resources = Granted}) ->
     ],
     case ConcreteUris of
         [] ->
-            frequency([
-                {1, exactly(any)},
-                {6, BaseGen}
-            ]);
+            BaseGen;
         _ ->
             frequency([
-                {1, exactly(any)},
                 {3, BaseGen},
                 %% Reuse a granted URI directly (high chance of exact hit)
                 {3, elements(ConcreteUris)},
@@ -423,34 +418,32 @@ next_state(S, _Res, {call, _, sut_add_user, [_, {Username, Groups}]}) ->
     };
 next_state(S, _Res, {call, _, sut_grant, [_, RoleName, Resource, Permissions]}) ->
     RoleKey = model_role_key(RoleName, S),
-    NormResource = normalize_resource(Resource),
     ExistingRoleGrants = maps:get(RoleKey, S#model.grants, #{}),
-    ExistingPerms = maps:get(NormResource, ExistingRoleGrants, []),
+    ExistingPerms = maps:get(Resource, ExistingRoleGrants, []),
     NewPerms = lists:usort(ExistingPerms ++ Permissions),
-    NewRoleGrants = maps:put(NormResource, NewPerms, ExistingRoleGrants),
+    NewRoleGrants = maps:put(Resource, NewPerms, ExistingRoleGrants),
     S#model{
         grants = maps:put(RoleKey, NewRoleGrants, S#model.grants),
         granted_resources = lists:usort([
-            NormResource | S#model.granted_resources
+            Resource | S#model.granted_resources
         ])
     };
 next_state(
     S, _Res, {call, _, sut_revoke, [_, RoleName, Resource, Permissions]}
 ) ->
     RoleKey = model_role_key(RoleName, S),
-    NormResource = normalize_resource(Resource),
     case maps:find(RoleKey, S#model.grants) of
         {ok, RoleGrants} ->
-            case maps:find(NormResource, RoleGrants) of
+            case maps:find(Resource, RoleGrants) of
                 {ok, ExistingPerms} ->
                     NewPerms = ExistingPerms -- Permissions,
                     NewRoleGrants =
                         case NewPerms of
                             [] ->
-                                maps:remove(NormResource, RoleGrants);
+                                maps:remove(Resource, RoleGrants);
                             _ ->
                                 maps:put(
-                                    NormResource,
+                                    Resource,
                                     lists:usort(NewPerms),
                                     RoleGrants
                                 )
@@ -628,10 +621,6 @@ model_role_key(RoleName, #model{users = Users}) ->
         false -> {group, NR}
     end.
 
-%% @private
-normalize_resource(any) -> any;
-normalize_resource({Uri, Strategy}) -> {Uri, Strategy}.
-
 %% @doc Compute transitive closure of group membership.
 %% Returns all groups reachable from the given seed group names.
 model_resolve_groups(GroupNames, GroupsMap) ->
@@ -725,17 +714,8 @@ model_authorize(Permission, Resource, EffectiveGrants) ->
 
 %% @private
 %% Does a grant on GrantResource cover an authorization check for Resource?
-grant_resource_matches(any, any) ->
-    true;
-grant_resource_matches(_, any) ->
-    %% 'any' grants only match when authorize is called with 'any'
-    false;
-grant_resource_matches(any, _) ->
-    false;
 grant_resource_matches(Resource, {Uri, Strategy}) when is_binary(Resource) ->
-    bondy_wamp_uri:match(Resource, Uri, Strategy);
-grant_resource_matches(_, _) ->
-    false.
+    bondy_wamp_uri:match(Resource, Uri, Strategy).
 
 %% =============================================================================
 %% SUT WRAPPERS
@@ -807,12 +787,8 @@ grant_request_data(RoleName, Resource, Permissions) ->
         <<"permissions">> => Permissions,
         <<"roles">> => RolesVal
     },
-    case Resource of
-        any ->
-            Base#{<<"uri">> => any};
-        {Uri, Strategy} ->
-            Base#{<<"uri">> => Uri, <<"match">> => Strategy}
-    end.
+    {Uri, Strategy} = Resource,
+    Base#{<<"uri">> => Uri, <<"match">> => Strategy}.
 
 %% =============================================================================
 %% STATEFUL PROPERTY

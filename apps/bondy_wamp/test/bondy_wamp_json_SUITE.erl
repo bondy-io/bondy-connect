@@ -23,10 +23,14 @@ all() ->
         test_decode_head,
         test_decode_tail,
         test_encode_with_tail,
+        a_head_that_is_empty_or_starts_with_a_pair_is_refused,
         test_validate_opts,
         test_roundtrip,
         test_error_cases,
-        test_decode_invalid_json_is_badarg
+        test_decode_invalid_json_is_badarg,
+        bytes_are_a_nul_and_base64_string,
+        only_wamp_decoding_reads_the_binary_form,
+        the_head_of_a_partial_message_is_encoded_as_wamp
     ].
 
 init_per_suite(Config) ->
@@ -37,56 +41,44 @@ init_per_suite(Config) ->
 end_per_suite(_) ->
     ok.
 
+%% Floats are written as OTP `json` writes them, the shortest text that reads
+%% back as the same double, through `encode/1` (the path of the callers that
+%% are not WAMP), `encode/2` and `encode_with_tail/3`. The values include the
+%% three the fixed-point form with 16 decimals broke: `1.0e300` raised
+%% `badarg`, and `-1.5e-300` and the smallest denormal became `0.0`.
 test_float(_) ->
-    Default = [{float_format, [{decimals, 16}]}],
-    ?assertEqual(
-        bondy_wamp_json:encode(1.0),
-        bondy_wamp_json:encode(1.0, Default)
-    ),
-    ?assertEqual(
-        bondy_wamp_json:encode(1.01),
-        bondy_wamp_json:encode(1.01, Default)
-    ),
-    ?assertEqual(
-        bondy_wamp_json:encode(1.012),
-        bondy_wamp_json:encode(1.012, Default)
-    ),
-    ?assertEqual(
-        bondy_wamp_json:encode(1.0123),
-        bondy_wamp_json:encode(1.0123, Default)
-    ),
-    ?assertEqual(
-        bondy_wamp_json:encode(1.01234),
-        bondy_wamp_json:encode(1.01234, Default)
-    ),
-    ?assertEqual(<<"1.0000000000000000">>, bondy_wamp_json:encode(1.0)),
-    ?assertEqual(<<"1.0100000000000000">>, bondy_wamp_json:encode(1.01)),
-    ?assertEqual(<<"1.0120000000000000">>, bondy_wamp_json:encode(1.012)),
-    ?assertEqual(<<"1.0123000000000000">>, bondy_wamp_json:encode(1.0123)),
-    ?assertEqual(<<"1.0123400000000000">>, bondy_wamp_json:encode(1.01234)),
-
-    Opts = [{float_format, [compact, {decimals, 4}]}],
-    ?assertEqual(<<"1.0">>, bondy_wamp_json:encode(1.0, Opts)),
-    ?assertEqual(<<"1.01">>, bondy_wamp_json:encode(1.01, Opts)),
-    ?assertEqual(<<"1.012">>, bondy_wamp_json:encode(1.012, Opts)),
-    ?assertEqual(<<"1.0123">>, bondy_wamp_json:encode(1.0123, Opts)),
-    ?assertEqual(<<"1.0123">>, bondy_wamp_json:encode(1.01234, Opts)),
-
-    Opts1 = [{float_format, [{decimals, 4}]}],
-    ?assertEqual(<<"1.0000">>, bondy_wamp_json:encode(1.0, Opts1)),
-    ?assertEqual(<<"1.0100">>, bondy_wamp_json:encode(1.01, Opts1)),
-    ?assertEqual(<<"1.0120">>, bondy_wamp_json:encode(1.012, Opts1)),
-    ?assertEqual(<<"1.0123">>, bondy_wamp_json:encode(1.0123, Opts1)),
-    ?assertEqual(<<"1.0123">>, bondy_wamp_json:encode(1.01234, Opts1)),
-
-    Opts2 = [{float_format, [{scientific, 3}]}],
-    ?assertEqual(<<"1.000e+00">>, bondy_wamp_json:encode(1.0, Opts2)),
-    ?assertEqual(<<"1.010e+00">>, bondy_wamp_json:encode(1.01, Opts2)),
-    ?assertEqual(<<"1.012e+00">>, bondy_wamp_json:encode(1.012, Opts2)),
-    ?assertEqual(<<"1.012e+00">>, bondy_wamp_json:encode(1.0123, Opts2)),
-    ?assertEqual(<<"1.012e+00">>, bondy_wamp_json:encode(1.01234, Opts2)),
-
-    ?assertError(badarg, bondy_wamp_json:encode(1.0, [{float_format, [foo]}])).
+    Cases = [
+        {0.0, ~"0.0"},
+        {-0.0, ~"-0.0"},
+        {1.0, ~"1.0"},
+        {0.1, ~"0.1"},
+        {1.01234, ~"1.01234"},
+        {123456.789, ~"123456.789"},
+        {1.0e22, ~"1.0e22"},
+        {1.0e300, ~"1.0e300"},
+        {-1.5e-300, ~"-1.5e-300"},
+        {5.0e-324, ~"5.0e-324"}
+    ],
+    lists:foreach(
+        fun({F, Text}) ->
+            ?assertEqual(Text, iolist_to_binary(json:encode(F)), F),
+            ?assertEqual(Text, bondy_wamp_json:encode(F), F),
+            ?assertEqual(
+                Text, bondy_wamp_json:encode(F, [{wamp_binary, true}]), F
+            ),
+            ?assertEqual(
+                <<"[1,", Text/binary, ",[]]">>,
+                iolist_to_binary(
+                    bondy_wamp_json:encode_with_tail(
+                        [1, F], ~",[]]", [{wamp_binary, true}]
+                    )
+                ),
+                F
+            ),
+            ?assertEqual(F, bondy_wamp_json:decode(Text), F)
+        end,
+        Cases
+    ).
 
 test_datetime(_) ->
     DT1 = {{2025, 10, 20}, {14, 30, 45}},
@@ -267,7 +259,8 @@ test_decode_head(_) ->
     JSON5 = <<"[ 1 , 2 , [3] , {} ]">>,
     {Elements5, Tail5} = bondy_wamp_json:decode_head(JSON5, 2),
     ?assertEqual([1, 2], Elements5),
-    ?assertEqual(<<"[3] , {} ]">>, Tail5),
+    %% The empty ArgumentsKw is not kept; the Arguments keep their bytes.
+    ?assertEqual(<<"[3]]">>, Tail5),
 
     %% The rest must be a WAMP Arguments list and ArgumentsKw object
     ?assertError(badarg, bondy_wamp_json:decode_head(<<"[1,2,3,4,5]">>, 2)),
@@ -358,25 +351,19 @@ test_encode_with_tail(_) ->
     ),
     ?assertEqual(<<"[1,2,3]">>, Result5).
 
-test_validate_opts(_) ->
-    %% Valid float format options
-    ?assertEqual(
-        [{float_format, [{decimals, 10}]}],
-        bondy_wamp_json:validate_opts([{float_format, [{decimals, 10}]}])
+%% Both heads produced malformed JSON before the head was encoded element by
+%% element (`[,1]` and `{"a":1,"b":2,3]`); no caller sends either.
+a_head_that_is_empty_or_starts_with_a_pair_is_refused(_) ->
+    ?assertError(
+        function_clause,
+        bondy_wamp_json:encode_with_tail([], <<",1]">>, [])
     ),
-    ?assertEqual(
-        [{float_format, [{scientific, 5}]}],
-        bondy_wamp_json:validate_opts([{float_format, [{scientific, 5}]}])
-    ),
-    ?assertEqual(
-        [{float_format, [compact]}],
-        bondy_wamp_json:validate_opts([{float_format, [compact]}])
-    ),
-    ?assertEqual(
-        [{float_format, [short]}],
-        bondy_wamp_json:validate_opts([{float_format, [short]}])
-    ),
+    ?assertError(
+        {unsupported_type, {~"a", 1}},
+        bondy_wamp_json:encode_with_tail([{~"a", 1}, {~"b", 2}], <<"3]">>, [])
+    ).
 
+test_validate_opts(_) ->
     %% Valid check_duplicate_keys
     ?assertEqual(
         [{check_duplicate_keys, true}],
@@ -390,18 +377,25 @@ test_validate_opts(_) ->
     %% Invalid options should error
     ?assertError(
         badarg,
-        bondy_wamp_json:validate_opts([{float_format, [invalid]}])
-    ),
-    ?assertError(
-        badarg,
         bondy_wamp_json:validate_opts([{check_duplicate_keys, not_bool}])
     ),
 
-    %% Scientific with too many decimals should coerce to max
-    Result = bondy_wamp_json:validate_opts(
-        [{float_format, [{scientific, 300}]}]
-    ),
-    ?assertEqual([{float_format, [{scientific, 249}]}], Result).
+    %% `float_format` is no longer read. A configuration from an earlier
+    %% release that sets it fails, whatever the value, with an error that
+    %% names the option; `encode/2` raises the same.
+    lists:foreach(
+        fun(Format) ->
+            ?assertError(
+                {removed_option, float_format},
+                bondy_wamp_json:validate_opts([{float_format, Format}])
+            ),
+            ?assertError(
+                {removed_option, float_format},
+                bondy_wamp_json:encode(1.0, [{float_format, Format}])
+            )
+        end,
+        [[{decimals, 16}], [short], [compact, {decimals, 4}], [foo]]
+    ).
 
 test_roundtrip(_) ->
     ?assertEqual(1, bondy_wamp_json:decode(bondy_wamp_json:encode(1))),
@@ -451,7 +445,8 @@ test_roundtrip(_) ->
     %% Encode with tail roundtrip (without leading comma, from decode_head)
     {Head2, Tail2} = bondy_wamp_json:decode_head(<<"[10,20,[30],{}]">>, 2),
     Encoded2 = iolist_to_binary(bondy_wamp_json:encode_with_tail(Head2, Tail2)),
-    ?assertEqual([10, 20, [30], #{}], bondy_wamp_json:decode(Encoded2)).
+    %% The empty ArgumentsKw is not kept.
+    ?assertEqual([10, 20, [30]], bondy_wamp_json:decode(Encoded2)).
 
 test_error_cases(_) ->
     ?assertError(_, bondy_wamp_json:decode(<<"{invalid}">>)),
@@ -462,12 +457,7 @@ test_error_cases(_) ->
     ?assertError(_, bondy_wamp_json:decode_head(<<"{}">>, 1)),
     ?assertError(_, bondy_wamp_json:decode_head(<<"test">>, 1)),
     ?assertError(_, bondy_wamp_json:decode_head(<<"[1,2]">>, -1)),
-    ?assertError(_, bondy_wamp_json:decode_head(<<"[1,2]">>, 0)),
-
-    %% Invalid encode options
-    ?assertError(
-        badarg, bondy_wamp_json:encode(1.0, [{float_format, [invalid_opt]}])
-    ).
+    ?assertError(_, bondy_wamp_json:decode_head(<<"[1,2]">>, 0)).
 
 test_decode_invalid_json_is_badarg(_) ->
     Opts = [{decoders, #{null => undefined}}],
@@ -480,3 +470,103 @@ test_decode_invalid_json_is_badarg(_) ->
     ],
     ?assertError(badarg, bondy_wamp_json:decode_head(~"[48,1,{]", 2)),
     ok.
+
+%% Bytes that are not UTF-8 leave as the WAMP string for binary data and come
+%% back as the same bytes, as an element, a map value and a map key, and in
+%% the payload a partial decode keeps. A string that starts with NUL and is
+%% not Base64 stays a string.
+bytes_are_a_nul_and_base64_string(_) ->
+    Bytes = <<255, 254, 0>>,
+    Opts = bondy_wamp_json:decode_opts(),
+    Wamp = [{wamp_binary, true}],
+
+    ?assertEqual(~B(["\u0000//4A"]), bondy_wamp_json:encode([Bytes], Wamp)),
+    ?assertEqual(
+        ~B({"\u0000//4A":"\u0000//4A"}),
+        bondy_wamp_json:encode(#{Bytes => Bytes}, Wamp)
+    ),
+    ?assertEqual(
+        [Bytes, #{Bytes => Bytes}],
+        bondy_wamp_json:decode(
+            bondy_wamp_json:encode([Bytes, #{Bytes => Bytes}], Wamp), Opts
+        )
+    ),
+
+    %% Text that starts with NUL would be read as bytes, so it is sent as
+    %% bytes.
+    ?assertEqual(
+        ~B(["\u0000AEFC"]), bondy_wamp_json:encode([<<0, "AB">>], Wamp)
+    ),
+
+    {[36, 1, 2, #{}], Tail} = bondy_wamp_json:decode_head(
+        ~B([36,1,2,{},["\u0000//4A"],{"k":"\u0000//4A"}]), 4
+    ),
+    ?assertEqual(
+        [[Bytes], #{~"k" => Bytes}], bondy_wamp_json:decode_tail(Tail)
+    ),
+    ?assertEqual(
+        [Bytes, ~"a"],
+        bondy_wamp_json:decode_head(~B(["\u0000//4A","a"]), 2)
+    ),
+
+    lists:foreach(
+        fun(Text) ->
+            JSON = iolist_to_binary(json:encode([Text])),
+            ?assertEqual([Text], bondy_wamp_json:decode(JSON, Opts))
+        end,
+        [
+            <<0, "//4">>,
+            <<0, "//4A=">>,
+            <<0, "=//4">>,
+            <<0, "a b ">>,
+            <<0, "é"/utf8>>
+        ]
+    ).
+
+%% The module also serves JSON that is not a WAMP message: without the WAMP
+%% options a binary that is not UTF-8 is refused, and a string in the WAMP
+%% form is left as it is.
+only_wamp_decoding_reads_the_binary_form(_) ->
+    ?assertError({invalid_byte, 255}, bondy_wamp_json:encode([<<255>>])),
+    ?assertEqual(
+        [<<0, "//4A">>], bondy_wamp_json:decode(~B(["\u0000//4A"]))
+    ).
+
+%% The elements before an encoded payload are encoded as `encode/2` encodes
+%% them: bytes that are not UTF-8, `undefined`, a float and a key-value list
+%% read the same whether the payload was decoded or not.
+the_head_of_a_partial_message_is_encoded_as_wamp(_) ->
+    Details = #{
+        ~"bytes" => <<255, 254>>,
+        ~"text" => ~"a.b",
+        ~"nil" => undefined,
+        ~"float" => 1.5,
+        ~"kv" => [{~"k", 1}]
+    },
+    Payload = [[<<255, 254>>, ~"text"], #{~"k" => 1.5}],
+    lists:foreach(
+        fun(Opts) ->
+            Full = iolist_to_binary(
+                bondy_wamp_json:encode([36, 1, 2, Details | Payload], Opts)
+            ),
+            {[36, 1, 2, _] = Head, Tail} = bondy_wamp_json:decode_head(Full, 4),
+            ?assertEqual(
+                Full,
+                iolist_to_binary(
+                    bondy_wamp_json:encode_with_tail(
+                        [36, 1, 2, Details], Tail, Opts
+                    )
+                )
+            ),
+            ?assertEqual(
+                Full,
+                iolist_to_binary(
+                    bondy_wamp_json:encode_with_tail(Head, Tail, Opts)
+                )
+            )
+        end,
+        [
+            [{wamp_binary, true}],
+            [{wamp_binary, true}, {check_duplicate_keys, true}]
+        ]
+    ).

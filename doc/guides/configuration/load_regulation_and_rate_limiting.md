@@ -350,26 +350,45 @@ only where an operator configures one.
 Five classes apply token buckets at five points in a connection's life. Each
 class has a `rate` in tokens per second (the steady-state allowance) and a
 `capacity` (the burst a client may spend at once before being held to the
-rate).
+rate). Both are integers: `rate` from 1 to 1,000,000 and `capacity` from
+1 to 4,611,686,018, at every scope. Bondy refuses a value outside these
+ranges when it reads `bondy.conf` or when a realm is created or updated.
 
 | Class | Keyed by | Applied at | Node defaults | Client sees |
 |---|---|---|---|---|
 | `connection` | source IP | transport handler, before any per-connection work | 20/s, burst 100 | TCP: socket closed. WebSocket: HTTP `429` |
 | `handshake` | source IP | `HELLO`, after the load admission gate | 10/s, burst 50 | `ABORT` with `wamp.error.unavailable` |
-| `auth` | source IP | `AUTHENTICATE`, before credential verification; the OAuth2 endpoints (`/oauth/token`, `/oauth/revoke`, `/oauth/jwks`), before any credential check | 5/s, burst 20 | `ABORT` with `wamp.error.unavailable`; HTTP `429` with a `retry-after` header on the OAuth2 endpoints |
-| `http` | source IP | API Gateway, Admin API and MCP requests, before authentication, so refused requests count too | 100/s, burst 500 | HTTP `429` with a `retry-after` header |
+| `auth` | source IP | `AUTHENTICATE`, before credential verification; the OAuth2 endpoints (`/oauth/token`, `/oauth/revoke`, `/oauth/jwks`) and the OIDC endpoints (`/oidc/login`, the provider callback, `/oidc/logout`), before any credential check | 5/s, burst 20 | `ABORT` with `wamp.error.unavailable`; HTTP `429` with a `retry-after` header on the HTTP endpoints |
+| `http` | source IP | API Gateway, Admin API and MCP requests, and the credential verification endpoints (`/oauth/verify`, `/oidc/verify`), before authentication, so refused requests count too | 100/s, burst 500 | HTTP `429` with a `retry-after` header |
 | `message` | session | `CALL` / `PUBLISH` / `SUBSCRIBE` / `REGISTER` | 1000/s, burst 2000 | `ERROR` with `wamp.error.unavailable`, or a silent drop |
 
 The `auth` limit applies *before* verification, which is the point:
 verification is the expensive step a credential-stuffing run is trying to
 make you perform.
 
+The verification endpoints check credentials too, but they draw from `http`,
+not `auth`. A reverse proxy calls a verification endpoint once for every
+request it serves, so one page load can spend more than the `auth` burst. The
+endpoints also accept only signed tickets and tokens, which nobody can guess,
+so the `auth` budget protects nothing there. The OIDC callback is different:
+each call makes Bondy exchange a code with the identity provider, and a login
+needs only a few such calls, so it draws from `auth`.
+
+A CORS preflight (`OPTIONS`) draws from `http` on every route, the `auth`
+routes included. A preflight authenticates nothing, so it does not spend the
+budget that bounds authentication attempts.
+
 The `message` class sits on the per-message hot path, so its node-scope
 budget has its own opt-in flag, `security.rate_limit.message.enabled`, on top
 of the master switch. Its bucket chain — one bucket per scope configured for
-the class — is resolved once at session open and held in the connection's
-state, so the per-message cost is a field read plus an atomics operation per
-configured scope, never a configuration lookup. This applies on every
+the class — is built when the session opens and held in the connection's
+state, so the per-message cost is a clock read plus an atomics operation per
+configured scope. The session re-reads its `message` budgets at most every 5
+seconds, on its next message after that time, so a changed budget reaches a
+live session within about 5 seconds of the node applying it (see
+[Buckets and keyspace](#buckets-and-keyspace)); a session that sends nothing
+keeps its old chain until it does. A budget that did not change keeps its bucket and the
+tokens in it. This applies on every
 transport that carries a WAMP session: WebSocket, raw socket, SSE and
 long-poll alike. A throttled message that expects a reply gets a WAMP `ERROR`;
 an unacknowledged `PUBLISH` expects no reply, so it is dropped silently —
@@ -382,6 +401,8 @@ the credentials were valid. A pre-authentication signal that varied by cause
 would be an enumeration oracle.
 
 Denials increment `bondy_rate_limited_total`, labelled by class and scope.
+Bondy does not log them: under a flood, a log line per refused request would
+cost more than the refusal itself.
 
 ### Scopes: node, listener, realm
 
@@ -410,7 +431,16 @@ budget refuses.
 
 Each scope is enabled independently. The node scope has its master switch; a
 listener or realm class budget is in force simply by being configured,
-whether or not node-scope limiting is on.
+whether or not node-scope limiting is on. A listener or realm budget sets
+both its `rate` and its `capacity`: only the node scope has defaults. Bondy
+refuses to start with a listener class that sets one number or none, unless
+the class has `enabled = off`.
+
+At the node scope, the master switch enforces every class except `message`.
+A class with no settings of its own uses the node defaults in the table
+above. Configuring one class does not turn the others off, and only
+`message` has its own switch. To loosen a class, give it a larger `rate`
+and `capacity`.
 
 **The realm `total` is a per-node quota.** Buckets are node-local, so a realm
 `total` of N tokens per second bounds each node separately: a cluster of
@@ -426,8 +456,8 @@ tenant quota are distinguishable at a glance.
 > #### Checking is cheap — refusing is not {: .tip}
 >
 > Do not size budgets down out of concern for the cost of the checks
-> themselves. With nothing configured the per-message check is a single
-> field read; each configured scope adds one lock-free atomic operation per
+> themselves. With nothing configured the per-message check is a field read
+> and a clock read; each configured scope adds one lock-free atomic operation per
 > message, and the realm `total` one shared-table consult — all of it
 > orders of magnitude below the cost of routing the message, with no
 > measurable effect on message throughput or latency at any scope
@@ -446,6 +476,19 @@ addresses would mint a bucket per address and never release one. Bondy's
 keyed limiter creates a bucket on first use and a background sweep deletes
 buckets idle beyond a TTL, so the keyspace cannot grow without bound. The hot
 path stays a lockless table lookup plus an atomics check.
+
+A changed rate or capacity at the node or listener scope applies from a
+client's next request: that request draws from a new, full bucket made with
+the new limits, and the old bucket is swept when idle. A changed realm
+`rate_limit` property applies the same way, once the node has applied the
+change. Every API Gateway and MCP request names a realm,
+so a check that read the realm from storage would pay that read even with
+every limit off. Each node therefore reads a realm's budgets once, on the
+first check that names the realm, and forgets them when a change to the realm
+reaches the node, whether written on that node or replicated from another. A
+node records budgets only for a realm that exists, so a request that names
+another URI adds nothing to the node's memory. A session's `message` chain
+follows a change within about 5 seconds (see the `message` class above).
 
 Per-session message buckets have a definite owner and are freed at session
 teardown instead — except the realm `total`, which is shared by every session
@@ -472,7 +515,10 @@ connection, through two independent limits: a hard in-flight cap
 (`max_concurrency`, where `0` means unlimited) counting invocations currently
 being serviced, and an optional token bucket for the rate. Both live in the
 connection's `handler` configuration rather than `bondy.conf`, because they
-belong to the client, not the node.
+belong to the client, not the node. The bucket's `rate` is in invocations per
+second, like every rate limit in `bondy.conf` (default 5), and its `capacity`
+is the burst (default 20). The client refuses a bucket it cannot build when it
+is configured.
 
 When admission is denied the connection replies to the router with a
 backpressure `ERROR` instead of running the handler. The distinction matters:
@@ -483,8 +529,10 @@ governs how it *runs*.
 
 Every regulator described here fails open. If the load monitor is not running,
 the node reads as normal and admits. If the rate limiter's table is
-unavailable, requests are allowed. If a per-session bucket cannot be created,
-that session runs unthrottled and the node logs a warning.
+unavailable, requests are allowed. A rate limit that the token bucket cannot
+hold is a configuration error, not a regulator fault, and does not fail open:
+the check that uses it, or the session open, fails. `bondy.conf` and the realm
+API refuse such limits, so they reach a check only when set another way.
 
 This is a deliberate ordering of risks. A regulator that fails closed converts
 its own bug or startup race into a total outage — the node refuses everything

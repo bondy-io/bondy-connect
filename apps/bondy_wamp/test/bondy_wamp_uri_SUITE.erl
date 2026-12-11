@@ -229,21 +229,54 @@ do_match(_) ->
     ?assert(bondy_wamp_uri:match(<<"a.">>, <<"a">>, ?PREFIX_MATCH)),
     ?assert(bondy_wamp_uri:match(<<"a.b">>, <<"a">>, ?PREFIX_MATCH)),
 
-    %% Prefix matching is component-boundary-aware: the grant `com.app.order`
-    %% does not cover `com.app.orders_admin.x`.
-    ?assertEqual(
-        false,
+    %% WAMP "Prefix Matching": a URI matches when it has the pattern as a
+    %% prefix. The match does not stop at a URI component. These are the
+    %% examples of the specification for registrations and for subscriptions.
+    [
+        ?assertEqual(
+            {Uri, Expected},
+            {Uri, bondy_wamp_uri:match(Uri, Pattern, ?PREFIX_MATCH)}
+        )
+     || {Pattern, Uri, Expected} <- [
+            {~"com.myapp.myobject1", ~"com.myapp.myobject1.myprocedure1", true},
+            {~"com.myapp.myobject1", ~"com.myapp.myobject1-mysubobject1", true},
+            {
+                ~"com.myapp.myobject1",
+                ~"com.myapp.myobject1.mysubobject1.myprocedure1",
+                true
+            },
+            {~"com.myapp.myobject1", ~"com.myapp.myobject1", true},
+            {~"com.myapp.myobject1", ~"com.myapp.myobject2", false},
+            {~"com.myapp.myobject1", ~"com.myapp.myobject", false},
+            {
+                ~"com.myapp.topic.emergency",
+                ~"com.myapp.topic.emergency.11",
+                true
+            },
+            {
+                ~"com.myapp.topic.emergency",
+                ~"com.myapp.topic.emergency-low",
+                true
+            },
+            {
+                ~"com.myapp.topic.emergency",
+                ~"com.myapp.topic.emergency.category.severe",
+                true
+            },
+            {~"com.myapp.topic.emergency", ~"com.myapp.topic.emergency", true},
+            {~"com.myapp.topic.emergency", ~"com.myapp.topic.emerge", false}
+        ]
+    ],
+    ?assert(
         bondy_wamp_uri:match(
             <<"com.app.orders_admin.x">>, <<"com.app.order">>, ?PREFIX_MATCH
         )
     ),
-    ?assertEqual(
-        false,
+    ?assert(
         bondy_wamp_uri:match(
             <<"com.app.orders">>, <<"com.app.order">>, ?PREFIX_MATCH
         )
     ),
-    %% ... but genuine sub-URIs and the exact URI still match.
     ?assert(
         bondy_wamp_uri:match(
             <<"com.app.order.secret">>, <<"com.app.order">>, ?PREFIX_MATCH
@@ -259,8 +292,8 @@ do_match(_) ->
         bondy_wamp_uri:match(<<"com.app.orders_admin">>, <<>>, ?PREFIX_MATCH)
     ),
 
-    %% A trailing-dot pattern (the operator wrote the boundary explicitly) still
-    %% matches sub-URIs but not a byte-prefix sibling.
+    %% A pattern that ends with a dot matches the URIs below that component
+    %% only.
     ?assert(
         bondy_wamp_uri:match(<<"com.api.foo">>, <<"com.api.">>, ?PREFIX_MATCH)
     ),

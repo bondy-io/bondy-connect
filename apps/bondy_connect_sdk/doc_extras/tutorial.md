@@ -80,7 +80,7 @@ project, depend on it via `git_subdir` in `rebar.config`:
 {deps, [
     {bondy_connect_sdk,
         {git_subdir, "https://github.com/bondy-io/bondy-connect.git",
-            {tag, "1.2.1"}, "apps/bondy_connect_sdk"}}
+            {tag, "1.3.0"}, "apps/bondy_connect_sdk"}}
 ]}.
 ```
 
@@ -583,10 +583,26 @@ the `handler` spec — both a hard in-flight cap **and** a token-bucket rate lim
     realm     => <<"com.example.realm">>,
     handler   => #{
         max_concurrency => 50,            %% at most 50 invocations in flight (0 = unlimited)
-        rate            => #{capacity => 100}  %% bondy_regulator token-bucket spec
+        rate            => #{rate => 20, capacity => 100}  %% 20 a second, burst 100
     }
 }).
 ```
+
+The `rate` map has two keys:
+
+- `rate` — the sustained number of invocations admitted per **second**. It may
+  be fractional (`0.5` admits one every two seconds) and is at most
+  1,000,000. The default is 5.
+- `capacity` — the burst: how many invocations the bucket admits at once after
+  a quiet period. A positive integer; the default is 20.
+
+The unit is the same as every rate limit in Bondy's own configuration. Before
+this release `rate` was read per *millisecond*; multiply a value written then
+by 1000 to keep the same limit.
+
+`bondy_connect_client:connect/1` checks the map when the client is configured
+and returns `{error, {invalid_option, handler, rate, Value}}` for one the token
+bucket cannot hold, such as a zero rate or capacity.
 
 When an invocation cannot be admitted (cap reached or bucket empty), the caller
 receives `{error, #{uri := <<"wamp.error.unavailable">>}}` — the connection stays

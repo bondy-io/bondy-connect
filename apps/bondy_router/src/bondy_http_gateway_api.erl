@@ -46,10 +46,9 @@ handle_call(?BONDY_HTTP_GATEWAY_LOAD, #call{} = M, Ctxt) ->
     end;
 handle_call(?BONDY_HTTP_GATEWAY_LIST, #call{} = M, Ctxt) ->
     [] = bondy_wamp_api_utils:admin_call_args(M, Ctxt, 0),
-
-    Result = bondy_http_gateway:list(),
-    R = bondy_wamp_message:result(M#call.request_id, #{}, [Result]),
-    {reply, R};
+    bondy_wamp_api_utils:keyset_reply(M, ?BONDY_HTTP_GATEWAY_LIST, fun() ->
+        {[{maps:get(~"id", S), S} || S <- bondy_http_gateway:list()], #{}}
+    end);
 handle_call(?BONDY_HTTP_GATEWAY_STATUS, #call{} = M, Ctxt) ->
     [] = bondy_wamp_api_utils:admin_call_args(M, Ctxt, 0),
 

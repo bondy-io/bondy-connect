@@ -307,12 +307,7 @@ listener_transport_opts(Name, Ip) ->
     %% The per-listener `tls` block is where a certificate is declared; it must
     %% reach the socket options ranch binds with, not just the validation in
     %% `bondy_listener_config:assert_tls_keys/3`.
-    SocketOpts1 = with_tls_material(Name, SocketOpts0),
-    %% Inject sni_fun for TLS listeners to enable live cert rotation. This runs
-    %% AFTER the fold above so a rotating certificate still wins over the
-    %% static `tls` block.
-    SocketOpts = bondy_cert_manager:maybe_inject_sni_fun(Name, SocketOpts1),
-
+    SocketOpts = with_tls_material(Name, SocketOpts0),
     Opts#{
         %% the default, made explicit
         num_conns_sups => NumAcceptors,
@@ -476,10 +471,36 @@ setup_partisan_channels() ->
 setup_partisan() ->
     %% `bondy_cluster_app` read Partisan's configuration when it started, before
     %% this module edited Partisan's environment, so it is read again here.
+    ok = require_peer_certificates(),
     ok = partisan_config:init(),
 
     ok = bondy_config:set(aae_channel, ?BONDY_AAE_CHANNEL),
     ok = bondy_config:set(wamp_peer_channel, ?WAMP_RELAY_CHANNEL).
+
+%% @private
+%% A peer server that verifies certificates also requires one: a peer that
+%% presents no certificate is refused. The option is set here so that it does
+%% not depend on the default of `ssl`, and because
+%% `partisan_peer_auth:requires_tls_certificates/0` reads it. A value the
+%% operator set is kept. It is set only with `verify_peer`.
+%% The CT case `an_exposed_peer_listener_that_requires_certificates_starts`
+%% of `bondy_cluster_standalone_SUITE` covers a server that verifies and has
+%% no value for the option.
+require_peer_certificates() ->
+    Opts = application:get_env(partisan, tls_server_options, []),
+    Missing =
+        proplists:get_value(verify, Opts) =:= verify_peer andalso
+            not proplists:is_defined(fail_if_no_peer_cert, Opts),
+    case Missing of
+        true ->
+            application:set_env(
+                partisan,
+                tls_server_options,
+                [{fail_if_no_peer_cert, true} | Opts]
+            );
+        false ->
+            ok
+    end.
 
 %% @private
 setup_wamp() ->

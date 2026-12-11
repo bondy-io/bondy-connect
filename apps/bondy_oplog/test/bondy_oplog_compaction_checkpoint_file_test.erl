@@ -161,7 +161,12 @@ compaction_does_not_continue_past_an_unsynced_checkpoint_test() ->
         ),
         bondy_oplog_peer_state:sync(),
         Result = with_io_fault_lock(fun() ->
-            ok = meck:expect(bondy_mst_io, fsync_dir, fun(_) -> {error, eio} end),
+            ok = meck:expect(
+                bondy_mst_io, fsync_dir, fun compaction_fsync_fails/1
+            ),
+            %% A write while the fault is installed, as background work does.
+            bondy_oplog:append(Id, bondy_oplog_test_projection:cell_op(4)),
+            ok = bondy_oplog:await_apply(Id),
             try
                 bondy_oplog_test_helpers:compact_among(Id, [Id, Peer])
             catch
@@ -173,6 +178,16 @@ compaction_does_not_continue_past_an_unsynced_checkpoint_test() ->
         _ = bondy_oplog:stop_instance(Id),
         bondy_oplog_peer_state:forget_peer(Peer),
         rmrf(Tmp)
+    end.
+
+%% Fails the directory fsync only under the compaction. Every other write in
+%% the instance directory, such as an apply flushing the pack store, passes
+%% through: failing it too would stop the instance before the compaction runs.
+compaction_fsync_fails(Dir) ->
+    {current_stacktrace, Stack} = process_info(self(), current_stacktrace),
+    case [F || {bondy_oplog_instance, do_compact_sync = F, _, _} <- Stack] of
+        [] -> meck:passthrough([Dir]);
+        [_ | _] -> {error, eio}
     end.
 
 put_then_get_round_trip_test() ->

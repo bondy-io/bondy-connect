@@ -100,27 +100,21 @@ match(Uri, Uri, ?EXACT_MATCH) when
     is_binary(Uri) andalso byte_size(Uri) > 0
 ->
     true;
-match(_, <<>>, ?PREFIX_MATCH) ->
-    %% The any prefix matches everything
-    true;
 match(Uri, Pattern, ?PREFIX_MATCH) when
-    is_binary(Uri)
+    is_binary(Uri), is_binary(Pattern)
 ->
-    %% A prefix matches on a URI-component boundary, never on a raw byte
-    %% prefix: `com.app.order` does not cover `com.app.orders_admin.x`.
-    %% The match holds in one of three cases:
-    %% - `Uri` equals `Pattern`;
-    %% - `Uri` byte-starts with `Pattern` and `Pattern` ends with `.`;
-    %% - `Uri` byte-starts with `Pattern` and the next byte of `Uri` is `.`.
-    %% `bondy_wamp_uri_SUITE:do_match/1` checks the boundary cases.
+    %% WAMP "Prefix Matching": a URI matches when it has the pattern as a
+    %% prefix. The match does not stop at a URI component, as the examples of
+    %% the specification show: `com.myapp.myobject1` matches
+    %% `com.myapp.myobject1-mysubobject1`. The empty pattern matches every
+    %% URI. The registry matches a local `prefix` entry the same way
+    %% (`bondy_registry_ptrie`), and this function serves the registry's
+    %% remote entries and the RBAC grants, so the three agree
+    %% (`prop_bondy_wamp_uri:prop_prefix_match_is_a_string_prefix`).
     PS = byte_size(Pattern),
     case Uri of
-        Pattern ->
-            true;
-        <<Pattern:PS/binary, Next, _/binary>> ->
-            Next =:= $. orelse binary:last(Pattern) =:= $.;
-        _ ->
-            false
+        <<Pattern:PS/binary, _/binary>> -> true;
+        _ -> false
     end;
 match(Uri, Pattern, ?WILDCARD_MATCH) when
     is_binary(Uri) andalso byte_size(Uri) > 0

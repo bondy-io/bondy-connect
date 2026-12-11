@@ -144,6 +144,60 @@ pending_realm_spec_activates_with_its_realm_test(_) ->
     ?assertMatch(#{status := active}, status_of(Id)),
     ok = bondy_http_gateway:delete(Id).
 
+%% Loading a spec writes no group: `resource_owners` and `api_clients` are
+%% built in. Groups a create declares under those names stay as declared.
+a_gateway_spec_writes_no_groups_test(_) ->
+    Uri = unique_uri(~"plain"),
+    Declared = unique_uri(~"declared"),
+    _ = bondy_realm:create(#{uri => Uri, security_enabled => false}),
+    _ = bondy_realm:create(#{
+        uri => Declared,
+        security_enabled => false,
+        groups => [
+            #{name => ~"parent"},
+            #{name => ~"api_clients", groups => [~"parent"]}
+        ]
+    }),
+    Specs = [<<Uri/binary, ".spec">>, <<Declared/binary, ".spec">>],
+    _ = [
+        ok = bondy_http_gateway:load(spec(Id, R))
+     || {Id, R} <- lists:zip(Specs, [Uri, Declared])
+    ],
+    ?assertEqual([], stored_groups(Uri)),
+    ?assertMatch(
+        #{groups := [~"parent"]},
+        bondy_rbac_group:fetch(Declared, ~"api_clients")
+    ),
+    _ = [ok = bondy_http_gateway:delete(Id) || Id <- Specs].
+
+%% A spec loaded into a child realm whose prototype stores `api_clients` writes
+%% no copy in the child (1.2.1 wrote one that hid the prototype's group). The
+%% child's lookup answers `not_found` for a name its prototype stores, so only a
+%% read of the table shows a copy.
+a_gateway_spec_writes_no_copy_in_a_child_realm_test(_) ->
+    Child = unique_uri(~"load.child"),
+    {_, Child} = prototype_and_child(~"load", Child),
+    Id = <<Child/binary, ".spec">>,
+    ok = bondy_http_gateway:load(spec(Id, Child)),
+    ?assertEqual([], stored_groups(Child)),
+    ok = bondy_http_gateway:delete(Id).
+
+%% A spec stored before its child realm exists, then the child created under a
+%% prototype that stores `api_clients`: the create writes no copy in the child.
+%% The barrier makes the event manager, then the gateway, handle everything
+%% the create sent, so a writer on the local `[bondy, realm, created]` event
+%% would have run. A writer on the WAMP topic `bondy.realm.created`, published
+%% through `bondy_jobs`, is not drained by it.
+a_realm_created_under_a_spec_writes_no_copy_test(_) ->
+    Child = unique_uri(~"pending.child"),
+    Id = <<Child/binary, ".spec">>,
+    ok = store_raw(Id, spec(Id, Child)),
+    {_, Child} = prototype_and_child(~"pending", Child),
+    _ = gen_event:which_handlers(bondy_event_manager),
+    _ = sys:get_state(bondy_http_gateway),
+    ?assertEqual([], stored_groups(Child)),
+    ok = bondy_http_gateway:delete(Id).
+
 %% Deleting a realm takes its routes down: the gateway rebuilds on the
 %% `bondy.realm.deleted` event, and the spec is `pending_realm` again. The
 %% spec is `active` only once the rebuild its own store schedules has run, so
@@ -452,3 +506,36 @@ spec(Id, RealmUri) ->
             }
         }
     }.
+
+%% @private
+%% The cells stored for the two built-in group names in `Uri`.
+stored_groups(Uri) ->
+    Table = bondy_namespace_catalog:table(security_groups),
+    [
+        Name
+     || Name <- [~"resource_owners", ~"api_clients"],
+        bondy_db:read(Table, Uri, Name) =/= {error, not_found}
+    ].
+
+%% @private
+%% A URI no earlier run used: the store is durable across runs.
+unique_uri(Name) ->
+    N = integer_to_binary(erlang:unique_integer([positive])),
+    T = integer_to_binary(erlang:system_time(millisecond)),
+    <<"com.bondy.test.gateway_store.", Name/binary, ".", T/binary, ".",
+        N/binary>>.
+
+%% @private
+%% A prototype that stores `api_clients`, and `Child` created under it.
+prototype_and_child(Name, Child) ->
+    Proto = unique_uri(<<Name/binary, ".proto">>),
+    _ = bondy_realm:create(#{
+        uri => Proto,
+        is_prototype => true,
+        security_enabled => false,
+        groups => [#{name => ~"api_clients"}]
+    }),
+    _ = bondy_realm:create(#{
+        uri => Child, prototype_uri => Proto, security_enabled => false
+    }),
+    {Proto, Child}.

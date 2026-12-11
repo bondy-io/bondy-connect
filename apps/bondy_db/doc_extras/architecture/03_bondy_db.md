@@ -31,7 +31,7 @@ flowchart TB
 - The **projection** holds the materialised state, one cell per
   `(Bucket, Key)`.
 - The **CRDT module** of the table gives the cell its meaning.
-  [Chapter 05](05_crdt_model.md) covers the contract. The read path selects
+  [The CRDT model](05_crdt_model.md) covers the contract. The read path selects
   a cell kernel for the table (`bondy_oplog_cell_kernel`) and uses it to
   decode the cell and turn its state into a value.
 
@@ -233,35 +233,53 @@ stays fresh on a healthy cluster through the round heartbeat alone. The
 targets that a round stamps are the instance's `ae_targets`, set when the
 instance starts and extended when a table registers on the instance.
 
-A node that cannot reach a peer must not certify itself fresh. Otherwise a
-partitioned replica would authenticate against stale data. When clustering is
-enabled, the `db.oplog.aae.fence.on_isolation` setting decides whether a round may
-certify freshness:
-
-| Policy | A round certifies freshness when… |
-|---|---|
-| `refuse` (default) | the round reached a peer. A node with no reachable peer never certifies, so its fence closes. |
-| `proceed` | always: availability over consistency, for a single-node or trusted deployment. |
-| `quorum` | the node is connected to a strict majority of the expected membership. |
-
-When clustering is disabled, every round certifies, because there is no peer
-for the node to lag behind. The policy lives on the side that produces
-freshness (the sync session), so the read path stays one atomic read with no
-policy logic.
+A node that cannot reach a peer completes no round, so its stamps age and
+its fence closes. The storage layer records completed rounds with a peer and
+nothing else. It holds no isolation policy: a consumer that wants to admit
+an isolated node decides that where it reads the fence. The one exception is
+a node with clustering disabled. It has no peer to lag behind, so a tick
+with no peer stamps the targets
+(`bondy_oplog_sync_session:maybe_bump_ae_isolated/1`).
 
 ```mermaid
 flowchart LR
-    NS[namespaces in scope] --> SHARDS["primary shards of each NS<br/>(primary_shards_for/1)"]
+    IN["ensure_fresh(NSs, MaxLag)"] --> INF{"MaxLag = infinity?"}
+    INF -->|yes| OK
+    INF -->|no| NS[namespaces in scope]
+    NS --> SHARDS["primary shards of each NS<br/>(primary_shards_for/1)"]
     SHARDS --> READA["read ae_atomics"]
     READA --> CHECK["now - stamp ≤ MaxLag ?"]
     CHECK -->|all true| OK[ok]
     CHECK -->|some false| STALE["{stale, [NS, ...]}"]
 ```
 
-Bondy's authentication path applies the fence before any authentication
-method runs. When the `bondy_oplog` application has AAE enabled
-(`db.oplog.aae`), `bondy_auth` calls `bondy_db:ensure_fresh/2` on the user, user
-grant and group grant tables with the `auth_max_lag` bound:
+The predicate does not look at the projection. The stamp records when the
+shard last completed a sync round with its peers, which is what a security
+decision needs to know.
+
+### How Bondy Router uses the fence
+
+Bondy Router's authentication path, `bondy_auth:security_fence/2`, is the
+main consumer of the fence. It runs before any authentication method, in
+three steps:
+
+1. **The listener gate.** The listener that received the connection has an
+   `auth_fence` setting (`listeners.<name>.auth_fence`). With `off`, the
+   gate admits and the remaining steps do not run. A listener without a
+   value is fenced, except a listener that serves the Admin API: there the
+   gate admits an authentication into the master realm.
+2. **The freshness check.** When anti-entropy is enabled (`db.oplog.aae`),
+   `bondy_auth` calls `bondy_db:ensure_fresh/2` on the user, user grant and
+   group grant tables with the bound `db.oplog.aae.fence.max_lag`. With
+   anti-entropy off, or with clustering disabled, the check admits.
+3. **The isolation policy.** `db.oplog.aae.fence.on_isolation` turns the
+   result of the check into a decision:
+
+| Policy | The fence admits when… |
+|---|---|
+| `refuse` (default) | the security tables are fresh. |
+| `proceed` | the security tables are fresh, or the node is connected to no peer. |
+| `quorum` | the security tables are fresh and the node is connected to a strict majority of the expected membership, itself included. |
 
 ```mermaid
 sequenceDiagram
@@ -269,25 +287,42 @@ sequenceDiagram
     participant Auth as bondy_auth
     participant DB as bondy_db
 
-    Client->>Auth: authenticate(Method, ...)
-    Auth->>DB: ensure_fresh([users, user grants, group grants], auth_max_lag)
-    alt stale
-        DB-->>Auth: {stale, [...]}
+    Client->>Auth: authenticate(Method, ...) on Listener
+    alt auth_fence = off, or master_realm and the realm is the master realm
+        Auth->>Auth: admit
+    else anti-entropy off
+        Auth->>Auth: admit
+    else security tables not provisioned
+        Auth->>Auth: refuse
+    else fenced
+        Auth->>DB: ensure_fresh([users, user grants, group grants], max_lag)
+        DB-->>Auth: ok | {stale, [...]}
+        alt clustering disabled
+            Auth->>Auth: admit
+        else clustering enabled
+            Auth->>Auth: apply on_isolation policy
+        end
+    end
+    alt refused
         Auth-->>Client: {error, temporarily_unavailable}
-    else fresh
-        DB-->>Auth: ok
+    else admitted
         Auth->>Auth: run the method (reads users and grants)
         Auth-->>Client: result
     end
 ```
 
-A stale node refuses every authentication method with one reason,
-`temporarily_unavailable`. A WAMP client receives an ABORT that marks the
-condition as retryable, not as a bad credential.
+A refused authentication has one reason, `temporarily_unavailable`. A WAMP
+client receives an ABORT that marks the condition as retryable, not as a
+bad credential. The fence also refuses while the catalogue has not
+provisioned the security tables.
 
-The predicate does not look at the projection. The stamp records when the
-shard last completed a sync round with its peers, which is what a security
-decision needs to know.
+The policy is applied where the fence is read, not where freshness is
+produced. A change to the policy therefore takes effect on the next
+authentication, with no change to the storage layer. Bondy can read and
+change both the node policy and each listener's setting on a running node.
+Such a change is local to the node and does not survive a restart.
+`proofs/quint/specs/AuthFence.qnt` models the `refuse` and `proceed`
+policies. The `quorum` policy is not modelled.
 
 ## `read_batch/2`: fenced multi-cell reads
 
@@ -304,13 +339,26 @@ bondy_oplog_core:read_batch(
 ).
 ```
 
-It checks freshness only for the shards that the keys touch, reads each cell
-with the overlay bounded by the fence HLC, and refuses when the per-cell HLCs
-are further apart than `require_skew_below`. It returns
-`{ok, #{BatchKey => Result}, FenceHlc}` or `{error, _}`. The `consistency`
-option is `eventual` (the default), `causal` or `snapshot`. A namespace
-registered as `cp` refuses `eventual` batch reads. The authentication path
-does not use `read_batch/2`; it uses the fence described above.
+The `consistency` option selects which checks run:
+
+| `consistency` | Freshness check | Skew check |
+|---|---|---|
+| `eventual` (default) | none: `max_lag` is ignored | `require_skew_below`, when given |
+| `causal` | `max_lag`, on the shards that the keys touch | `require_skew_below`, when given |
+| `snapshot` | `max_lag`, on the shards that the keys touch | `require_skew_below`, or `max_lag div 2` when it is absent |
+
+The skew check refuses when the per-cell HLCs are further apart than the
+bound. `read_batch/2` reads the full state of each cell and does not use the
+cache. On a success it returns `{ok, #{BatchKey => Result}, Fence}`, where
+`Fence` is the `fence` option as given (default `infinity`). It returns
+`{error, {stale, [NS]}}` when a shard fails the freshness check. A namespace
+registered as `cp` refuses `eventual` batch reads with
+`{error, {consistency_class_violation, NS, cp, eventual}}`.
+
+The fence HLC bounds only the per-shard read overlay. `bondy_db` disables
+that overlay on every shard, so on a `bondy_db` table the `fence` option
+changes nothing. The authentication path does not use `read_batch/2`; it
+uses the fence described above.
 
 ## Change notification
 
@@ -325,7 +373,8 @@ changes, and to tell its own change from a peer's, subscribes:
 %%   {bondy_oplog_core_bootstrap_event, NS, Bucket}             a snapshot install
 ```
 
-The pattern is `all`, `{prefix, P}`, `{exact, K}` or `{match, Fun}`. `Op` is
+The pattern is `all`, `{prefix, P}` or `{exact, K}`. Any other pattern
+raises `{invalid_pattern, P}`. `Op` is
 the operation that the writer passed to `bondy_db`, and `Hlc` travels as its
 own field. The merge tag carries one extra field, `Old`: the cell's value
 before the merge (`undefined` when the cell did not exist), so a reactor can
@@ -336,7 +385,7 @@ compute what the peer's write changed.
   about peers can ignore this tag.
 - A **merge** event reports a change that originated on a *peer* and arrived
   through anti-entropy. The cell-apply engine publishes it when it applies a
-  remote event ([chapter 04](04_applier.md)).
+  remote event ([The applier](04_applier.md)).
 - A **bootstrap** event reports that a catalogue-snapshot install replaced
   the projection of a bucket wholesale. That install publishes no per-cell
   merge events, so a reactor that derives state from the table rebuilds it
@@ -353,7 +402,7 @@ folds the realm into the key, `Key` is the folded `<<Realm, 0, Key>>`;
 The typical consumer is a node-local reactor that turns a peer's change into
 a local effect: it closes sessions when a peer deletes a user or realm, or
 re-evaluates cached authorisation when a peer changes a grant.
-[Chapter 07](07_app_developers_tour.md#5-reacting-to-a-peers-change) works
+[Designing tables on bondy_db](07_designing_tables.md#keeping-security-decisions-correct-across-nodes) works
 through that example on the Bondy Router tables.
 
 ## Secondary indexes
@@ -405,7 +454,9 @@ lag:
   freshened within `Ms`. `Lag` is the lag in milliseconds, or `infinity`
   when the shard was never freshened or is flagged for rebuild.
 - `#{fallback => primary}` scans the primary cells instead and recomputes
-  the matching keys. It is slower and bounded by an internal cell cap.
+  the matching keys. It is slower. The scan reads at most
+  `db.index.primary_scan_limit` cells (default 1,000,000), and a scan that
+  reaches the limit is logged as possibly incomplete.
 
 **Index intents.** On a durable table, a batch that yields index operations
 stores them as an intent in the same primary write as its cells. An
@@ -491,9 +542,18 @@ write the same key reach different cells. Under `per_entity` and
 ### The topology manifest
 
 The keying configuration of a durable database decides where every cell
-lives on disk: the partition strategy, the shard count, the realm prefix
-depth and each table's shard key. If that configuration changes after data
-exists, reads miss. `bondy_db_manifest` defends against that. The first time
+lives on disk. If that configuration changes after data exists, reads miss.
+The frozen set holds:
+
+- the topology module and its instance strategy (one instance per table and
+  shard, or one per shard);
+- the partition strategy, the shard count and the realm prefix depth;
+- the shard-placement hash, its key encoding version, and a probe of the
+  hash's output, so an OTP release that changes the hash is caught;
+- the shard key (`aggregate_root`) of each table.
+
+Changing any of these on a database that holds data needs a re-key: export,
+wipe and import. `bondy_db_manifest` defends against that. The first time
 a durable database opens, it **freezes** the configuration to an on-disk
 manifest, and every later open reconciles the running configuration against
 it. The `db.main.on_topology_mismatch` setting decides what a mismatch does:
@@ -512,7 +572,7 @@ from a peer whose fingerprint differs from its own, with
 `{error, {topology_mismatch, Local, Peer}}`, so a node that keys its data
 differently is never taken for a divergent replica of the same data. The
 operator sync view compares applied frontiers, not MST roots
-([chapter 06](06_compaction_and_bootstrap.md#the-applied-frontier-the-convergence-oracle)),
+([Causal stability, compaction and bootstrap](06_compaction_and_bootstrap.md#the-applied-frontier-the-convergence-oracle)),
 and only when both fingerprints match.
 
 ```mermaid
@@ -531,7 +591,7 @@ The registry entry for each `(NS, Index, Shard)` carries:
 - `cache_adapter` and `cache_handle`, likewise;
 - `overlay`, which `bondy_db` sets to `disabled`;
 - `crdt_module`, `fold_module` and `causal_tier`, which select the cell
-  kernel ([chapter 05](05_crdt_model.md)). A `fold_module` label resolves to
+  kernel ([The CRDT model](05_crdt_model.md)). A `fold_module` label resolves to
   its native CRDT when no `crdt_module` is set;
 - `ae_atomics`, the freshness stamp that `ensure_fresh/2` reads;
 - `high_water_ref`, the highest HLC applied to the shard's projection;
@@ -586,7 +646,7 @@ work into the instance gen_server of each shard. `open_table/3` raises
 `oplog_instance_opts => #{wal_backend => mem}`, which removes disk I/O from
 the write path. A non-fused instance that asks for `mem` falls back to the
 disk WAL and logs a warning. Peers hold the data through anti-entropy, as for
-any ephemeral table. [Chapter 01](01_bondy_oplog.md) describes the mechanics;
+any ephemeral table. [bondy_oplog: the write side](01_bondy_oplog.md) describes the mechanics;
 the read and write API does not change.
 
 ## Things to keep in mind

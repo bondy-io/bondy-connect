@@ -21,13 +21,16 @@ start_link() ->
 
 init([]) ->
     SupFlags = #{
-        strategy => one_for_all,
+        %% The children share no state, so one restarts alone: a sampler
+        %% crash must not refill the limiter's buckets
+        %% (`bondy_regulator_SUITE:a_sampler_crash_keeps_the_rate_limits`).
+        strategy => one_for_one,
         intensity => 5,
         period => 10
     },
     ChildSpecs = [
         %% Node load monitor (run-queue sampler behind busy/0). No
-        %% dependency relationship with the rate limiting pair below.
+        %% dependency relationship with the rate limiter below.
         #{
             id => bondy_regulator_load,
             start => {bondy_regulator_load, start_link, []},
@@ -37,7 +40,7 @@ init([]) ->
             modules => [bondy_regulator_load]
         },
         %% Node memory monitor (usage-vs-limit sampler behind high/0). Same
-        %% standing as the load monitor: independent of the pair below.
+        %% standing as the load monitor: independent of the rate limiter below.
         #{
             id => bondy_regulator_memory,
             start => {bondy_regulator_memory, start_link, []},
@@ -46,16 +49,8 @@ init([]) ->
             type => worker,
             modules => [bondy_regulator_memory]
         },
-        #{
-            id => bondy_regulator_rate_limit,
-            start => {bondy_regulator_rate_limit, start_link, []},
-            restart => permanent,
-            shutdown => 5000,
-            type => worker,
-            modules => [bondy_regulator_rate_limit]
-        },
-        %% Keyed + GC'd layer over the buckets above (owns its registry ETS).
-        %% Started after the bucket store it depends on (one_for_all order).
+        %% Keyed, GC'd token buckets (`bondy_regulator_rate_limit`), in a table
+        %% borrowed from `bondy_connect_table_manager`.
         #{
             id => bondy_rate_limiter,
             start => {bondy_rate_limiter, start_link, []},

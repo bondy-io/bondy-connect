@@ -185,7 +185,7 @@ converges_after_clobber(CrdtMod) ->
 %% live round succeeds: the local add must be visible after it.
 keeps_local_add_when_the_trailing_round_fails() ->
     {Peer, Local, LocalEntry} = local_add_unseen_by_peer(),
-    {error, _} = failing_bootstrap(Local, Peer),
+    {ok, {bootstrapped_tail_failed, _}} = failing_bootstrap(Local, Peer),
     {ok, _} = bondy_oplog_sync_session:run(Local, Peer, #{}),
     ok = drain(Local),
     ?assertEqual([<<"a">>, <<"b">>, <<"c">>], aw_set_value(LocalEntry)),
@@ -215,7 +215,7 @@ replay_folds_add_before_its_remove() ->
 %% bring `a` back.
 rederive_over_install_keeps_peer_remove() ->
     {Peer, Local, LocalEntry} = peer_removes_local_add(),
-    {error, _} = failing_bootstrap(Local, Peer),
+    {ok, {bootstrapped_tail_failed, _}} = failing_bootstrap(Local, Peer),
     ?assertEqual([<<"c">>], aw_set_value(LocalEntry)),
     ok = rederive(Local),
     ?assertEqual([<<"c">>], aw_set_value(LocalEntry)),
@@ -234,7 +234,7 @@ completed_rebootstrap_keeps_peer_remove() ->
 
 claim_a_later_round_then_rederive_remove() ->
     {Peer, Local, LocalEntry} = peer_removes_local_add(),
-    {error, _} = failing_bootstrap(Local, Peer),
+    {ok, {bootstrapped_tail_failed, _}} = failing_bootstrap(Local, Peer),
     {ok, _} = bondy_oplog_sync_session:run(Local, Peer, #{}),
     ok = drain(Local),
     ?assertEqual([<<"c">>], aw_set_value(LocalEntry)),
@@ -245,7 +245,7 @@ claim_a_later_round_then_rederive_remove() ->
 
 claim_a_later_round_then_rederive_add() ->
     {Peer, Local, LocalEntry} = local_add_unseen_by_peer(),
-    {error, _} = failing_bootstrap(Local, Peer),
+    {ok, {bootstrapped_tail_failed, _}} = failing_bootstrap(Local, Peer),
     {ok, _} = bondy_oplog_sync_session:run(Local, Peer, #{}),
     ok = drain(Local),
     ok = rederive(Local),
@@ -256,7 +256,7 @@ claim_a_later_round_then_rederive_add() ->
 claim_b_install_covers_removed_dot() ->
     {Peer, Local, LocalEntry} = peer_removes_local_add(),
     LocalDot = local_dot(Local),
-    {error, _} = failing_bootstrap(Local, Peer),
+    {ok, {bootstrapped_tail_failed, _}} = failing_bootstrap(Local, Peer),
     ?assert(installed_context_covers(LocalEntry, LocalDot)),
     teardown(Peer),
     teardown(Local).
@@ -498,7 +498,7 @@ newer_local_cell_takes_the_peers() ->
     {Local, LocalEntry} = setup_instance(aw_set, bondy_oplog_crdt_aw_set),
     ok = apply_op(Peer, {add, <<"b">>}),
     ok = apply_op(Local, {add, <<"a">>}),
-    {error, _} = failing_bootstrap(Local, Peer),
+    {ok, {bootstrapped_tail_failed, _}} = failing_bootstrap(Local, Peer),
     ok = drain(Local),
     ?assertEqual([<<"a">>, <<"b">>], aw_set_value(LocalEntry)),
     teardown(Peer),
@@ -672,7 +672,7 @@ crash_before_finalize_keeps_no_stale_claim() ->
             aw_set, bondy_oplog_crdt_aw_set, durable_opts(Dir)
         ),
         ok = apply_op(Early, {add, <<"b">>}),
-        {error, _} = failing_bootstrap(Local, Early),
+        {ok, {bootstrapped_tail_failed, _}} = failing_bootstrap(Local, Early),
         EarlyOrigin = bondy_oplog_registry:origin(Early),
         ?assertEqual(1, maps:get(EarlyOrigin, frontier(Local), 0)),
         ok = apply_op(Late, {add, <<"c">>}),
@@ -868,7 +868,7 @@ installed_enable_stays_disabled() ->
     {Local, LocalEntry} = setup_instance(ew_flag, bondy_oplog_crdt_ew_flag),
     {Other, _} = setup_instance(ew_flag, bondy_oplog_crdt_ew_flag),
     ok = apply_op(Peer, enable),
-    {error, _} = failing_bootstrap(Local, Peer),
+    {ok, {bootstrapped_tail_failed, _}} = failing_bootstrap(Local, Peer),
     ok = drain(Local),
     ?assert(ew_flag_value(LocalEntry)),
     ok = apply_ctx_op(Local, disable),
@@ -1106,7 +1106,7 @@ install_holds_until_claims_cover_source() ->
     {Source, _} = setup_instance(aw_set, bondy_oplog_crdt_aw_set),
     {Local, LocalEntry} = setup_instance(aw_set, bondy_oplog_crdt_aw_set),
     ok = apply_op(Source, {add, <<"s">>}),
-    {error, _} = bootstrap_with(Local, Source, fun
+    {ok, {bootstrapped_tail_failed, _}} = bootstrap_with(Local, Source, fun
         (Src, {get_catalogue_snapshot_next, _}, Pass) when Src =:= Source ->
             ok = apply_op(Source, {add, <<"x">>}),
             Pass();
@@ -1271,7 +1271,7 @@ bootstrap_with(Local, Peer, Hook) ->
 %% `Id` holds the re-fold mark with no session left to clear it, so it refuses
 %% to serve until the re-bootstrap the scheduler dispatches has settled.
 rebootstraps(Id, Peer) ->
-    ?assert(bondy_oplog_instance:owes_install(Id)),
+    ?assert(bondy_oplog_registry:owes_install(Id)),
     ?assertEqual(
         {error, {refold_owed, Id}}, request(Id, get_catalogue_snapshot_init)
     ),
@@ -1374,7 +1374,7 @@ install_behind_truncation_is_refused(LocalOpts) ->
     ),
     ?assertEqual([<<"a">>], aw_set_value(LocalEntry)),
     ?assertEqual(1, maps:get(Origin, frontier(Local), 0)),
-    ?assertNot(bondy_oplog_instance:owes_install(Local)),
+    ?assertNot(bondy_oplog_registry:owes_install(Local)),
     teardown(Peer),
     teardown(Local).
 

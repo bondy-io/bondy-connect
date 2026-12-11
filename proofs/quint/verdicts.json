@@ -33,8 +33,8 @@
   },
   "AuthFence_Single": {
     "verdict": "holds",
-    "distinct": 91,
-    "depth": 8
+    "distinct": 21,
+    "depth": 7
   },
   "AuthFence_Refuse_CommitBumps": {
     "verdict": "violated",
@@ -43,8 +43,8 @@
   },
   "AuthFence_Proceed": {
     "verdict": "violated",
-    "cex_states": 7,
-    "reachable": 1232
+    "cex_states": 6,
+    "reachable": 1022
   },
   "SeqSeed_Shipped": {
     "verdict": "violated",
@@ -922,5 +922,67 @@
   "JoinInstall_Truncation_CompactRecorded_Stranded_3R": {
     "verdict": "violated",
     "cex_states": 9
+  },
+  "BootstrapDispatch_Shipped": {
+    "verdict": "violated",
+    "cex_states": 5,
+    "distinct": 54,
+    "note": "inv (requestKept) violated; live holds with --temporal live over 54 distinct states; live not vacuous: noFairRun (fairness implies false) violated"
+  },
+  "BootstrapDispatch_Fixed": {
+    "verdict": "holds, with live",
+    "distinct": 46,
+    "note": "live not vacuous: noFairRun (fairness implies false) violated"
+  },
+  "BootstrapDispatch_Shipped_NoProjection": {
+    "verdict": "violated, live",
+    "reachable": 16,
+    "note": "inv holds only because a pre_bootstrap instance never flags"
+  },
+  "BootstrapDispatch_Fixed_NoProjection": {
+    "verdict": "violated, live",
+    "reachable": 16,
+    "note": "inv holds only because a pre_bootstrap instance never flags"
+  },
+  "BootstrapDispatch_Fixed_NoProjection_RoundRobin": {
+    "verdict": "holds, with live",
+    "distinct": 40,
+    "note": "live not vacuous: noFairRun (fairness implies false) violated"
+  },
+  "BootstrapDispatch_Shipped_Live_NoProjection": {
+    "verdict": "violated",
+    "cex_states": 5,
+    "distinct": 17,
+    "note": "inv (requestKept) violated; live also violated over 52 distinct states: p1's no_snapshot drops the flag and a later round against p1 raises it again, forever"
+  },
+  "BootstrapDispatch_Fixed_Live_NoProjection": {
+    "verdict": "violated, live",
+    "distinct": 44,
+    "note": "inv holds; live violated by an 8-state lasso: the flag p1 raised is kept and every dispatch asks p1, while p2 could serve"
+  },
+  "BootstrapDispatch_FixedRotate_Live_NoProjection": {
+    "verdict": "holds, with live",
+    "distinct": 60,
+    "note": "live not vacuous: noFairRun (fairness implies false) violated"
+  },
+  "BootstrapDispatch_FixedRotate_Live_NoProjection3": {
+    "verdict": "holds, with live",
+    "distinct": 216,
+    "note": "live not vacuous: noFairRun (fairness implies false) violated"
+  },
+  "BootstrapDispatch_FixedRotate": {
+    "verdict": "holds, with live",
+    "distinct": 62,
+    "note": "live not vacuous: noFairRun (fairness implies false) violated"
+  },
+  "BootstrapDispatch_FixedRotate_NoProjection": {
+    "verdict": "holds, with live",
+    "distinct": 56,
+    "note": "live not vacuous: noFairRun (fairness implies false) violated"
+  },
+  "BootstrapDispatch_FixedRotate_RoundRobin_NoProjection3": {
+    "verdict": "holds, with live",
+    "distinct": 180,
+    "note": "live not vacuous: noFairRun (fairness implies false) violated; with RoundRobin also rotating after a refusal, live is violated over 64 distinct states"
   }
 }

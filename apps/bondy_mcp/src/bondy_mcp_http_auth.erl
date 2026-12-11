@@ -127,7 +127,12 @@ anonymous(RealmUri, SourceIP, Req) ->
     SessionId = bondy_session_id:new(),
     case
         bondy_auth:init(
-            SessionId, RealmUri, anonymous, [<<"anonymous">>], SourceIP
+            SessionId,
+            RealmUri,
+            anonymous,
+            [<<"anonymous">>],
+            SourceIP,
+            #{listener => maps:get(ref, Req)}
         )
     of
         {ok, Ctxt} ->
@@ -148,7 +153,8 @@ anonymous(RealmUri, SourceIP, Req) ->
 %% @private
 credential(RealmUri, UserId, Method, Credential, SourceIP, Req) ->
     SessionId = bondy_session_id:new(),
-    case bondy_auth:init(SessionId, RealmUri, UserId, all, SourceIP) of
+    Opts = #{listener => maps:get(ref, Req)},
+    case bondy_auth:init(SessionId, RealmUri, UserId, all, SourceIP, Opts) of
         {ok, Ctxt} ->
             case bondy_auth:authenticate(Method, Credential, #{}, Ctxt) of
                 {ok, _, Ctxt1} ->

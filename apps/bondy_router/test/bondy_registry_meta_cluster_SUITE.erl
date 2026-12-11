@@ -98,7 +98,7 @@ cluster_get_by_id_across_nodes(Config) ->
         erpc:call(Coordinator, ?MODULE, do_get, [?REALM, 999999999999999])
     ).
 
-%% `page_members/4` pairs each member session with the node holding it, and
+%% `page/4` with `{members, _}` pairs each member session with the node holding it, and
 %% that node is what `bondy.registration.callee.list` reports. The realm-wide
 %% form must span the cluster: `bondy_registry:match/3` would answer with the
 %% coordinator's OWN entries only under write-only RIB, silently omitting the
@@ -141,12 +141,10 @@ cluster_member_cursor_is_not_interchangeable(Config) ->
         Coordinator, ?MODULE, do_page_members, [?REALM, all, #{limit => 1}]
     ),
 
-    Cursor = bondy_pagination:encode_cursor(Next),
-
     ?assertEqual(
         {error, stale},
         erpc:call(Coordinator, ?MODULE, do_list, [
-            ?REALM, #{limit => 1, cursor => Cursor}
+            ?REALM, #{limit => 1, cursor => Next}
         ])
     ).
 
@@ -197,7 +195,7 @@ do_get(RealmUri, Id) ->
 
 %% Page {node, session_id} members from THIS (coordinator) node cluster-wide.
 do_page_members(RealmUri, Query, Opts) ->
-    bondy_registry_meta:page_members(registration, RealmUri, Query, Opts).
+    bondy_registry_meta:page(registration, RealmUri, {members, Query}, Opts).
 
 %% =============================================================================
 %% HELPERS
@@ -225,7 +223,7 @@ wait_until_complete(Coordinator, Expected, Deadline) ->
             end
     end.
 
-%% Drive the paginated list from the coordinator node, threading the wire cursor.
+%% Drive the paginated list from the coordinator node, threading the cursor.
 drain(Coordinator, Limit, Cursor, Acc) ->
     Opts =
         case Cursor of
@@ -244,7 +242,7 @@ drain(Coordinator, Limit, Cursor, Acc) ->
             drain(
                 Coordinator,
                 Limit,
-                bondy_pagination:encode_cursor(Next),
+                Next,
                 Acc1
             )
     end.
@@ -263,7 +261,7 @@ nodestring(Node) ->
     atom_to_binary(Node, utf8).
 
 %% @private
-%% Drains the FULL member walk, threading the wire cursor exactly as a client
+%% Drains the FULL member walk, threading the cursor exactly as a client
 %% would. Page size is deliberately smaller than one node's share so the drain
 %% crosses page boundaries as well as the node boundary.
 drain_members(Coordinator, Query, Limit, Cursor, Acc) ->
@@ -285,7 +283,7 @@ drain_members(Coordinator, Query, Limit, Cursor, Acc) ->
                 Coordinator,
                 Query,
                 Limit,
-                bondy_pagination:encode_cursor(Next),
+                Next,
                 Acc1
             )
     end.

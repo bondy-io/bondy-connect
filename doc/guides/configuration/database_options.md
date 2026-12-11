@@ -333,10 +333,23 @@ security tables (users and grants) may be stale. A refused authentication
 returns `{error, temporarily_unavailable}`, and a WAMP session is aborted with
 `wamp.error.unavailable`; the client can retry.
 
-The fence applies only when `db.oplog.aae` is `on`; with `off` it never refuses. A
-node with `cluster.enabled = off` is always certified fresh, so the fence
-does not refuse on it ([Clustering](clustering.md);
+The fence applies only when `db.oplog.aae` is `on`; with `off` it never refuses. It
+does not refuse on a node with `cluster.enabled = off`, which has no peer
+([Clustering](clustering.md);
 `bondy_auth_oauth2_SUITE`: `aae_fence_certifies_only_with_clustering_disabled`).
+
+The fence is switched per listener with `listeners.<name>.auth_fence = on | off`.
+`on` subjects every authentication on the listener to the node's policy, and
+`off` accepts every one without consulting it. A listener has no policy or
+bound of its own. Without a value a listener is fenced, except one whose
+services include `admin_api`: there an authentication into the master realm is
+not fenced, so an operator can reach a node whose fence is closed
+(`bondy_auth_password_SUITE`: `aae_fence_follows_the_listener`;
+`bondy_admin_listener_SUITE`:
+`token_endpoint_admits_an_operator_with_the_fence_closed`).
+`bondy.listener.auth_fence.get` and `.set` read and change one listener's
+setting at runtime (`bondy_auth_password_SUITE`:
+`aae_fence_is_switched_per_listener_at_runtime`; `bondy_listener_api_SUITE`).
 
 ### `db.oplog.aae.fence.max_lag` (`bondy_router.auth_max_lag`)
 
@@ -346,22 +359,32 @@ The fence refuses when any shard of the security tables has gone longer than
 this without a sync round that certified it. A local write does not certify
 a shard: it says nothing about changes made on other nodes.
 
-### `db.oplog.aae.fence.on_isolation` (`bondy_oplog.aae_fence_on_isolation`)
+### `db.oplog.aae.fence.on_isolation` (`bondy_router.auth_fence_on_isolation`)
 
 `refuse | proceed | quorum`, default `refuse`.
 
-Which sync activity certifies the security shards on a clustered node:
+A sync round with a peer certifies the security shards, and nothing else does
+on a clustered node. The policy says what the fence adds to that when it is
+read (`bondy_auth:security_fence/0`):
 
-- `refuse` certifies only after a sync round with a peer. A node starts
-  uncertified, so a member that has just restarted refuses until its first
-  round with a peer completes. A node that reaches no peer refuses for as
-  long as that lasts, however much it writes locally.
-- `proceed` also certifies on a tick with no reachable peer. A node cut off
-  from the cluster keeps authenticating against a view that may miss a
-  revocation made elsewhere.
-- `quorum` certifies only while this node is connected to a strict majority
-  of the cluster membership, itself included. A node that lists only itself
-  is never a majority.
+- `refuse` admits only while the shards are certified within the max lag. A
+  node starts uncertified, so a member that has just restarted refuses until
+  its first round with a peer completes. A node that reaches no peer refuses
+  for as long as that lasts, however much it writes locally.
+- `proceed` also admits while the node is connected to no peer. A node cut
+  off from the cluster keeps authenticating against a view that may miss a
+  revocation made elsewhere. When it reaches a peer again it refuses until
+  its first completed round.
+- `quorum` admits only while the shards are certified and this node is
+  connected to a strict majority of the cluster membership, itself included.
+
+The policy can be read and changed on a running node with
+`bondy.cluster.auth_fence.get` and `bondy.cluster.auth_fence.set`, or `GET`
+and `PUT /cluster/auth_fence` on the Admin API. The change applies to the
+node that answers and is not written to `bondy.conf`
+(`bondy_cluster_api_SUITE`; `bondy_admin_listener_SUITE`:
+`auth_fence_is_read_and_set_over_http`). `proofs/quint/specs/AuthFence.qnt`
+models `refuse` and `proceed`.
 
 `bondy_auth_oauth2_SUITE`: `aae_fence_isolation_policy`.
 
@@ -373,14 +396,16 @@ How long the fence may stay closed before the node raises the
 `bondy_auth_fence_closed` alarm ([Alarms](../router/alarms.md)). The alarm
 clears when the fence admits again. It is not raised until the node has been
 up for this long, because the fence is closed from boot until the first sync
-round. `bondy_auth_password_SUITE`: `aae_fence_alarm_follows_the_fence`.
+round. A node whose every listener has the fence off raises nothing.
+`bondy_auth_password_SUITE`: `aae_fence_alarm_follows_the_fence`,
+`aae_fence_alarm_measures_the_refusal`.
 
 A node that stays fenced because no peer is reachable — the first node back
 after a whole-cluster outage, or the only one left — authenticates again once
-a peer joins and a round completes. To authenticate before that, set
-`db.oplog.aae.fence.on_isolation` to `proceed` on that node, accepting that it may
-miss a revocation made on a node that is down, and set it back to `refuse`
-once a peer is back.
+a peer joins and a round completes. To authenticate before that, set the
+policy to `proceed` on that node with `bondy.cluster.auth_fence.set`,
+accepting that it may miss a revocation made on a node that is not stopped but
+cut off, and set it back to `refuse` once a peer is back.
 
 ## See also
 

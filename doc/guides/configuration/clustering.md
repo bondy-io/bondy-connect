@@ -120,16 +120,31 @@ after it has been emptied
 
 ## Restarting a member
 
-Keep `cluster.automatic_leave` off on a node that restarts with its data
-directory, such as a Kubernetes StatefulSet pod that keeps its
-PersistentVolumeClaim. With `on`, every graceful shutdown is a leave, so each
-routine restart returns a node that has left, still holding its data. That is
-the return the joining rule forbids
-(`JoinInstall_Truncation_CompactMembers_Leave_JoinAny` violates
-`noStrandedRecord`). Bondy does not check the rule; a return that breaks it
-can leave the node and the cluster refusing each other's snapshots with
-`source_behind_truncation`. Turn `automatic_leave` on only for a node you are
-decommissioning.
+A node started with `cluster.automatic_leave = on` leaves the cluster on every
+graceful shutdown. After the leave the other members reclaim history without
+it, so the data it keeps can strand the cluster's truncation record if it
+returns (`JoinInstall_Truncation_CompactMembers_Leave_JoinAny` violates
+`noStrandedRecord`). Before the leave the node writes the file `left_cluster`
+in `platform_data_dir`. A node that finds the file refuses to start while
+`cluster.enabled = on`, and logs:
+
+> Refusing to start: this node left the cluster, or stopped while leaving,
+> and still holds its data.
+
+To bring the node back, empty its `platform_data_dir` while another member is
+running, and start it: it installs a snapshot from that member. If every node
+refuses, the whole cluster stopped together. Delete `left_cluster` on the one
+node whose data to keep, start that node, then empty and start the others.
+Writes that reached only the emptied nodes are lost.
+
+The last member of a cluster leaves nobody, so it writes no file and restarts
+with its data. A node removed by another node's `bondy.cluster.leave` writes
+no file: it is not told of the removal. So keep `cluster.automatic_leave` off on
+a node that restarts with its data directory, such as a Kubernetes StatefulSet
+pod that keeps its PersistentVolumeClaim, and turn it on only for a node you
+are decommissioning
+(`bondy_cluster_standalone_SUITE`: `a_node_that_left_refuses_to_start_with_its_data`,
+`the_last_member_restarts_with_its_data`).
 
 Under the default `db.oplog.aae.fence.on_isolation = refuse`, a restarted member
 refuses new authentication until its first sync round with a peer (the

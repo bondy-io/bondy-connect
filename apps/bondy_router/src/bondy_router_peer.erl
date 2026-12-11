@@ -53,6 +53,7 @@ per-process Bondy and Logger metadata.
 -export([prepare_send/3]).
 -export([request/3]).
 -export([send/3]).
+-export([is_queued/1]).
 -export([send/4]).
 -export([set_process_metadata/1]).
 -export([set_process_metadata/2]).
@@ -118,6 +119,32 @@ It calls `send/3` with a an empty map for Options.
 
 send(RealmUri, Ref, M) ->
     send(RealmUri, Ref, M, #{}).
+
+-doc """
+Returns `true` if a message to the local peer `Ref` goes to the output queue of
+an HTTP transport (long-poll, Server-Sent Events), and `false` if it goes to
+the mailbox of the peer's process.
+
+A queue orders the messages of every sender. A mailbox orders only the messages
+of one sender, so the broker and the dealer do not send a SUBSCRIBED or a
+REGISTERED to a mailbox: they return it to the peer's process as the reply to
+its request.
+""".
+-spec is_queued(Ref :: bondy_ref:t()) -> boolean().
+
+is_queued(Ref) ->
+    case bondy_ref:session_id(Ref) of
+        undefined ->
+            false;
+        SessionId ->
+            try
+                bondy_session:transport_id(SessionId) =/= undefined
+            catch
+                error:badarg ->
+                    %% The session is gone.
+                    false
+            end
+    end.
 
 -doc """
 Sends a message to a local WAMP peer.
@@ -527,28 +554,23 @@ relay_message(RealmUri, Node, To, Msg, Opts) ->
     bondy_relay:forward(Node, RelayMsg, RelayOpts).
 
 %% @private
+%% A message to an HTTP transport goes to its queue, also when the sender is
+%% the transport's own session process. That process and every other sender
+%% then write to one ordered queue: a SUBSCRIBED the session sends itself
+%% cannot fall behind an EVENT a publisher queues after it
+%% (`bondy_http_longpoll_SUITE:subscribed_precedes_the_first_event`).
 do_send(To, M, #{realm_uri := RealmUri} = Opts) ->
-    Pid = bondy_ref:pid(To),
-
-    case Pid =:= self() of
+    case maybe_enqueue(bondy_ref:session_id(To), M, Opts) of
         true ->
-            Pid ! request(Pid, RealmUri, M),
             ok;
         false ->
-            SessionKey = bondy_ref:session_id(To),
-
-            case maybe_enqueue(SessionKey, M, Opts) of
-                true ->
-                    ok;
-                false ->
-                    %% No liveness check — `!` to a dead local pid is a
-                    %% silent no-op and `bondy_dealer:flush/2' reaps any
-                    %% in-flight promises on session death, so callers
-                    %% fast-fail via the reaper rather than a per-send
-                    %% probe.
-                    Pid ! request(self(), RealmUri, M),
-                    ok
-            end
+            %% No liveness check — `!` to a dead local pid is a
+            %% silent no-op and `bondy_dealer:flush/2' reaps any
+            %% in-flight promises on session death, so callers
+            %% fast-fail via the reaper rather than a per-send
+            %% probe.
+            bondy_ref:pid(To) ! request(self(), RealmUri, M),
+            ok
     end.
 
 %% @private

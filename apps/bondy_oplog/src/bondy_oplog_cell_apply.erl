@@ -141,9 +141,9 @@ counter, and its secondary index descriptors, as returned by `sec_idx/1`.
 %% frame (projection or in-batch shadow), fold the event through the kernel,
 %% write the new frame via `put_batch/2`. Returns the per-origin seqs this call
 %% materialised, `#{Origin => [Seq]}`, for `apply_cell_batch_mux/3` to merge
-%% into the frontier once per batch. An event whose kernel apply raises is
-%% skipped (`compute_one_cell/13`) and still counts as materialised; a failed
-%% `put_batch/2` counts as nothing, the cells re-applying on the next replay.
+%% into the frontier once per batch. A raising kernel apply stops the applier
+%% (`compute_one_cell/13`); a failed `put_batch/2` counts as nothing, the
+%% cells re-applying on the next replay.
 apply_cell_batch(undefined, _Id, _Events) ->
     #{};
 apply_cell_batch(_Ctx, _Id, []) ->
@@ -206,8 +206,7 @@ apply_cell_batch(Ctx, Id, Events) ->
 
     case map_size(LocalWrites) of
         0 ->
-            %% No cell produced a frame: the batch held no cell events, or
-            %% every kernel apply raised.
+            %% No cell produced a frame: the batch held no cell events.
             origin_seqs(Events, fun event_cell_key/1);
         _ ->
             PutT0 = erlang:monotonic_time(microsecond),
@@ -868,7 +867,8 @@ secondary_saturation_drop(NS, IName, SecShard, Entry, NumOps) ->
 %% collect-then-batch shape as `apply_cell_batch/3`, with a per-key shadow for
 %% in-batch read-your-own-writes, and index dispatch under the back-pressure
 %% cap. Returns `{CellsApplied, Materialised}`; `apply_cell_pairs_mux/5` makes
-%% the frontier claim once per batch. A raising apply counts as materialised.
+%% the frontier claim once per batch. A raising apply stops the replay, as it
+%% does in `compute_one_cell/13`; no event is skipped.
 apply_cell_pairs(Ctx, Id, Pairs, LocalOrigin) ->
     #{adapter := Adapter, handle := Handle, kernel := Kernel} = Ctx,
     CrdtOpts = maps:get(crdt_opts, Ctx, #{}),

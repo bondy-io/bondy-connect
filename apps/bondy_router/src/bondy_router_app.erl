@@ -115,15 +115,16 @@ start(_Type, Args) ->
 start_substrate_and_services() ->
     {ok, _} = application:ensure_all_started(tuplespace, permanent),
 
-    %% Partisan was configured by bondy_config:init/1 above. A standalone node
-    %% never starts it, so it opens no cluster port
+    %% The gate runs before Partisan starts, so a node that it refuses never
+    %% opens the peer listener. `bondy_config:init/1` configured Partisan, so
+    %% the listen addresses are already known.
+    ok = guard_peer_plane(),
+
+    ok = guard_left_data(),
+
+    %% A standalone node never starts Partisan, so it opens no cluster port
     %% (bondy_cluster_standalone_SUITE).
     ok = maybe_start_partisan(bondy_cluster:enabled()),
-
-    %% Refuse to boot an auto-clustering node whose peer plane is insecure
-    %% (plaintext or `verify_none`) unless the operator acknowledged it via
-    %% `cluster.tls.allow_insecure`. Runs before the substrate/listeners start.
-    ok = guard_peer_plane(),
 
     %% When oplog anti-entropy is enabled, wire the sync
     %% scheduler to Partisan BEFORE the substrate starts, so it reads the
@@ -151,6 +152,9 @@ start_substrate_and_services() ->
     %% decode. In a release the start.script loads all apps first. Falsifier:
     %% `bondy_bridge_relay_rpc_SUITE:boot_loads_every_app_module'.
     ok = ensure_app_modules_loaded(),
+
+    %% Before the supervisor, whose children can open sessions on a realm.
+    ok = bondy_rate_limit:init(),
 
     case bondy_router_sup:start_link() of
         {ok, Pid} ->
@@ -222,7 +226,7 @@ stop(_State) ->
     %% period. Nothing is left to drain by the time this runs, so releasing
     %% their sockets — and, for the internal admin listener, unlinking its
     %% socket file — is the last thing to do rather than the first.
-    ok = bondy_listener_manager:stop(early),
+    ok = bondy_listener_manager:stop_probes(),
     ?LOG_NOTICE(#{description => "Shutdown finished"}),
     ok.
 
@@ -262,115 +266,85 @@ setup_commons() ->
     ok.
 
 %% @private
-%% Peer-plane safety gate. Reads the effective Partisan config and the
-%% `cluster.tls.allow_insecure` acknowledgement, then acts on the verdict:
-%% `refuse` aborts startup (fail-closed), `warn` logs prominently and continues.
-%% The gate only engages when auto-clustering is configured
-%% (`cluster.enabled` and `cluster.peer_discovery.enabled`), so standalone,
-%% dev and test nodes are untouched.
+%% Peer-plane safety gate. Refuses to start a clustered node whose peer
+%% listener admits a peer that has not authenticated, whatever address the
+%% listener binds. The peer listener runs code for any peer it admits: it
+%% decodes each frame and delivers it to a local process.
+%%
+%% `partisan_peer_auth:authenticates_peers/0` is the definition of an
+%% authenticated peer plane: peer authentication is required, or TLS verifies
+%% a certificate in both roles. It reads the configuration of this node only.
+%% It does not check that the trusted certificate authority is private.
+%%
+%% A standalone node starts no listener and is never gated.
 guard_peer_plane() ->
     Input = #{
-        clustering => auto_clustering_enabled(),
-        tls => partisan_tls_enabled(),
-        server_verify => partisan_verify(tls_server_options),
-        client_verify => partisan_verify(tls_client_options),
-        allow_insecure =>
-            bondy_config:get([cluster, tls, allow_insecure], false)
+        clustered => bondy_cluster:enabled(),
+        authenticated => partisan_peer_auth:authenticates_peers()
     },
     case peer_plane_gate(Input) of
         ok ->
             ok;
-        {warn, Reason} ->
-            ?LOG_WARNING(#{
-                description =>
-                    "The cluster peer plane (Partisan) is insecure. An on-path "
-                    "attacker can read or modify replicated credentials and "
-                    "realm signing keys, and a rogue peer can inject security "
-                    "state. Enable cluster.tls with verify_peer and a private "
-                    "cluster CA. Proceeding because cluster.tls.allow_insecure "
-                    "is on.",
-                reason => Reason,
-                peer_ip => partisan_peer_ip()
-            }),
-            ok;
-        {refuse, Reason} ->
+        refuse ->
             ?LOG_ERROR(#{
                 description =>
-                    "Refusing to start: this node is configured to cluster "
-                    "(cluster.peer_discovery.enabled) but its Partisan peer "
-                    "plane is insecure. Configure cluster.tls.enabled = on with "
+                    "Refusing to start: clustering is on and the cluster "
+                    "peer listener admits peers that have not authenticated. "
+                    "Anyone who can reach the peer port could run commands "
+                    "on this node. Set cluster.peer_auth.methods "
+                    "and the key of the method on every node; or set "
+                    "cluster.tls.enabled = on with "
                     "cluster.tls.{server,client}.verify = verify_peer and a "
-                    "private cluster CA, or set cluster.tls.allow_insecure = on "
-                    "to override (NOT recommended off a trusted network).",
-                reason => Reason,
-                peer_ip => partisan_peer_ip()
+                    "private cluster CA; or set cluster.enabled = off for a "
+                    "node that runs alone.",
+                listen_addrs => partisan_config:listen_addrs(),
+                peer_auth_methods => partisan_peer_auth:methods()
             }),
-            error({insecure_cluster_peer_plane, Reason})
+            error({insecure_cluster_peer_plane, unauthenticated_peers})
     end.
 
 %% @private
-%% Pure verdict for the peer-plane gate. `clustering` is whether auto-clustering
-%% is configured; `tls` whether Partisan TLS is on; `server_verify`/
-%% `client_verify` the per-side verify mode; `allow_insecure` the operator
-%% acknowledgement. Non-clustering nodes are never gated.
--spec peer_plane_gate(map()) ->
-    ok
-    | {warn, tls_disabled | verify_none}
-    | {refuse, tls_disabled | verify_none}.
-
-peer_plane_gate(#{clustering := false}) ->
-    ok;
-peer_plane_gate(#{clustering := true} = Input) ->
-    #{
-        tls := Tls,
-        server_verify := SV,
-        client_verify := CV,
-        allow_insecure := Allow
-    } = Input,
-    case insecure_reason(Tls, SV, CV) of
-        none ->
+%% The left marker means this node left the cluster and kept its data (see
+%% `maybe_leave/0`). A standalone node never joins, so it may use the data; the
+%% marker stays and refuses the start once clustering is on again.
+guard_left_data() ->
+    Path = left_marker_path(),
+    case bondy_cluster:enabled() andalso filelib:is_regular(Path) of
+        false ->
             ok;
-        Reason when Allow == true ->
-            {warn, Reason};
-        Reason ->
-            {refuse, Reason}
+        true ->
+            ?LOG_ERROR(#{
+                description =>
+                    "Refusing to start: this node left the cluster, or stopped "
+                    "while leaving, and still holds its data. The cluster may "
+                    "have "
+                    "reclaimed history this node has not seen, and a return "
+                    "with this data can leave the node and the cluster "
+                    "refusing each other's snapshots. If another member is "
+                    "running, empty platform_data_dir and start this node: it "
+                    "installs a snapshot from that member. If every node "
+                    "refuses, the cluster stopped together: delete the marker "
+                    "on the one node whose data to keep, start it, then empty "
+                    "and start the others. Keep cluster.automatic_leave off "
+                    "on a node that restarts with its data.",
+                marker => Path
+            }),
+            error({left_cluster_with_data, Path})
     end.
 
 %% @private
-insecure_reason(false, _SV, _CV) ->
-    tls_disabled;
-insecure_reason(true, verify_peer, verify_peer) ->
-    none;
-insecure_reason(true, _SV, _CV) ->
-    verify_none.
+%% Pure verdict for the peer-plane gate. `clustered` is `cluster.enabled`;
+%% `authenticated` whether the listener admits only peers that have
+%% authenticated.
+-spec peer_plane_gate(#{clustered := boolean(), authenticated := boolean()}) ->
+    ok | refuse.
 
-%% @private
-auto_clustering_enabled() ->
-    PeerDiscovery = application:get_env(partisan, peer_discovery, #{}),
-    bondy_cluster:enabled() andalso opt(enabled, PeerDiscovery, false) == true.
-
-%% @private
-partisan_tls_enabled() ->
-    application:get_env(partisan, tls, false) == true.
-
-%% @private
-partisan_verify(OptsKey) ->
-    Opts = application:get_env(partisan, OptsKey, #{}),
-    opt(verify, Opts, verify_none).
-
-%% @private
-%% Partisan normalises option groups to maps at runtime, but cuttlefish/sys.config
-%% may still present them as proplists — tolerate both.
-opt(Key, Opts, Default) when is_map(Opts) ->
-    maps:get(Key, Opts, Default);
-opt(Key, Opts, Default) when is_list(Opts) ->
-    proplists:get_value(Key, Opts, Default);
-opt(_Key, _Opts, Default) ->
-    Default.
-
-%% @private
-partisan_peer_ip() ->
-    application:get_env(partisan, peer_ip, undefined).
+peer_plane_gate(#{clustered := false}) ->
+    ok;
+peer_plane_gate(#{clustered := true, authenticated := true}) ->
+    ok;
+peer_plane_gate(#{clustered := true, authenticated := false}) ->
+    refuse.
 
 %% @private
 %% Brings up everything above the storage substrate, in one of two shapes
@@ -694,14 +668,82 @@ stop_listeners() ->
     ok = bondy_listener_manager:stop(normal),
     bondy_connect_local:unregister_handler().
 
+%% @private
+%% After a leave the other members reclaim history without this node, so the
+%% data it keeps cannot rejoin safely
+%% (`JoinInstall_Truncation_CompactMembers_Leave_JoinAny` violates
+%% `noStrandedRecord`). The node writes the left marker before it leaves, and
+%% stays a member when the write fails; `guard_left_data/0` refuses the next
+%% boot. A node with no other member writes no marker: it leaves nobody's
+%% count and may hold the only copy of the data.
 maybe_leave() ->
     case bondy_config:get(automatic_leave, false) of
         true ->
-            ?LOG_NOTICE(#{
-                description => "Leaving Bondy cluster.",
-                automatic_leave => true
-            }),
-            bondy_cluster:leave();
+            leave(other_members());
         false ->
             ok
     end.
+
+%% @private
+leave([]) ->
+    ?LOG_NOTICE(#{
+        description => "Leaving Bondy cluster.",
+        automatic_leave => true
+    }),
+    bondy_cluster:leave();
+leave([_ | _] = Members) ->
+    Path = left_marker_path(),
+    case write_left_marker(Path) of
+        ok ->
+            ?LOG_NOTICE(#{
+                description =>
+                    "Leaving Bondy cluster. This node will refuse to start "
+                    "with its current data.",
+                automatic_leave => true,
+                members => Members,
+                marker => Path
+            }),
+            bondy_cluster:leave();
+        {error, Reason} ->
+            ?LOG_ERROR(#{
+                description =>
+                    "Not leaving the cluster: the left marker could not be "
+                    "written. The node stays a member.",
+                automatic_leave => true,
+                marker => Path,
+                reason => Reason
+            }),
+            ok
+    end.
+
+%% @private
+other_members() ->
+    try bondy_cluster:members() of
+        Members -> Members -- [partisan:node()]
+    catch
+        %% No membership was ever set: this node never joined anybody.
+        error:membership_unavailable -> []
+    end.
+
+%% @private
+%% A marker whose directory entry may not be durable is deleted, so the node
+%% does not leave on a marker a power loss could take away.
+write_left_marker(Path) ->
+    Bytes = io_lib:format("~ts left the cluster at ~ts.~n", [
+        partisan:node(),
+        calendar:system_time_to_rfc3339(erlang:system_time(second))
+    ]),
+    try bondy_mst_io:write_file_atomic(Path, Bytes) of
+        ok -> ok;
+        {error, _} = Error -> Error
+    catch
+        error:{dir_fsync_failed, _, Reason} ->
+            _ = file:delete(Path),
+            {error, {dir_fsync_failed, Reason}}
+    end.
+
+%% @private
+%% Inside `platform_data_dir`, so emptying the directory removes it.
+left_marker_path() ->
+    DataDir = application:get_env(bondy_router, platform_data_dir, "data"),
+    filename:join(DataDir, "left_cluster").

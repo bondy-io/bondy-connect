@@ -594,6 +594,7 @@ end#{
 -export([lookup/1]).
 -export([new/1]).
 -export([remove/1]).
+-export([session_message_to_external/1]).
 -export([to_external/1]).
 
 %% =============================================================================
@@ -693,6 +694,20 @@ keyspace rather than one per node.
 list() ->
     {ok, Rows} = bondy_db:list(table(), ?BUCKET),
     [Value || {_Name, Value, _Hlc} <- Rows, is_map(Value)].
+
+-doc """
+Returns the payload of a `session_message` frame as it crosses the wire: a
+forwarded WAMP message carries its partial in the shape every release reads
+(`bondy_wamp_message:to_external/1`), so a router on another release decodes
+it. The other payloads (registry entries, control messages) carry no WAMP
+message and go as they are.
+""".
+-spec session_message_to_external(Msg :: term()) -> term().
+
+session_message_to_external({forward, To, Msg, Opts}) ->
+    {forward, To, bondy_wamp_message:to_external(Msg), Opts};
+session_message_to_external(Msg) ->
+    Msg.
 
 -doc """
 Returns `Bridge` in its API representation, with the endpoint rendered as

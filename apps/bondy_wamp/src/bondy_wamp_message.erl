@@ -46,10 +46,17 @@ options/details maps are invalid.
     | wamp_call()
     | wamp_invocation().
 
--type partial() :: {encoding(), binary()}.
+%% A payload kept as it arrived. A CBOR tail carries its item count (1 or 2),
+%% which the array header written around it needs.
+-type partial() :: {json, binary()} | {cbor, binary(), 1..2}.
+%% A partial as it leaves the node's memory: in a bridge relay frame or a
+%% stored retained message. Releases without the count read and write this
+%% shape.
+-type external_partial() :: {json | cbor, binary()}.
 
 -export_type([t/0]).
 -export_type([call/0]).
+-export_type([external_partial/0]).
 -export_type([partial/0]).
 -export_type([publish/0]).
 -export_type([error_source/0]).
@@ -109,11 +116,15 @@ options/details maps are invalid.
 -export([decode_partial/1]).
 -export([details/1]).
 -export([event_from/4]).
+-export([external_partial/1]).
+-export([from_external/1]).
+-export([from_external_partial/1]).
 -export([is_partial/1]).
 -export([partial/1]).
 -export([set_args/2]).
 -export([set_kwargs/2]).
 -export([set_partial/2]).
+-export([to_external/1]).
 -export([invocation_from/4]).
 -export([result_from/3]).
 
@@ -207,16 +218,11 @@ goodbye(Details, ReasonUri) ->
 error(ReqType, ReqId, Details, ErrorUri) ->
     error(ReqType, ReqId, Details, ErrorUri, undefined, undefined).
 
--spec error(pos_integer(), id(), map(), uri(), list() | partial()) ->
+-spec error(pos_integer(), id(), map(), uri(), list()) ->
     wamp_error() | no_return().
 
 error(ReqType, ReqId, Details, ErrorUri, Args) when is_list(Args) ->
-    error(ReqType, ReqId, Details, ErrorUri, Args, undefined);
-error(ReqType, ReqId, Details, ErrorUri, {Enc, Bin} = Partial) when
-    is_atom(Enc), is_binary(Bin)
-->
-    M = error(ReqType, ReqId, Details, ErrorUri),
-    M#error{partial = Partial}.
+    error(ReqType, ReqId, Details, ErrorUri, Args, undefined).
 
 -spec error(
     pos_integer(),
@@ -379,6 +385,11 @@ event(SubsId, PubId, Details0, Args0, KWArgs0) ->
 copy_event(#event{} = Event, SubsId) ->
     Event#event{subscription_id = bondy_wamp_utils:validate_id(SubsId)}.
 
+-doc """
+The EVENT that carries `M`'s payload. Its PPT attributes are those of `M`'s
+options, the ones that describe that payload; the ones in `Details` are
+replaced.
+""".
 -spec event_from(wamp_publish(), id(), id(), map()) ->
     wamp_event() | no_return().
 
@@ -386,7 +397,7 @@ event_from(#publish{} = M, SubsId, PubId, Details) ->
     #event{
         subscription_id = SubsId,
         publication_id = PubId,
-        details = Details,
+        details = with_source_ppt(Details, M#publish.options),
         args = M#publish.args,
         kwargs = M#publish.kwargs,
         partial = M#publish.partial
@@ -554,11 +565,17 @@ invocation(ReqId, RegId, Details0, Args0, KWArgs0) ->
         kwargs = KWArgs
     }.
 
+-doc """
+The INVOCATION that carries `M`'s payload. Its PPT attributes are those of
+`M`'s options; the ones in `Details` are replaced, as in `event_from/4`.
+""".
 -spec invocation_from(wamp_call(), id(), id(), map()) ->
     wamp_invocation() | no_return().
 
 invocation_from(#call{} = M, ReqId, RegId, Details0) ->
-    Details = bondy_wamp_details:new(invocation, Details0),
+    Details = bondy_wamp_details:new(
+        invocation, with_source_ppt(Details0, M#call.options)
+    ),
 
     #invocation{
         request_id = bondy_wamp_utils:validate_id(ReqId),
@@ -694,7 +711,11 @@ is_partial(#result{partial = Val}) -> Val =/= undefined;
 is_partial(#yield{partial = Val}) -> Val =/= undefined;
 is_partial(_) -> error(badarg).
 
--spec partial(t()) -> {encoding(), binary()} | undefined.
+-doc """
+The payload `M` keeps as it arrived. It is in the external shape only in a
+record read from a bridge relay frame or a store before `from_external/1`.
+""".
+-spec partial(t()) -> partial() | external_partial() | undefined.
 
 partial(#call{partial = Val}) -> Val;
 partial(#error{partial = Val}) -> Val;
@@ -705,39 +726,124 @@ partial(#result{partial = Val}) -> Val;
 partial(#yield{partial = Val}) -> Val;
 partial(_) -> undefined.
 
-%% Only support json/cbor partials for now
--spec set_partial(t(), {json | cbor, binary()}) -> t().
+-doc """
+`M` with `Partial` as its payload: the partial is written and `args` and
+`kwargs` are set to `undefined`. Ingress passes the payload it keeps as it
+arrived; `bondy_wamp_encoding:for_encoding/2` passes a payload it encoded.
 
-set_partial(#call{} = M, {Enc, Bin} = Partial) when
-    (Enc =:= json orelse Enc =:= cbor) andalso is_binary(Bin)
+When `M` holds a decoded payload, `Partial` must encode it.
+
+Raises `badarg` when `M`'s options or details carry `ppt_scheme` and the
+payload is not one binary argument, the raise a decoded message gets when its
+record is built. The check reads `M`'s decoded payload when `args` or
+`kwargs` is not `undefined`, and decodes `Partial` when both are.
+""".
+-spec set_partial(t(), partial()) -> t().
+
+set_partial(M, {json, Bin} = Partial) when is_binary(Bin) ->
+    put_ppt_partial(M, Partial);
+set_partial(M, {cbor, Bin, Count} = Partial) when
+    is_binary(Bin), (Count =:= 1 orelse Count =:= 2)
 ->
-    M#call{partial = Partial};
-set_partial(#error{} = M, {Enc, Bin} = Partial) when
-    (Enc =:= json orelse Enc =:= cbor) andalso is_binary(Bin)
-->
-    M#error{partial = Partial};
-set_partial(#event{} = M, {Enc, Bin} = Partial) when
-    (Enc =:= json orelse Enc =:= cbor) andalso is_binary(Bin)
-->
-    M#event{partial = Partial};
-set_partial(#invocation{} = M, {Enc, Bin} = Partial) when
-    (Enc =:= json orelse Enc =:= cbor) andalso is_binary(Bin)
-->
-    M#invocation{partial = Partial};
-set_partial(#publish{} = M, {Enc, Bin} = Partial) when
-    (Enc =:= json orelse Enc =:= cbor) andalso is_binary(Bin)
-->
-    M#publish{partial = Partial};
-set_partial(#result{} = M, {Enc, Bin} = Partial) when
-    (Enc =:= json orelse Enc =:= cbor) andalso is_binary(Bin)
-->
-    M#result{partial = Partial};
-set_partial(#yield{} = M, {Enc, Bin} = Partial) when
-    (Enc =:= json orelse Enc =:= cbor) andalso is_binary(Bin)
-->
-    M#yield{partial = Partial};
+    put_ppt_partial(M, Partial);
 set_partial(_, _) ->
     error(badarg).
+
+-doc """
+The shape a partial leaves the node's memory in: a CBOR partial without its
+count. Raises `function_clause` on an external CBOR partial, so a CBOR partial
+converted twice fails where it happens. A JSON partial has one shape, so a
+missed or doubled conversion of one is not detected.
+""".
+-spec external_partial(partial() | undefined) -> external_partial() | undefined.
+
+external_partial(undefined) ->
+    undefined;
+external_partial({json, Bin} = Partial) when is_binary(Bin) ->
+    Partial;
+external_partial({cbor, Bin, _}) when is_binary(Bin) ->
+    {cbor, Bin}.
+
+-doc """
+The partial for an external one, read from a bridge relay frame or a store.
+
+The tail must pass the check WAMP ingress applies to a frame's payload, and
+the partial keeps the part of it ingress keeps (`bondy_wamp_json:kept_tail/1`,
+`bondy_wamp_cbor:kept_tail/1`): every partial in the node has the shape a
+WAMP frame gives it. A tail with only an empty `Arguments` or `ArgumentsKw`
+gives `{ok, undefined}`, and a tail that fails the check `{error, malformed}`.
+Raises `function_clause` on a CBOR partial that has its count.
+""".
+-spec from_external_partial(external_partial() | undefined) ->
+    {ok, partial() | undefined} | {error, malformed}.
+
+from_external_partial(undefined) ->
+    {ok, undefined};
+from_external_partial({json, Bin}) when is_binary(Bin) ->
+    case bondy_wamp_json:kept_tail(Bin) of
+        {ok, none} -> {ok, undefined};
+        {ok, Tail} -> {ok, {json, Tail}};
+        error -> {error, malformed}
+    end;
+from_external_partial({cbor, Bin}) when is_binary(Bin) ->
+    case bondy_wamp_cbor:kept_tail(Bin) of
+        {ok, none} -> {ok, undefined};
+        {ok, {Tail, Count}} -> {ok, {cbor, Tail, Count}};
+        error -> {error, malformed}
+    end.
+
+-doc """
+`M` with its partial, if it has one, in the external shape
+(`external_partial/1`).
+""".
+-spec to_external(t()) -> t().
+
+to_external(M) ->
+    case partial(M) of
+        undefined -> M;
+        Partial -> put_partial(M, external_partial(Partial))
+    end.
+
+-doc """
+`M`, read from a bridge relay frame or a store, with its partial, if it has
+one, in the node's shape (`from_external_partial/1`).
+
+Its payload, a partial or decoded arguments, must also pass the PPT check WAMP
+ingress applies (`set_partial/2`, `validate_payload/3`). A record WAMP ingress
+never builds is refused too: one with both a partial and decoded arguments, or
+whose options or details are not a map. Either way the call returns
+`{error, malformed}`.
+""".
+-spec from_external(t()) -> {ok, t()} | {error, malformed}.
+
+from_external(M) ->
+    case {decoded_payload(M), partial(M)} of
+        {none, _} ->
+            {ok, M};
+        {{Opts, _, _}, _} when not is_map(Opts) ->
+            {error, malformed};
+        {{#{ppt_scheme := _}, Args, KWArgs}, undefined} ->
+            case is_ppt_payload(Args, KWArgs) of
+                true -> {ok, M};
+                false -> {error, malformed}
+            end;
+        {{#{}, _, _}, undefined} ->
+            {ok, M};
+        {{#{}, undefined, undefined}, External} ->
+            case from_external_partial(External) of
+                {ok, undefined} ->
+                    {ok, put_partial(M, undefined)};
+                {ok, Partial} ->
+                    case is_ppt_partial(M, Partial) of
+                        true -> {ok, put_partial(M, Partial)};
+                        false -> {error, malformed}
+                    end;
+                {error, malformed} = Error ->
+                    Error
+            end;
+        {{#{}, _, _}, _} ->
+            {error, malformed}
+    end.
 
 -spec decode_partial(t()) -> t().
 
@@ -801,14 +907,11 @@ set_kwargs(_, _) ->
 %% =============================================================================
 
 %% @private
-validate_payload([Payload] = Args, undefined, #{ppt_scheme := _}) when
-    is_binary(Payload)
-->
-    {Args, undefined};
-validate_payload(undefined, undefined, #{ppt_scheme := _}) ->
-    {undefined, undefined};
-validate_payload(_, _, #{ppt_scheme := _}) ->
-    error(badarg);
+validate_payload(Args, KWArgs, #{ppt_scheme := _}) ->
+    case is_ppt_payload(Args, KWArgs) of
+        true -> {Args, KWArgs};
+        false -> error(badarg)
+    end;
 validate_payload([], undefined, _) ->
     {undefined, undefined};
 validate_payload([], KWArgs, _) ->
@@ -825,19 +928,96 @@ validate_kwargs(KWArgs) when is_map(KWArgs) ->
     KWArgs.
 
 %% @private
-do_decode_partial(M0, {Enc, Bin}) ->
-    {Args0, KWArgs0} =
-        case decode_tail(Enc, Bin) of
-            [] -> {undefined, undefined};
-            [A] -> {A, undefined};
-            [A, KW] -> {A, KW}
-        end,
-    {Args, KWArgs} = validate_payload(Args0, KWArgs0, payload_opts(M0)),
-    maybe_set_kwargs(maybe_set_args(clear_partial(M0), Args), KWArgs).
+%% The PPT rule: a message whose options or details carry `ppt_scheme` has
+%% exactly one binary argument and no ArgumentsKw, or no payload.
+is_ppt_payload([Payload], undefined) when is_binary(Payload) -> true;
+is_ppt_payload(undefined, undefined) -> true;
+is_ppt_payload(_, _) -> false.
 
 %% @private
-decode_tail(json, Bin) -> bondy_wamp_json:decode_tail(Bin);
-decode_tail(cbor, Bin) -> bondy_wamp_cbor:decode_tail(Bin).
+%% Whether `M`, which holds `Partial`, obeys the PPT rule. Only a message whose
+%% options or details carry `ppt_scheme` decodes its tail.
+is_ppt_partial(M, Partial) ->
+    case payload_opts(M) of
+        #{ppt_scheme := _} ->
+            {Args, KWArgs} = tail_payload(Partial),
+            is_ppt_payload(Args, KWArgs);
+        #{} ->
+            true
+    end.
+
+%% @private
+do_decode_partial(M0, Partial) ->
+    {Args0, KWArgs0} = tail_payload(Partial),
+    {Args, KWArgs} = validate_payload(Args0, KWArgs0, payload_opts(M0)),
+    maybe_set_kwargs(maybe_set_args(put_partial(M0, undefined), Args), KWArgs).
+
+%% @private
+%% The map whose `ppt_scheme` governs `M`'s payload, with its decoded
+%% arguments, or `none` for a message type without a payload.
+decoded_payload(#call{options = O, args = A, kwargs = K}) -> {O, A, K};
+decoded_payload(#publish{options = O, args = A, kwargs = K}) -> {O, A, K};
+decoded_payload(#yield{options = O, args = A, kwargs = K}) -> {O, A, K};
+decoded_payload(#event{details = D, args = A, kwargs = K}) -> {D, A, K};
+decoded_payload(#invocation{details = D, args = A, kwargs = K}) -> {D, A, K};
+decoded_payload(#result{details = D, args = A, kwargs = K}) -> {D, A, K};
+decoded_payload(#error{details = D, args = A, kwargs = K}) -> {D, A, K};
+decoded_payload(_) -> none.
+
+%% @private
+with_source_ppt(Details, SourceOpts) ->
+    maps:merge(
+        maps:without(?WAMP_PPT_ATTRS, Details),
+        maps:with(?WAMP_PPT_ATTRS, SourceOpts)
+    ).
+
+%% @private
+%% `put_partial/2` first: it raises `badarg` for a type without a payload,
+%% for which `decoded_payload/1` gives `none`. A decoded payload is checked
+%% as it is, in constant time; the caller guarantees `Partial` encodes it.
+put_ppt_partial(M0, Partial) ->
+    M = put_partial(M0, Partial),
+    {Opts, Args, KWArgs} = decoded_payload(M),
+    IsPPT =
+        case {Args, KWArgs} of
+            {undefined, undefined} ->
+                is_ppt_partial(M, Partial);
+            _ ->
+                not is_map_key(ppt_scheme, Opts) orelse
+                    is_ppt_payload(Args, KWArgs)
+        end,
+    case IsPPT of
+        true -> clear_decoded(M);
+        false -> error(badarg)
+    end.
+
+%% @private
+clear_decoded(#call{} = M) ->
+    M#call{args = undefined, kwargs = undefined};
+clear_decoded(#error{} = M) ->
+    M#error{args = undefined, kwargs = undefined};
+clear_decoded(#event{} = M) ->
+    M#event{args = undefined, kwargs = undefined};
+clear_decoded(#invocation{} = M) ->
+    M#invocation{args = undefined, kwargs = undefined};
+clear_decoded(#publish{} = M) ->
+    M#publish{args = undefined, kwargs = undefined};
+clear_decoded(#result{} = M) ->
+    M#result{args = undefined, kwargs = undefined};
+clear_decoded(#yield{} = M) ->
+    M#yield{args = undefined, kwargs = undefined}.
+
+%% @private
+tail_payload(Partial) ->
+    case decode_tail(Partial) of
+        [] -> {undefined, undefined};
+        [A] -> {A, undefined};
+        [A, KW] -> {A, KW}
+    end.
+
+%% @private
+decode_tail({json, Bin}) -> bondy_wamp_json:decode_tail(Bin);
+decode_tail({cbor, Bin, Count}) -> bondy_wamp_cbor:decode_tail(Bin, Count).
 
 %% @private
 maybe_set_args(M, undefined) -> M;
@@ -849,28 +1029,25 @@ maybe_set_kwargs(M, KWArgs) -> set_kwargs(M, KWArgs).
 
 %% @private
 %% The map whose `ppt_scheme` governs the message's payload.
-payload_opts(#call{options = Val}) -> Val;
-payload_opts(#publish{options = Val}) -> Val;
-payload_opts(#yield{options = Val}) -> Val;
-payload_opts(#event{details = Val}) -> Val;
-payload_opts(#invocation{details = Val}) -> Val;
-payload_opts(#result{details = Val}) -> Val;
-payload_opts(#error{details = Val}) -> Val.
+payload_opts(M) ->
+    {Opts, _, _} = decoded_payload(M),
+    Opts.
 
 %% @private
-clear_partial(#call{} = M) ->
-    M#call{partial = undefined};
-clear_partial(#error{} = M) ->
-    M#error{partial = undefined};
-clear_partial(#event{} = M) ->
-    M#event{partial = undefined};
-clear_partial(#invocation{} = M) ->
-    M#invocation{partial = undefined};
-clear_partial(#publish{} = M) ->
-    M#publish{partial = undefined};
-clear_partial(#result{} = M) ->
-    M#result{partial = undefined};
-clear_partial(#yield{} = M) ->
-    M#yield{partial = undefined};
-clear_partial(M) ->
-    M.
+%% The field write, for a value in either shape; callers check the shape.
+put_partial(#call{} = M, Partial) ->
+    M#call{partial = Partial};
+put_partial(#error{} = M, Partial) ->
+    M#error{partial = Partial};
+put_partial(#event{} = M, Partial) ->
+    M#event{partial = Partial};
+put_partial(#invocation{} = M, Partial) ->
+    M#invocation{partial = Partial};
+put_partial(#publish{} = M, Partial) ->
+    M#publish{partial = Partial};
+put_partial(#result{} = M, Partial) ->
+    M#result{partial = Partial};
+put_partial(#yield{} = M, Partial) ->
+    M#yield{partial = Partial};
+put_partial(_, _) ->
+    error(badarg).

@@ -126,10 +126,16 @@ handle_call(?BONDY_ROUTER_BRIDGE_GET, #call{} = M, Ctxt) ->
     {reply, Reply};
 handle_call(?BONDY_ROUTER_BRIDGE_LIST, #call{} = M, Ctxt) ->
     [] = bondy_wamp_api_utils:admin_call_args(M, Ctxt, 0),
-    List = bondy_bridge_relay_manager:list_bridges(),
-    Ext = [bondy_bridge_relay:to_external(B) || B <- List],
-    Reply = bondy_wamp_message:result(M#call.request_id, #{}, [Ext]),
-    {reply, Reply};
+    bondy_wamp_api_utils:keyset_reply(M, ?BONDY_ROUTER_BRIDGE_LIST, fun() ->
+        {
+            [
+                {Name, bondy_bridge_relay:to_external(B)}
+             || #{name := Name} = B <-
+                    bondy_bridge_relay_manager:list_bridges()
+            ],
+            #{}
+        }
+    end);
 handle_call(?BONDY_ROUTER_BRIDGE_STATUS, #call{} = M, Ctxt) ->
     [] = bondy_wamp_api_utils:admin_call_args(M, Ctxt, 0),
     Status = bondy_bridge_relay_manager:status(),

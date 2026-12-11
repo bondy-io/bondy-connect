@@ -34,7 +34,7 @@ whether that write restores the login, and fails with both observations.
 %% The values `config/bondy.conf.defaults' generates for these keys.
 -define(SHIPPED_ENV, [
     {[bondy_oplog, aae_enabled], true},
-    {[bondy_oplog, aae_fence_on_isolation], refuse},
+    {[bondy_router, auth_fence_on_isolation], refuse},
     {[bondy_oplog, sync_interval_ms], 500},
     {[bondy_router, auth_max_lag], 60000}
 ]).

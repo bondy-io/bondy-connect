@@ -71,10 +71,12 @@ and never call the process. Declarations (`tables/0`, `main_db_spec/0`,
 -define(PT_DB(Name), {?MODULE, db, Name}).
 -define(PT_TABLE(Name), {?MODULE, table, Name}).
 
-%% The native CRDTs that have no short fold alias in `bondy_oplog_cell_kernel`
-%% (`mv_register` for grants / sources, `ew_flag` for group membership). They are
-%% passed as an explicit `crdt_module`; the `fold_module` stays `lww_register`,
-%% their byte-compatible carrier — see the mv_register / ew_flag e2e tests.
+%% The native CRDTs that the catalogue passes as an explicit `crdt_module`
+%% (`mv_register` for grants / sources, `ew_flag` for group membership).
+%% `mv_register` has no short fold alias in `bondy_oplog_cell_kernel`;
+%% `ew_flag` has one, but these tables keep the explicit module. The
+%% `fold_module` stays `lww_register`, their byte-compatible carrier — see the
+%% mv_register / ew_flag e2e tests.
 -define(MV_CRDT, bondy_oplog_crdt_mv_register).
 -define(AW_CRDT, bondy_oplog_crdt_aw_map).
 -define(EW_CRDT, bondy_oplog_crdt_ew_flag).
@@ -282,8 +284,10 @@ tables() ->
             %% so a user's grants co-locate with the user record on one shard +
             %% Bookie (cheaper RBAC joins; subjects still spread across shards).
             %% NOTE: this is locality, NOT cross-table atomicity — the records
-            %% live in separate per-table oplog instances. token_version
-            %% revocation relies on the anti-entropy fence, not an atomic batch.
+            %% share the shard's oplog instance (`shared_shards` is
+            %% `per_shard`) but are separate cells, written by separate
+            %% events. token_version revocation relies on the anti-entropy
+            %% fence, not an atomic batch.
             aggregate_root => leading_col,
             fold => lww,
             publish => true,
@@ -1108,10 +1112,11 @@ maybe_ephemeral_opts(#{db := main, durability := durable}, Opts) ->
             storage_path => main_mst_dir(),
             wal_dir => main_wal_dir(),
             seed => true,
-            %% WAL fsync/rotation knobs (`db.wal.*`) — read here rather than
-            %% defaulting inside `bondy_oplog_wal` so an operator override
-            %% reaches the writer; the ephemeral `registry` DB never sets
-            %% these (its WAL is in-memory and never fsyncs).
+            %% WAL fsync/rotation knobs (`db.oplog.wal.*`) — read here
+            %% rather than defaulting inside `bondy_oplog_wal` so an
+            %% operator override reaches the writer; the ephemeral
+            %% `registry` DB never sets these (its WAL is in-memory and
+            %% never fsyncs).
             fsync_mode => bondy_oplog_config:wal_fsync_mode(),
             max_segment_bytes => bondy_oplog_config:wal_max_segment_bytes(),
             batched_fsync_interval =>
@@ -1142,11 +1147,12 @@ user_indexes() ->
 %% `#{resource => Resource, permissions => [_]}` (reshaped from the bare
 %% permissions list precisely so the resource column is reachable from the
 %% value), and `normalize => canonical` maps the structured resource
-%% (`any | {Uri, Strategy}`) to its deterministic binary so the lookup term
-%% matches byte-for-byte. The reverse read (`bondy_rbac:grants_on_resource/2`)
-%% decodes each hit's primary key to recover the role. Both grant tables share
-%% the same `by_resource` name; co-located/per-table index scoping keeps them
-%% distinct.
+%% (`{Uri, Strategy}`; rows from 1.2.1 or earlier, or imported from a 1.2
+%% export or a legacy backup, may hold the atom `any`) to its deterministic
+%% binary so the lookup term matches byte-for-byte. The reverse read
+%% (`bondy_rbac:grants_on_resource/2`) decodes each hit's primary key to
+%% recover the role. Both grant tables share the same `by_resource` name;
+%% co-located/per-table index scoping keeps them distinct.
 grant_indexes() ->
     [#{name => by_resource, extract => [resource], normalize => canonical}].
 

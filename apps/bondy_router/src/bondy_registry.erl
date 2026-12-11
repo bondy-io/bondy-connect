@@ -64,12 +64,14 @@ back (`bondy_registry_SUITE:rib_restored_after_registry_restart_during_reopen`).
 -export([add/1]).
 -export([add/4]).
 -export([add/5]).
+-export([add/6]).
 -export([entries/1]).
 -export([entries/2]).
 -export([entries/3]).
 -export([entries/4]).
 -export([lookup/2]).
 -export([lookup/3]).
+-export([lookup/4]).
 -export([remove/1]).
 -export([remove/3]).
 -export([remove/4]).
@@ -238,8 +240,37 @@ return an error tuple.
     | {error, {already_exists, entry()} | any()}.
 
 add(Type, RealmUri, Uri, Opts, Ref) ->
+    add(Type, RealmUri, Uri, Opts, Ref, fun(_) -> ok end).
+
+-doc """
+Adds an entry to the registry as `add/5` does, and calls `Announce` with a new
+entry before a publication or a call can match it.
+
+`Announce` is called once, and only for an entry this call creates: not for a
+subscription that already exists, and not when the registration is refused.
+For a peer on an HTTP transport the broker writes SUBSCRIBED and the dealer
+REGISTERED to the transport's output queue from it, so that the acknowledgement
+is in the queue before any EVENT of the subscription or any INVOCATION of the
+registration. If `Announce` raises, the entry is not added.
+
+For a subscription `Announce` runs in the calling process. For a registration
+it runs in the registry partition process, which serialises the registrations
+of the realm: it must not block and must not call the registry.
+""".
+-spec add(
+    Type :: entry_type(),
+    RealmUri :: uri(),
+    Uri :: uri(),
+    Opts :: map(),
+    Ref :: bondy_ref:t(),
+    Announce :: fun((entry()) -> ok)
+) ->
+    {ok, entry()}
+    | {error, {already_exists, entry()} | any()}.
+
+add(Type, RealmUri, Uri, Opts, Ref, Announce) when is_function(Announce, 1) ->
     Partition = pick_partition(RealmUri),
-    maybe_add(Type, RealmUri, Uri, Opts, Ref, Partition).
+    maybe_add(Type, RealmUri, Uri, Opts, Ref, Partition, Announce).
 
 -doc "Removes (deletes) an entry from the registry.".
 -spec remove(entry()) -> ok | {error, any()}.
@@ -356,18 +387,51 @@ remove_all(Type, RealmUri, SessionId, Task) when
     do_remove_all(Partition, Matches, Task).
 
 -doc """
-Looks up a registration / subscription entry by its key.
+Looks up a registration / subscription entry by its key: the realm, the
+owning session and the entry id. An entry with that id that another session
+owns is not found.
 """.
 -spec lookup(Type :: entry_type(), Key :: entry_key()) ->
     {ok, entry()} | {error, not_found}.
 
 lookup(Type, EntryKey) ->
-    Partition = pick_partition(EntryKey),
-    bondy_registry_partition:lookup(Partition, Type, EntryKey).
+    lookup(
+        Type,
+        bondy_registry_entry:realm_uri(EntryKey),
+        bondy_registry_entry:session_id(EntryKey),
+        bondy_registry_entry:id(EntryKey)
+    ).
 
 lookup(Type, RealmUri, EntryId) when is_integer(EntryId) ->
     Partition = pick_partition(RealmUri),
     bondy_registry_partition:lookup(Partition, Type, RealmUri, EntryId).
+
+-doc """
+Returns the entry of `Type` with id `EntryId` in `RealmUri` that session
+`SessionId` owns.
+
+An entry with that id that another session owns is not found. `undefined`
+names the entries that no session owns. Use it for a request a session makes
+on its own entry; `lookup/3` reads by id whoever the owner is.
+""".
+-spec lookup(
+    Type :: entry_type(),
+    RealmUri :: uri(),
+    SessionId :: optional(bondy_session_id:t()),
+    EntryId :: id()
+) -> {ok, entry()} | {error, not_found}.
+
+lookup(Type, RealmUri, SessionId, EntryId) when
+    is_integer(EntryId) andalso SessionId =/= '_'
+->
+    Pattern = bondy_registry_entry:key_pattern(RealmUri, SessionId, EntryId),
+    Partition = pick_partition(RealmUri),
+    case bondy_registry_partition:find(Partition, Type, Pattern) of
+        [{_Key, Entry}] ->
+            {ok, Entry};
+        [] ->
+            {error, not_found}
+    end.
 
 -doc """
 Continues returning the list of entries owned by a session started with
@@ -712,20 +776,24 @@ code_change(_OldVsn, State, _Extra) ->
 %% not match that of the initial registration. Accordingly this function might
 %% return an error tuple.
 %% -----------------------------------------------------------------------------
-maybe_add(registration, RealmUri, Uri, Opts, Ref, Partition) ->
+maybe_add(registration, RealmUri, Uri, Opts, Ref, Partition, Announce) ->
     case bondy_ref:target_type(Ref) of
         callback ->
-            add_callback_registration(RealmUri, Uri, Opts, Ref, Partition);
+            add_callback_registration(
+                RealmUri, Uri, Opts, Ref, Partition, Announce
+            );
         _ ->
-            maybe_add_registration(RealmUri, Uri, Opts, Ref, Partition)
+            maybe_add_registration(
+                RealmUri, Uri, Opts, Ref, Partition, Announce
+            )
     end;
-maybe_add(subscription = Type, RealmUri, Uri, Opts, Ref, Partition) ->
+maybe_add(subscription = Type, RealmUri, Uri, Opts, Ref, Partition, Announce) ->
     MP = maps:get(match, Opts, ?EXACT_MATCH),
 
     case bondy_ref:session_id(Ref) of
         undefined ->
             maybe_add_sessionless_subscription(
-                RealmUri, Uri, MP, Opts, Ref, Partition
+                RealmUri, Uri, MP, Opts, Ref, Partition, Announce
             );
         SessionId ->
             %% The idempotent-SUBSCRIBE check: a session already holding a
@@ -745,6 +813,7 @@ maybe_add(subscription = Type, RealmUri, Uri, Opts, Ref, Partition) ->
                     Entry = bondy_registry_entry:new(
                         Type, RegId, RealmUri, Ref, Uri, Opts
                     ),
+                    ok = Announce(Entry),
                     bondy_registry_partition:add(Partition, Entry)
             end
     end.
@@ -755,7 +824,9 @@ maybe_add(subscription = Type, RealmUri, Uri, Opts, Ref, Partition) ->
 %% a rare path (internal subscribers only), preserved as a fold: the same
 %% process reference re-subscribing to `(Uri, MP)` is idempotent; a
 %% DIFFERENT process subscribing to the same topic gets its own entry.
-maybe_add_sessionless_subscription(RealmUri, Uri, MP, Opts, Ref, Partition) ->
+maybe_add_sessionless_subscription(
+    RealmUri, Uri, MP, Opts, Ref, Partition, Announce
+) ->
     Type = subscription,
 
     Fun = fun({_, E} = KV, Acc) ->
@@ -784,6 +855,7 @@ maybe_add_sessionless_subscription(RealmUri, Uri, MP, Opts, Ref, Partition) ->
             Entry = bondy_registry_entry:new(
                 Type, RegId, RealmUri, Ref, Uri, Opts
             ),
+            ok = Announce(Entry),
             bondy_registry_partition:add(Partition, Entry);
         [{_EntryKey, Entry} | _] ->
             {error, {already_exists, Entry}}
@@ -792,7 +864,7 @@ maybe_add_sessionless_subscription(RealmUri, Uri, MP, Opts, Ref, Partition) ->
 %% -----------------------------------------------------------------------------
 %% @private
 %% -----------------------------------------------------------------------------
-add_callback_registration(RealmUri, Uri, Opts0, Ref, Partition) ->
+add_callback_registration(RealmUri, Uri, Opts0, Ref, Partition, Announce) ->
     {callback, MF} = bondy_ref:target(Ref),
     Args = maps:get(callback_args, Opts0, []),
 
@@ -807,7 +879,9 @@ add_callback_registration(RealmUri, Uri, Opts0, Ref, Partition) ->
                 invoke => ?INVOKE_SINGLE,
                 callback_args => Args
             },
-            maybe_add_registration(RealmUri, Uri, Opts, Ref, Partition);
+            maybe_add_registration(
+                RealmUri, Uri, Opts, Ref, Partition, Announce
+            );
         false ->
             {error, {invalid_callback, erlang:append_element(MF, Args)}}
     end.
@@ -815,7 +889,7 @@ add_callback_registration(RealmUri, Uri, Opts0, Ref, Partition) ->
 %% -----------------------------------------------------------------------------
 %% @private
 %% -----------------------------------------------------------------------------
-maybe_add_registration(RealmUri, Uri, Opts, Ref, Partition) ->
+maybe_add_registration(RealmUri, Uri, Opts, Ref, Partition, Announce) ->
     Invoke = maps:get(invoke, Opts, ?INVOKE_SINGLE),
     Shared = maps:get(shared_registration, Opts, false),
 
@@ -823,7 +897,7 @@ maybe_add_registration(RealmUri, Uri, Opts, Ref, Partition) ->
         Invoke == ?INVOKE_SINGLE orelse Shared == true orelse
             throw(shared_registration_disabled),
 
-        add_registration(RealmUri, Uri, Opts, Ref, Partition)
+        add_registration(RealmUri, Uri, Opts, Ref, Partition, Announce)
     catch
         throw:Reason ->
             {error, Reason}
@@ -838,7 +912,7 @@ maybe_add_registration(RealmUri, Uri, Opts, Ref, Partition) ->
 %% (`bondy_registry_SUITE:concurrent_single_registrations_admit_one`). `Add`
 %% runs in the partition and must not call it.
 %% -----------------------------------------------------------------------------
-add_registration(RealmUri, Uri, Opts, Ref, Partition) ->
+add_registration(RealmUri, Uri, Opts, Ref, Partition, Announce) ->
     Entry = new_registration(RealmUri, Ref, Uri, Opts),
     MatchOpts = #{
         match => maps:get(match, Opts, ?EXACT_MATCH),
@@ -863,6 +937,7 @@ add_registration(RealmUri, Uri, Opts, Ref, Partition) ->
             end,
         maybe
             ok ?= resolve_existing(Conflicts),
+            ok = Announce(Entry),
             bondy_registry_partition:add(Partition, Entry)
         end
     end,

@@ -57,8 +57,8 @@ handle_call(~"bondy.session.self", #call{} = M, Ctxt) ->
         Session ->
             Ext0 = bondy_session:to_external(Session),
             Ext = Ext0#{
-                'x_authroles' => bondy_session:authroles(Session),
-                'x_meta' => key_value:get([authextra, meta], Ext0, #{})
+                '_authroles' => bondy_session:authroles(Session),
+                '_meta' => key_value:get([authextra, meta], Ext0, #{})
             },
             R = bondy_wamp_message:result(M#call.request_id, #{}, [Ext]),
             {reply, R}

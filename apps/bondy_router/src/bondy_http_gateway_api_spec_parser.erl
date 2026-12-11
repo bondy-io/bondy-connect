@@ -1788,6 +1788,7 @@ security_scheme_rules(
 
     St = #{
         realm_uri => Realm,
+        rate_limit_class => auth,
         provider => Provider,
         base_path => BasePath
     },
@@ -1834,8 +1835,12 @@ get_verify_path(_, Default) ->
 %% collapsed by the `leap_relation` in `build_dispatch_table/3`, so any field
 %% that varies between paths would multiply this route instead of deduplicating
 %% it.
+%%
+%% The class is `http`, not `auth`: a proxy calls this route once per request
+%% it serves, and the route accepts only signed credentials, which the `auth`
+%% budget against guessing does not apply to.
 verify_state(Realm) ->
-    #{realm_uri => Realm}.
+    #{realm_uri => Realm, rate_limit_class => http}.
 
 %% @private
 validate_rel_path(<<$/, _Rest/binary>> = Val) ->

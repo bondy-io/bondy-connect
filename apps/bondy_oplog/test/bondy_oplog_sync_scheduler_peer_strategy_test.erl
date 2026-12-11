@@ -19,6 +19,15 @@
 %% install a no-op dispatch wrapper that records the chosen peer
 %% through the existing scheduler-emitted telemetry event. That keeps
 %% these tests independent of the bootstrap protocol itself.
+%%
+%% Every session here fails, and under `first` a failed session makes the
+%% next dispatch ask the peer after the one it asked
+%% (`pick_bootstrap_peer/3`). Before each dispatch the helpers wait for the
+%% previous session to end and clear that record, so these tests see the
+%% strategy alone. The choice after refusals is covered by
+%% `bondy_oplog_sync_scheduler_SUITE`, and in a cluster by
+%% `bondy_oplog_compaction_cluster_SUITE:rebootstrap_moves_past_a_refusing_peer`
+%% and `owed_install_moves_past_a_refusing_peer`.
 %% =============================================================================
 -module(bondy_oplog_sync_scheduler_peer_strategy_test).
 
@@ -207,7 +216,13 @@ capture_chosen_peers(InstanceId, N) ->
         []
     ),
     try
-        [await_dispatch(Ref, 30_000) || _ <- lists:seq(1, N)]
+        [
+            begin
+                ok = settle_and_forget_refuser(InstanceId),
+                await_dispatch(Ref, 30_000)
+            end
+         || _ <- lists:seq(1, N)
+        ]
     after
         telemetry:detach(HandlerId)
     end.
@@ -230,6 +245,26 @@ await_dispatch(Ref, Remaining) ->
     receive
         {Ref, P} -> P
     after 500 -> await_dispatch(Ref, Remaining - 500)
+    end.
+
+%% Waits until `InstanceId` has no session in flight and the scheduler has
+%% handled its `'DOWN'` (the `info/0` call is ordered after it), then clears
+%% its last refuser.
+settle_and_forget_refuser(InstanceId) ->
+    settle_and_forget_refuser(InstanceId, 30_000).
+
+settle_and_forget_refuser(_InstanceId, Remaining) when Remaining =< 0 ->
+    error(session_never_ended);
+settle_and_forget_refuser(InstanceId, Remaining) ->
+    _ = bondy_oplog_sync_scheduler:info(),
+    case bondy_oplog_sync_scheduler:inflight_for(InstanceId) of
+        [] ->
+            _ = bondy_oplog_sync_scheduler:info(),
+            true = ets:delete(bondy_oplog_sync_scheduler_refusers, InstanceId),
+            ok;
+        [_ | _] ->
+            timer:sleep(20),
+            settle_and_forget_refuser(InstanceId, Remaining - 20)
     end.
 
 mk_id() ->

@@ -117,7 +117,6 @@ and CIDR matching is containment rather than equality.
 }.
 
 -type external() :: t().
--type list_opts() :: #{limit => pos_integer()}.
 
 -export_type([t/0]).
 -export_type([assignment/0]).
@@ -129,13 +128,14 @@ and CIDR matching is containment rather than equality.
 %% Exported for the legacy-backup import translator (bondy_export): the source
 %% key must be encoded byte-identically to the live write path.
 -export([encode_key/1]).
-
--ifdef(TEST).
+%% Exported for `scripts/export_to_legacy.escript', which decodes source keys
+%% with the release's own codec.
 -export([decode_key/1]).
--endif.
 -export([cidr/1]).
 -export([list/1]).
--export([list/2]).
+-export([match_entries/3]).
+-export([page/3]).
+-export([page_fingerprint/1]).
 -export([match/2]).
 -export([match/3]).
 -export([match_first/3]).
@@ -194,8 +194,9 @@ Assigns a source to each of the usernames `Assignment` names, in realm
 `RealmUri`.
 
 `Assignment` is either a `t:assignment/0` from `new_assignment/1` or the plain
-map that function validates; passing a map that fails validation returns
-`{error, Reason}` rather than raising. One assignment writes one source per
+map that function validates; a map that fails validation raises, as
+`new_assignment/1` does. A missing realm, or a username that is not a user of
+the realm, answers `{error, Reason}`. One assignment writes one source per
 username, all sharing the same CIDR and method.
 
 The CIDR is stored reduced to its anchor mask, so an assignment written as
@@ -210,20 +211,23 @@ source that already exists overwrites it.
     {ok, t()} | {error, any()}.
 
 add(RealmUri, Data, Opts) when is_map(Data) ->
+    add(RealmUri, new_assignment(Data), Opts);
+add(RealmUri, #source_assignment{} = A, Opts) ->
+    %% The record clause is where both `bondy.source.add` and a realm create
+    %% enter, so its refusals answer as values here
+    %% (`bondy_rbac_SUITE:an_add_needs_its_realm`).
     try
-        Assignment = new_assignment(Data),
-        add(RealmUri, Assignment, Opts)
+        bondy_realm:exists(RealmUri) orelse throw({no_such_realm, RealmUri}),
+        do_add(
+            RealmUri,
+            A#source_assignment.usernames,
+            A#source_assignment.data,
+            Opts
+        )
     catch
         throw:Reason ->
             {error, Reason}
-    end;
-add(RealmUri, #source_assignment{} = A, Opts) ->
-    do_add(
-        RealmUri,
-        A#source_assignment.usernames,
-        A#source_assignment.data,
-        Opts
-    ).
+    end.
 
 -doc """
 Removes the sources that bind each of `Usernames` to network `CIDR`, whatever
@@ -409,31 +413,82 @@ match_first(RealmUri, Username, ConnIP) ->
     end.
 
 -doc """
-Returns every source of `RealmUri`. Equivalent to `list/2` with no limit.
-""".
--spec list(uri()) -> list(t()).
+Returns the sources that `match/2` or `match/3` returns for `Username`, for
+paging with `bondy_pagination:keyset/4`. `ConnIP` is `undefined` for the
+sources of `match/2`. Each source is paired with a key that orders and
+identifies it.
 
-list(RealmUri) ->
-    list(RealmUri, #{}).
+Each source appears once. For a named user, `match/2` and `match/3` list the
+`all` sources of the prototype realm twice: once with the sources of the user
+and once with the `all` sources of the realm. `match_entries/3` lists one
+copy. The key of a source includes the realm that it comes from, so a source
+of the realm and a source of its prototype stay apart.
+
+With `ConnIP`, the keys follow the order that `match/3` returns: the sources
+of the user before the sources that name `all`, and within each the narrowest
+CIDR first. Without `ConnIP`, the keys order sources by realm and then by
+storage key.
+""".
+-spec match_entries(
+    RealmUri :: uri(),
+    Username :: binary() | all | anonymous,
+    ConnIP :: inet:ip_address() | undefined
+) -> [{Key :: term(), t()}].
+
+match_entries(RealmUri, Username, ConnIP) when
+    ConnIP == undefined orelse ?IS_IP(ConnIP)
+->
+    Own = [{RealmUri, KV} || KV <- scan_user(RealmUri, Username)],
+    All = [{RealmUri, KV} || KV <- scan_user(RealmUri, all)],
+    Proto =
+        case bondy_realm:prototype_uri(RealmUri) of
+            undefined -> [];
+            ProtoUri -> [{ProtoUri, KV} || KV <- scan_user(ProtoUri, all)]
+        end,
+    %% When `Username` is `all`, the scan reads each source twice. `ukeysort`
+    %% drops the second copy, because one realm and one key name one cell.
+    lists:ukeysort(1, [
+        {match_key(ConnIP, Origin, Key), from_term(KV)}
+     || {Origin, {Key, _} = KV} <- Own ++ All ++ Proto,
+        admits(ConnIP, Key)
+    ]).
 
 -doc """
-Returns the sources of `RealmUri`, at most `limit` of them when that option is
-given.
+Returns every source of `RealmUri`.
 
 Reads the whole realm band, so this is an administrative listing rather than
 something to call on the authentication path.
 """.
--spec list(RealmUri :: uri(), Opts :: list_opts()) -> list(t()).
+-spec list(uri()) -> list(t()).
 
-list(RealmUri, Opts) ->
-    Sources = [from_term(Term) || Term <- scan(RealmUri)],
+list(RealmUri) ->
+    [from_term(Term) || Term <- scan(RealmUri)].
 
-    case maps_utils:get_any([limit, <<"limit">>], Opts, undefined) of
-        undefined ->
-            Sources;
-        Limit ->
-            lists:sublist(Sources, Limit)
-    end.
+-doc """
+Returns one keyset page of the sources of `RealmUri`. `Cursor` is the `next` of
+a prior page, decoded with `page_fingerprint/1`. It is `undefined` for the
+first page.
+
+The sources follow storage order within each shard. That order is by
+username, because the sources of a user share a shard and their key starts
+with the username.
+""".
+-spec page(
+    RealmUri :: uri(),
+    Limit :: pos_integer(),
+    Cursor :: bondy_pagination:cursor() | undefined
+) -> {ok, bondy_pagination:result_set()} | {error, term()}.
+
+page(RealmUri, Limit, Cursor) ->
+    bondy_relation:list(relation(), RealmUri, #{
+        limit => Limit, cursor => Cursor
+    }).
+
+-doc "The fingerprint every cursor `page/3` mints for `RealmUri` carries.".
+-spec page_fingerprint(RealmUri :: uri()) -> binary().
+
+page_fingerprint(RealmUri) ->
+    bondy_relation:fingerprint(relation(), RealmUri).
 
 -doc "Returns the external representation of the source `Source`.".
 -spec to_external(Source :: t()) -> external().
@@ -526,11 +581,18 @@ do_match(RealmUri, Username, AMask) ->
 %% TODO when we enable assigned to groups here we need to also union the
 %% sources assigned to the group in the proto.
 proto_all_sources(RealmUri) ->
-    case bondy_realm:prototype_uri(RealmUri) of
-        undefined ->
-            [];
-        ProtoUri ->
-            scan_user(ProtoUri, all)
+    %% A missing realm has no prototype, so its leftover sources can still be
+    %% removed (`bondy_rbac_SUITE:a_create_into_leftovers_is_refused`).
+    case bondy_realm:lookup(RealmUri) of
+        {ok, Realm} ->
+            case bondy_realm:prototype_uri(Realm) of
+                undefined ->
+                    [];
+                ProtoUri ->
+                    scan_user(ProtoUri, all)
+            end;
+        {error, not_found} ->
+            []
     end.
 
 %% @private
@@ -560,6 +622,34 @@ type_and_version(Map) ->
         version => ?VERSION,
         type => source
     }.
+
+%% @private
+%% With an address, the key starts with `rank/1`, so a page follows the order
+%% that `match/3` returns.
+match_key(undefined, Origin, Key) ->
+    {Origin, encode_key(Key)};
+match_key(_ConnIP, Origin, Key) ->
+    {rank(Key), Origin, encode_key(Key)}.
+
+%% @private
+admits(undefined, _) ->
+    true;
+admits(ConnIP, {_, {_, Mask} = CIDR, _}) ->
+    bondy_cidr:match(CIDR, {ConnIP, Mask}).
+
+%% @private
+%% The source table as a relation of sources that `bondy_relation` can page.
+%% A cleared cell is not a map, so the decoder skips it, as `scan/1` does.
+relation() ->
+    bondy_relation:new(?BONDY_DB_SOURCE_TAB, #{
+        table => table(),
+        decode => fun
+            ({EncKey, V, _Hlc}) when is_map(V) ->
+                {ok, from_term({decode_key(EncKey), V})};
+            ({_EncKey, V, _Hlc}) when not is_map(V) ->
+                skip
+        end
+    }).
 
 %% @private
 %% The open bondy_db `security_sources` table handle. Raises if the catalogue
@@ -622,13 +712,13 @@ encode_key({Username, AMask, Authmethod}) ->
         (term_to_binary({AMask, Authmethod}, [deterministic]))/binary
     >>.
 
-%% @private
 %% Inverse of `encode_key/1`: split at the single `0x00` separator (the username
 %% column is `0x00`-free), decode the username column, then plain-decode
 %% `{AMask, Authmethod}` — own-persisted bytes (rationale in
 %% `bondy_oplog_cell_kernel`). The suffix
 %% carries no atoms anyway: `AMask` is `{IntTuple, Int}` and `Authmethod` a
 %% binary; the reserved atoms ride the username column.
+-doc false.
 decode_key(Bin) when is_binary(Bin) ->
     {ColBin, Rest} = split_key(Bin),
     {AMask, Authmethod} = binary_to_term(Rest),
@@ -646,26 +736,16 @@ split_key(Bin) ->
     end.
 
 sort_sources(Sources) ->
-    %% sort sources first by userlist, so that 'all' matches come last
-    %% and then by CIDR, so that most specific masks come first
-    Sources1 = lists:sort(
-        fun
-            ({{all, _, _}, _}, {{all, _, _}, _}) ->
-                true;
-            ({{all, _, _}, _}, _) ->
-                %% anything is greater than 'all'
-                true;
-            (_, {{all, _, _}, _}) ->
-                false;
-            (_, _) ->
-                true
-        end,
-        Sources
-    ),
+    %% `lists:sort/2` is stable when the order returns true for equal
+    %% elements, so sources of one rank keep their order.
+    lists:sort(fun({A, _}, {B, _}) -> rank(A) =< rank(B) end, Sources).
 
-    lists:sort(
-        fun({{_, {_, MaskA}, _}, _}, {{_, {_, MaskB}, _}, _}) ->
-            MaskA > MaskB
-        end,
-        Sources1
-    ).
+%% @private
+%% The specificity of a source key, smallest first: the sources of a user rank
+%% before the sources that name `all`, and a narrower mask before a wider one.
+%% `match/3` and `match_first/3` order by it, and so does `match_entries/3`
+%% when it is given an address.
+rank({all, {_, Mask}, _}) ->
+    {1, -Mask};
+rank({Username, {_, Mask}, _}) when Username =/= all ->
+    {0, -Mask}.

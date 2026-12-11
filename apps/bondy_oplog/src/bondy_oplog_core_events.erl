@@ -11,17 +11,13 @@
 -moduledoc """
 Lightweight intra-node pub/sub for substrate lifecycle events.
 
-The `bondy_oplog_core_dispatcher` gen_server owns an in-memory ETS table
-whose lifetime is tied to the process. If it crashes and the supervisor
-restarts it, the table is wiped and any prior `subscribe/2` calls are
-lost. Without a signal, subscribers (event consumers) have no way to
-detect the loss.
+A process `notify/2`s a topic, and every process subscribed to the topic
+receives a `{bondy_oplog_core_event, Topic, Payload}` message.
 
-This module is that signal. The dispatcher `notify/2`s on its own
-`init/1`, sending a `{bondy_oplog_core_event, Topic, Payload}` message to
-every process subscribed to the topic. Consumers register once at
-startup, receive the message after every (re)start, and re-arm their
-state (re-subscribe, refresh cached `epoch`s).
+`bondy_oplog_core_dispatcher` notifies on its own `init/1`. Its
+subscriptions survive its restart, so the notification tells a
+subscriber that a restart happened, not that it must act: a subscriber
+must not re-subscribe on it (see `bondy_oplog_core_dispatcher`).
 
 ## Topics
 
@@ -30,26 +26,7 @@ state (re-subscribe, refresh cached `epoch`s).
 | `bondy_oplog_core_dispatcher_started`| `Epoch :: reference()` | `bondy_oplog_core_dispatcher` init     |
 
 The `Epoch` is a fresh `make_ref/0` each time the originating gen_server
-starts. It is monotonic (a later epoch is never `=:=` an earlier one).
-Consumers cache the epoch alongside their cached refs and treat a new
-epoch as a discontinuity.
-
-## Subscriber pattern (dispatcher)
-
-```erlang
-subscriber_init(NS, Pattern) ->
-    ok = bondy_oplog_core_events:subscribe(bondy_oplog_core_dispatcher_started),
-    {ok, Ref} = bondy_oplog_core:subscribe(NS, Pattern),
-    {NS, Pattern, Ref}.
-
-subscriber_loop({NS, Pattern, _OldRef} = State) ->
-    receive
-        {bondy_oplog_core_event, bondy_oplog_core_dispatcher_started, _Epoch} ->
-            {ok, NewRef} = bondy_oplog_core:subscribe(NS, Pattern),
-            subscriber_loop({NS, Pattern, NewRef});
-        ...
-    end.
-```
+starts, so a later epoch is never `=:=` an earlier one.
 
 ## Restart semantics
 

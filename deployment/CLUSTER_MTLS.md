@@ -13,21 +13,61 @@ On this plane Bondy replicates security state (grants, users, tickets/tokens and
 peer port, or an on-path position between nodes, can therefore read/modify
 replicated credentials and realm keys, or join as a rogue peer and inject
 security state. **Isolate the peer port** (private subnet / security group;
-never internet- or tenant-reachable) and enable mutual TLS.
+never internet- or tenant-reachable) and enable peer authentication or mutual
+TLS.
 
 ## The startup safety gate
 
-When a node is configured to auto-cluster (`cluster.peer_discovery.enabled =
-on`) but its peer plane is insecure (TLS off, or on with `verify_none` on either
-side), Bondy **refuses to start**. To proceed anyway — e.g. a cluster you know
-is on a fully isolated network — acknowledge it explicitly:
+Bondy **refuses to start** a node with `cluster.enabled = on` (the default)
+whose peer listener admits peers that have not authenticated, whatever
+address the listener binds, loopback included.
 
-```
-cluster.tls.allow_insecure = on
-```
+The listener runs code for any peer it admits. Anyone who can reach the peer
+port of a node that does not authenticate peers can therefore run commands on
+it. The gate runs before the listener opens, and it has no override.
 
-That downgrades the refusal to a prominent startup warning. Non-clustering
-(single-node / dev) nodes are never gated. The secure fix is mutual TLS below.
+The listener admits only authenticated peers in these configurations:
+
+| Configuration | What it gives |
+| --- | --- |
+| Peer authentication (`cluster.peer_auth.methods`) | Only holders of the cluster key connect. Traffic is not encrypted or signed. |
+| Peer authentication with TLS | The same, and traffic is encrypted. |
+| Mutual TLS with a private cluster CA | Only holders of a certificate of the CA connect, and traffic is encrypted. |
+
+A node with `cluster.enabled = off` starts no peer listener and is never
+gated; use that setting for a node that runs alone.
+
+The gate reads the configuration of the node it runs on. It does not check
+that the trusted CA is private, and it does not check the other nodes.
+
+## Enabling peer authentication
+
+Every node holds the same key. A peer proves that it holds the key before the
+node reads any other frame from it.
+
+1. Make a key:
+
+   ```
+   openssl rand -hex 32
+   ```
+
+2. On every node, set in `bondy.conf`:
+
+   ```
+   cluster.peer_auth.methods = hmac_secret
+   cluster.peer_auth.secret  = <the key>
+   ```
+
+3. Stop the whole cluster and start it with the new configuration. A node
+   that requires authentication and a node that does not cannot connect.
+
+To rotate the key without changing every node at once, use the
+`gossip_keyring` method and `cluster.peer_auth.keyring`.
+
+Peer authentication does not encrypt or sign the traffic that follows it.
+Someone on the network path between two nodes can read that traffic and add
+frames to it. Where the network between the nodes is not private, also enable
+TLS.
 
 ## Enabling mutual TLS with a private cluster CA
 
@@ -56,8 +96,7 @@ That downgrades the refusal to a prominent startup warning. Non-clustering
    ```
 
    With `verify_peer` on both sides + a shared private CA, only nodes presenting
-   a CA-signed certificate can join the peer plane — the gate is then satisfied
-   and Bondy starts without `allow_insecure`.
+   a CA-signed certificate can join the peer plane, and the gate is satisfied.
 
 3. Bind the peer plane to a private interface, never `0.0.0.0`:
 

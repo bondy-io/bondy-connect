@@ -232,7 +232,7 @@ fun(Conf0) ->
         Socket = lists:foldl(
             fun
                 ({[_, _, _, Name, "socket", "sndbuf"], Val}, SAcc) ->
-                    [{sndbuff, Val} | SAcc];
+                    [{sndbuf, Val} | SAcc];
                 ({[_, _, _, Name, "socket", "recbuf"], Val}, SAcc) ->
                     [{recbuf, Val} | SAcc]
             end,

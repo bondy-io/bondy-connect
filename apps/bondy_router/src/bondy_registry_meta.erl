@@ -41,9 +41,11 @@ distributed query. This module runs that query:
   group from the local entries and the RIB stubs, then that group's oldest
   entry, read locally or from the one node whose stub summary is earliest.
 
-- **`page_members/4`** — the same walk with a different projection: each value
-  is the `{node, session_id}` of a callee/subscriber rather than the entry
-  itself. Backs `bondy.registration.callee.list`.
+- **`page/4`** — the walk for a `t:scope/0`. The `{members, _}` and
+  `{members_of, _}` scopes walk the same entries with a different projection.
+  Each value is the `{node, session_id}` of a callee or subscriber, not the
+  entry itself. `page/4` backs `bondy.registration.callee.list`,
+  `bondy.registration.list_callees` and `bondy.subscription.list_subscribers`.
 
 - **`count/3`** — answered from RIB summaries alone (local matches plus the sum
   of the per-node summary `count`s), with no fan-out.
@@ -67,8 +69,7 @@ from its own local registry. The node-local leg reads full entries
 %% Bumped whenever the cursor payload encoding or the node-walk order changes,
 %% so a cursor minted by an older release is rejected as stale rather than
 %% paged wrongly.
--define(SCHEMA_VSN, 1).
--define(FP_BYTES, 16).
+-define(SCHEMA_VSN, 2).
 %% Per-node request timeout for the distributed legs. The overall get-by-id
 %% deadline (`?GET_DEADLINE`) is a backstop above it: every worker replies
 %% within `?NODE_TIMEOUT` (a partisan call always returns or times out), so the
@@ -88,25 +89,39 @@ from its own local registry. The node-local leg reads full entries
 -type entry_type() :: bondy_registry_entry:entry_type().
 -type page_opts() :: #{
     limit := pos_integer(),
-    cursor => binary() | undefined
+    cursor => bondy_pagination:cursor() | undefined
 }.
+-doc """
+What a paginated walk enumerates:
+- `list`: the entries of the whole realm;
+- `{match, Uri}`: the entries that match `Uri`;
+- `{members, all}`: the members of the whole realm;
+- `{members, Uri}`: the members of the entries stored under exactly
+  `(Uri, exact)`;
+- `{members_of, Id}`: the members of the registration or subscription `Id`,
+  under the match policy it was made with.
+""".
+-type scope() ::
+    list | {match, uri()} | {members, all | uri()} | {members_of, id()}.
 
 %% The source-defined payload carried inside the bondy_pagination cursor is
 %% `#{nodes := [node()], after_id := id() | undefined}` — the frozen remaining
 %% node list (head = current) and the intra-node keyset position.
 
 -export_type([page_opts/0]).
+-export_type([scope/0]).
 
 %% API
 -export([best_match/3]).
 -export([count/3]).
 -export([count_members/3]).
 -export([default_page_size/0]).
+-export([fingerprint/3]).
 -export([get/3]).
 -export([list/3]).
 -export([list_members/3]).
 -export([lookup/4]).
--export([page_members/4]).
+-export([page/4]).
 -export([match/4]).
 -export([max_page_size/0]).
 -export([max_results/0]).
@@ -129,11 +144,15 @@ from its own local registry. The node-local leg reads full entries
 
 -doc """
 A cluster-wide keyset page of the entries of `Type` in `RealmUri`, in
-node-then-`EntryId` order. `Opts` is a `t:page_opts/0`: `limit` (required) and
-`cursor` (the wire binary from a prior page's `next`, or absent for the first
-page). Returns `{ok, bondy_pagination:result_set()}` whose `values` are the
-external entry maps (`bondy_registry_entry:to_external/2`, `wamp_meta`), or
-`{error, stale | malformed}` for a bad cursor.
+node-then-`EntryId` order. `Opts` is a `t:page_opts/0`:
+- `limit` is required;
+- `cursor` is the `next` of a prior page, decoded with `fingerprint/3` of
+  `list`. It is absent for the first page.
+
+Returns `{ok, bondy_pagination:result_set()}`, whose `values` are the
+external entry maps (`bondy_registry_entry:to_external/2`, `wamp_meta`).
+Returns `{error, stale}` for a cursor of another walk. Returns
+`{error, malformed}` for a cursor whose position this walk does not mint.
 """.
 -spec list(
     Type :: entry_type(),
@@ -143,7 +162,7 @@ external entry maps (`bondy_registry_entry:to_external/2`, `wamp_meta`), or
     {ok, bondy_pagination:result_set()} | {error, stale | malformed}.
 
 list(Type, RealmUri, Opts) ->
-    do_page(Type, RealmUri, ?ALL, entry, Opts).
+    page(Type, RealmUri, list, Opts).
 
 -doc """
 As `list/3`, but restricted to the entries whose registered or subscribed
@@ -160,7 +179,7 @@ router would route `Uri` to. Same page shape and cursor discipline as
     {ok, bondy_pagination:result_set()} | {error, stale | malformed}.
 
 match(Type, RealmUri, Uri, Opts) when is_binary(Uri) ->
-    do_page(Type, RealmUri, Uri, entry, Opts).
+    page(Type, RealmUri, {match, Uri}, Opts).
 
 -doc """
 The registration a `CALL` to `Uri` would be routed to: the oldest entry of the
@@ -283,16 +302,24 @@ lookup(Type, RealmUri, Uri, Policy) when is_binary(Uri) ->
     ).
 
 -doc """
-As `list_members/3`, but addressed by URI rather than by entry id, and pairing
-each session id with the node that holds it — `{Nodestring, SessionId}`.
+Returns one cluster-wide keyset page of the walk `Scope`. The scope `list`
+pages as `list/3` does, and `{match, Uri}` pages as `match/4` does. The
+`{members, _}` and `{members_of, _}` scopes page members, not entries. Each
+member is a session ID paired with the node that holds it.
 
-`Uri` is either a procedure/topic URI (the members of the entries stored under
-exactly `(Uri, exact)`) or the atom `all` (every member in the realm). A
-pattern entry that would route `Uri` is not one of its members.
+For `{members, Query}`, `Query` is a procedure or topic URI, or the atom
+`all`. A URI selects the members of the entries stored under exactly
+`(Uri, exact)`. A pattern entry that would route `Uri` is not one of its
+members. `all` selects every member in the realm.
 
-Same cursor discipline, node walk and `page_opts()` as `list/3` and `match/4` —
-this is the same keyset walk with a different projection, not a second
-mechanism.
+For `{members_of, Id}`, `page/4` resolves `Id` to its `(Uri, Policy)` key on
+every page, with `get/3`. It returns `{error, not_found}` or
+`{error, unavailable}` as `get/3` does, including when the entry goes away
+between two pages.
+
+A member walk is the same keyset walk as `list/3`, with a different
+projection. Its cursors carry a different fingerprint, so the cursor of one
+walk is `stale` for the other.
 
 Values are `#{node => Nodestring, session_id => Id}`. The node is the point:
 `list_members/3` returns a bare union of session ids because its caller (the
@@ -313,18 +340,42 @@ Two consequences of paging an ENTRY-keyed walk, both deliberate:
   registry's id-ordered enumeration cannot provide. For a de-duplicated set
   scoped to ONE registration, use `list_members/3`.
 """.
--spec page_members(
+-spec page(
     Type :: entry_type(),
     RealmUri :: uri(),
-    Query :: uri() | all,
+    Scope :: scope(),
     Opts :: page_opts()
 ) ->
-    {ok, bondy_pagination:result_set()} | {error, stale | malformed}.
+    {ok, bondy_pagination:result_set()}
+    | {error, stale | malformed | not_found | unavailable}.
 
-page_members(Type, RealmUri, all, Opts) ->
-    do_page(Type, RealmUri, ?ALL, callee, Opts);
-page_members(Type, RealmUri, Uri, Opts) when is_binary(Uri) ->
-    do_page(Type, RealmUri, {Uri, ?EXACT_MATCH}, callee, Opts).
+page(Type, RealmUri, {members_of, Id} = Scope, Opts) ->
+    %% The id is the stable name, so this clause resolves its key on every
+    %% page.
+    with_resolved_key(Type, RealmUri, Id, fun(Uri, Policy) ->
+        walk(Type, RealmUri, {Uri, Policy}, callee, Scope, Opts)
+    end);
+page(Type, RealmUri, Scope, Opts) ->
+    {Query, Kind} = scope(Scope),
+    walk(Type, RealmUri, Query, Kind, Scope, Opts).
+
+-doc """
+Returns the fingerprint of every cursor of the walk `Scope` over `Type` in
+`RealmUri`. A caller decodes a wire cursor with it
+(`bondy_pagination:decode_cursor/2`). It then passes the decoded cursor to
+`list/3`, `match/4` or `page/4`. A cursor of another walk, realm or release is
+`stale`.
+""".
+-spec fingerprint(Type :: entry_type(), RealmUri :: uri(), Scope :: scope()) ->
+    binary().
+
+fingerprint(Type, RealmUri, Scope) ->
+    %% The scope names the projection as well as the query. So the entry walk
+    %% refuses a cursor of the member walk for the same realm
+    %% (`bondy_registry_meta_cluster_SUITE:cluster_member_cursor_is_not_interchangeable`).
+    bondy_pagination:source_fingerprint(
+        {?MODULE, ?SCHEMA_VSN, Type, RealmUri, Scope}
+    ).
 
 -doc "Default page size for the `bondy.*` paginated procedures.".
 -spec default_page_size() -> pos_integer().
@@ -487,18 +538,13 @@ code_change(_OldVsn, State, _Extra) ->
 %% =============================================================================
 
 %% @private
-%% The `cursor := _` clause MUST come first: a map pattern matches on a subset
-%% of keys, so `#{limit := Limit}` also matches a map that carries `cursor`. If
-%% it came first it would re-match its own defaulted output and loop forever.
-do_page(Type, RealmUri, Query, Kind, #{limit := Limit, cursor := Cursor}) when
+%% One keyset page of the walk over `Query`, with the projection `Kind`. The
+%% cursors of the page carry the fingerprint of `Scope`.
+walk(Type, RealmUri, Query, Kind, Scope, #{limit := Limit} = Opts) when
     is_integer(Limit) andalso Limit > 0
 ->
-    %% `Kind` is part of the fingerprint so a cursor minted by
-    %% `bondy.registration.callee.list` can never be resumed by
-    %% `bondy.registration.list` for the same realm and query: the walks agree
-    %% but the projections do not, and the caller would silently get the other
-    %% procedure's values.
-    Fingerprint = fingerprint(Type, RealmUri, Query, Kind),
+    Fingerprint = fingerprint(Type, RealmUri, Scope),
+    Cursor = maps:get(cursor, Opts, undefined),
     case resume(Fingerprint, Type, RealmUri, Query, Cursor) of
         {ok, Nodes, AfterId} ->
             %% Over-fetch one past the page so `has_more` needs no count.
@@ -508,26 +554,60 @@ do_page(Type, RealmUri, Query, Kind, #{limit := Limit, cursor := Cursor}) when
             {ok, finalize(Fingerprint, Kind, Nodes, Tagged, Limit)};
         {error, _} = Error ->
             Error
-    end;
-do_page(Type, RealmUri, Query, Kind, #{limit := Limit} = Opts) when
-    is_integer(Limit) andalso Limit > 0
-->
-    do_page(Type, RealmUri, Query, Kind, Opts#{cursor => undefined}).
+    end.
 
 %% @private
-%% First page: freeze the node set. Resume: decode the cursor and read back the
-%% frozen remaining node list and the intra-node keyset position.
+%% Maps a `t:scope/0` that needs no lookup to the internal `Query` and the
+%% projection of its walk. `Query` is `?ALL`, a URI to match, or an exact
+%% `{Uri, Policy}` key.
+scope(list) -> {?ALL, entry};
+scope({match, Uri}) when is_binary(Uri) -> {Uri, entry};
+scope({members, all}) -> {?ALL, callee};
+scope({members, Uri}) when is_binary(Uri) -> {{Uri, ?EXACT_MATCH}, callee}.
+
+%% @private
+%% First page: freeze the node set. Resume: read back the frozen remaining
+%% node list and the intra-node keyset position from the decoded cursor.
 resume(_Fingerprint, Type, RealmUri, Query, undefined) ->
     {ok, node_set(Type, RealmUri, Query), undefined};
-resume(Fingerprint, _Type, _RealmUri, _Query, Bin) when is_binary(Bin) ->
-    case bondy_pagination:decode_cursor(Fingerprint, Bin) of
-        {ok, Cursor} ->
-            #{nodes := Nodes, after_id := AfterId} =
-                bondy_pagination:payload(Cursor),
-            {ok, Nodes, AfterId};
-        {error, _} = Error ->
-            Error
+resume(Fingerprint, _Type, _RealmUri, _Query, Cursor) ->
+    case bondy_pagination:fingerprint(Cursor) of
+        Fingerprint ->
+            walk_position(bondy_pagination:payload(Cursor));
+        Other when is_binary(Other) ->
+            {error, stale}
     end.
+
+%% @private
+%% A cursor is wire input, and its fingerprint is not a secret. So this
+%% function refuses a payload that `finalize/5` does not mint.
+%% It keeps the walk to the nodes that this node knows. A forged list then
+%% cannot make the walk call an arbitrary node, or call one node twice.
+%% The walk drops a node that left after the cursor was minted, as it drops
+%% an unreachable node. `AfterId` is a position in the entries of the head
+%% node, so it goes with that node.
+walk_position(#{nodes := Nodes, after_id := AfterId} = Payload) when
+    map_size(Payload) == 2,
+    is_list(Nodes),
+    (AfterId == undefined orelse is_integer(AfterId))
+->
+    Distinct = length(lists:usort(Nodes)) == length(Nodes),
+    case Distinct andalso lists:all(fun erlang:is_atom/1, Nodes) of
+        true ->
+            Known = all_nodes(),
+            case [N || N <- Nodes, lists:member(N, Known)] of
+                [Head | _] = Kept when Head == hd(Nodes) ->
+                    {ok, Kept, AfterId};
+                Kept ->
+                    {ok, Kept, undefined}
+            end;
+        false ->
+            {error, malformed}
+    end;
+walk_position(#{}) ->
+    {error, malformed};
+walk_position(Payload) when not is_map(Payload) ->
+    {error, malformed}.
 
 %% @private
 %% Walk `Nodes` in order, pulling up to the remaining `Need` items from each,
@@ -952,7 +1032,7 @@ finalize(Fingerprint, Kind, Nodes, Tagged, Limit) ->
 %% where sessionless entries are dropped — so a page can be shorter than
 %% `limit` while `has_more` stays true. `usort` deduplicates a session holding
 %% several matching registrations WITHIN the page; across pages it can recur
-%% (see `page_members/4`).
+%% (see `page/4`).
 values(entry, Tagged) ->
     [External || {_Node, {_Id, External}} <- Tagged];
 values(callee, Tagged) ->
@@ -1006,10 +1086,3 @@ rib_nodes(Nodestrings) ->
         [],
         Nodestrings
     ).
-
-%% @private
-fingerprint(Type, RealmUri, Query, Kind) ->
-    Full = crypto:hash(
-        sha256, term_to_binary({?SCHEMA_VSN, Type, RealmUri, Query, Kind})
-    ),
-    binary:part(Full, 0, ?FP_BYTES).

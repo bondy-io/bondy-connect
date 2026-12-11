@@ -208,18 +208,22 @@ empty_relation({_Db, T, _Sup, _Dir}) ->
         {ok, []}, bondy_relation:fold(Rel, ?R, fun(X, A) -> [X | A] end, [])
     ).
 
-%% partition cursor: encode/decode round-trips, resuming yields a DISJOINT
-%% next page, and a cursor minted under a different mode/schema is rejected.
+%% Partition cursor. The wire form round-trips under `fingerprint/2`, and the
+%% resumed page shares no row with the first. `list/3` refuses, without
+%% raising, a cursor that has one of these:
+%% - a different mode;
+%% - another realm;
+%% - a position that the relation does not mint.
 partition_cursor_roundtrip({_Db, T, _Sup, _Dir}) ->
     _ = put_users(T, 15),
     Rel = relation(T),
     {ok, #{values := V1, next := Cursor}} =
         bondy_relation:list(Rel, ?R, #{limit => 5}),
     ?assertNotEqual(undefined, Cursor),
-    Wire = bondy_relation:encode_cursor(Cursor),
-    ?assert(is_binary(Wire)),
-    ?assertEqual({ok, Cursor}, bondy_relation:decode_cursor(Rel, Wire)),
-    {ok, Decoded} = bondy_relation:decode_cursor(Rel, Wire),
+    Wire = bondy_pagination:encode_cursor(Cursor),
+    FP = bondy_relation:fingerprint(Rel, ?R),
+    ?assertEqual({ok, Cursor}, bondy_pagination:decode_cursor(FP, Wire)),
+    {ok, Decoded} = bondy_pagination:decode_cursor(FP, Wire),
     {ok, #{values := V2}} =
         bondy_relation:list(Rel, ?R, #{limit => 5, cursor => Decoded}),
     K1 = [K || {K, _} <- V1],
@@ -227,15 +231,41 @@ partition_cursor_roundtrip({_Db, T, _Sup, _Dir}) ->
     ?assertEqual(5, length(K1)),
     ?assertEqual(5, length(K2)),
     ?assertEqual([], [K || K <- K2, lists:member(K, K1)]),
-    ?assertEqual(
-        {error, malformed},
-        bondy_relation:decode_cursor(Rel, <<"!!not-base64!!">>)
-    ),
-    %% a cursor minted under global mode ⇒ stale on a partition relation
+    %% A cursor minted under global mode is stale on a partition relation.
     {ok, #{next := GC}} =
         bondy_relation:list(relation_global(T), ?R, #{limit => 5}),
-    GWire = bondy_relation:encode_cursor(GC),
-    ?assertEqual({error, stale}, bondy_relation:decode_cursor(Rel, GWire)).
+    ?assertEqual(
+        {error, stale},
+        bondy_relation:list(Rel, ?R, #{limit => 5, cursor => GC})
+    ),
+    %% A cursor of this realm is stale in another realm. It does not resume
+    %% there at a shard and a key that mean nothing.
+    ?assertNotEqual(FP, bondy_relation:fingerprint(Rel, <<"other.realm">>)),
+    ?assertEqual(
+        {error, stale},
+        bondy_relation:list(Rel, <<"other.realm">>, #{
+            limit => 5, cursor => Cursor
+        })
+    ),
+    %% A position the relation could not have minted, under its fingerprint.
+    NShards = bondy_db:shard_count(T),
+    [
+        ?assertEqual(
+            {error, malformed},
+            bondy_relation:list(Rel, ?R, #{
+                limit => 5, cursor => bondy_pagination:new_cursor(FP, P)
+            }),
+            P
+        )
+     || P <- [
+            #{key => <<"k">>},
+            #{key => <<"k">>, shard => NShards},
+            #{key => <<"k">>, shard => -1},
+            #{key => k, shard => 0},
+            #{key => <<"k">>, shard => 0, extra => 1},
+            {key, <<"k">>}
+        ]
+    ].
 
 %% global cursor: resuming yields the exact next key-ordered page, and a
 %% different-schema cursor is rejected as stale.
@@ -244,9 +274,10 @@ global_cursor_roundtrip({_Db, T, _Sup, _Dir}) ->
     Rel = relation_global(T),
     {ok, #{next := Cursor}} = bondy_relation:list(Rel, ?R, #{limit => 5}),
     ?assertNotEqual(undefined, Cursor),
-    Wire = bondy_relation:encode_cursor(Cursor),
-    ?assertEqual({ok, Cursor}, bondy_relation:decode_cursor(Rel, Wire)),
-    {ok, Decoded} = bondy_relation:decode_cursor(Rel, Wire),
+    Wire = bondy_pagination:encode_cursor(Cursor),
+    FP = bondy_relation:fingerprint(Rel, ?R),
+    {ok, Decoded} = bondy_pagination:decode_cursor(FP, Wire),
+    ?assertEqual(Cursor, Decoded),
     {ok, #{values := Vs}} =
         bondy_relation:list(Rel, ?R, #{limit => 5, cursor => Decoded}),
     ?assertEqual(
@@ -260,7 +291,21 @@ global_cursor_roundtrip({_Db, T, _Sup, _Dir}) ->
         mode => global,
         schema => some_other_schema
     }),
-    ?assertEqual({error, stale}, bondy_relation:decode_cursor(Other, Wire)).
+    ?assertEqual(
+        {error, stale},
+        bondy_pagination:decode_cursor(
+            bondy_relation:fingerprint(Other, ?R), Wire
+        )
+    ),
+    ?assertEqual(
+        {error, malformed},
+        bondy_relation:list(Rel, ?R, #{
+            limit => 5,
+            cursor => bondy_pagination:new_cursor(FP, #{
+                key => <<"k">>, shard => 0
+            })
+        })
+    ).
 
 %% The default mode (no `mode` opt) is `partition`: its cursor is accepted by
 %% an explicit-partition relation and rejected by a global one.
@@ -271,10 +316,15 @@ default_mode_is_partition({_Db, T, _Sup, _Dir}) ->
     }),
     {ok, #{next := Cursor}} = bondy_relation:list(Default, ?R, #{limit => 5}),
     ?assertNotEqual(undefined, Cursor),
-    Wire = bondy_relation:encode_cursor(Cursor),
-    ?assertEqual({ok, Cursor}, bondy_relation:decode_cursor(relation(T), Wire)),
+    ?assertMatch(
+        {ok, _},
+        bondy_relation:list(relation(T), ?R, #{limit => 5, cursor => Cursor})
+    ),
     ?assertEqual(
-        {error, stale}, bondy_relation:decode_cursor(relation_global(T), Wire)
+        {error, stale},
+        bondy_relation:list(relation_global(T), ?R, #{
+            limit => 5, cursor => Cursor
+        })
     ).
 
 %% =============================================================================

@@ -148,8 +148,12 @@ or a reply the protocol already encoded.
 Both, because both are output for the same client on the same transport, and
 splitting them across two structures is what let a reply produced LATER be
 delivered FIRST. See the `One queue` section above.
+
+`{final, Bin}` is an encoded reply that is the last message of the session:
+the ABORT or GOODBYE `bondy_http_transport_session` queues when the router
+closes it. A reader delivers it and nothing after it.
 """.
--type queued() :: wamp_message() | {encoded, binary()}.
+-type queued() :: wamp_message() | {encoded, binary()} | {final, binary()}.
 
 -export_type([enqueue_opts/0]).
 -export_type([queued/0]).
@@ -324,7 +328,7 @@ and counters are decremented atomically.
 -spec dequeue_batch(
     TransportId :: binary(),
     MaxN :: pos_integer()
-) -> [wamp_message()].
+) -> [queued()].
 
 dequeue_batch(TransportId, MaxN) when
     is_binary(TransportId) andalso is_integer(MaxN) andalso MaxN > 0
@@ -397,7 +401,7 @@ tables() ->
 %% bytes it is. `erlang:external_size/1' on the same binary reports the size of
 %% its EXTERNAL TERM encoding, larger and for no purpose here; it stays for a
 %% record, where there is nothing better to measure until a consumer encodes it.
-size_of({encoded, Bin}) ->
+size_of({Tag, Bin}) when Tag =:= encoded; Tag =:= final ->
     %% `erlang:' qualified: this module exports its own `byte_size/1', so the
     %% bare call is an ambiguous auto-import.
     erlang:byte_size(Bin);

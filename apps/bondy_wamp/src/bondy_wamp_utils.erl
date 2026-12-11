@@ -13,6 +13,7 @@ option/details maps against their key specifications.
 
 -export([rand_uniform/0]).
 -export([is_valid_id/1]).
+-export([is_text/1]).
 -export([validate_id/1]).
 -export([validate_map/3]).
 -export([validate_map/4]).
@@ -34,6 +35,21 @@ rand_uniform() ->
 is_valid_id(N) when is_integer(N) andalso N >= 0 andalso N =< ?MAX_ID ->
     true;
 is_valid_id(_) ->
+    false.
+
+-doc """
+Returns `true` if `Term` is an atom or a binary that is valid UTF-8.
+
+CBOR and MessagePack carry a byte string where WAMP defines a string, and both
+decode to a binary.
+""".
+-spec is_text(term()) -> boolean().
+
+is_text(Term) when is_atom(Term) ->
+    true;
+is_text(Term) when is_binary(Term) ->
+    is_binary(unicode:characters_to_binary(Term, utf8, utf8));
+is_text(_) ->
     false.
 
 validate_id(Id) ->

@@ -430,7 +430,7 @@ overlay_wamp_api_lifecycle(_) ->
     {ok, #result{args = [Doc]}} =
         api_call(?MASTER_REALM, <<"bondy.mcp.overlay.get">>, [Id]),
 
-    {ok, #result{args = [Listed]}} =
+    {ok, #result{args = [#{<<"values">> := Listed}]}} =
         api_call(?MASTER_REALM, <<"bondy.mcp.overlay.list">>, []),
     ?assert(lists:member(Doc, Listed)),
 

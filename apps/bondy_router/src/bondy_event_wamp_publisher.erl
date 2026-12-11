@@ -373,7 +373,12 @@ async_handle_event({[bondy, export, Type], #{filename := File}}, Ref) when
                 stop -> ?BONDY_EXPORT_FINISHED;
                 exception -> ?BONDY_EXPORT_FAILED
             end,
-        bondy_broker:publish(ReqId, #{}, Topic, [File], #{}, Ctxt)
+        %% `bondy_export` keeps the path as a list for `disk_log`; its
+        %% validators admit only text, so this answers a binary here and in
+        %% the import clause
+        %% (`bondy_export_SUITE:topics_carry_the_path_as_a_string`).
+        Path = unicode:characters_to_binary(File),
+        bondy_broker:publish(ReqId, #{}, Topic, [Path], #{}, Ctxt)
     end,
     {ok, {Fun, undefined}};
 async_handle_event(
@@ -391,7 +396,8 @@ async_handle_event(
                 stop -> ?BONDY_EXPORT_IMPORT_FINISHED;
                 exception -> ?BONDY_EXPORT_IMPORT_FAILED
             end,
-        bondy_broker:publish(ReqId, #{}, Topic, [File], #{}, Ctxt)
+        Path = unicode:characters_to_binary(File),
+        bondy_broker:publish(ReqId, #{}, Topic, [Path], #{}, Ctxt)
     end,
     {ok, {Fun, undefined}};
 async_handle_event(_, _) ->

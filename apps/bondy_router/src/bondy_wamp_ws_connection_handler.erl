@@ -105,8 +105,10 @@ WebSocket subprotocol registry.
     | {module(), cowboy_req:req(), state(), timeout(), hibernate}.
 
 init(Req0, RouteState) ->
-    %% This callback is called from the temporary (HTTP) request process and
-    %% the websocket_ callbacks from the connection process.
+    %% On HTTP/1.1 this callback runs in the temporary request process and
+    %% the websocket_ callbacks in the connection process. On HTTP/2 all of
+    %% them run in the process of the stream, and the streams of one
+    %% connection share its connection process.
 
     %% `RouteState' is built once per listener by `bondy_http_services',
     %% which always sets `protocols' and `config', so no configuration
@@ -234,8 +236,8 @@ websocket_init(#state{protocol_state = undefined} = State) ->
     },
     {[Frame], State};
 websocket_init(#state{protocol_state = PSt} = State) ->
-    %% Connection processes are the highest fan-in mailboxes on a pub/sub
-    %% workload (one EVENT per subscription per publication).
+    %% The process that runs these callbacks has the highest fan-in mailbox
+    %% on a pub/sub workload (one EVENT per subscription per publication).
     _ = erlang:process_flag(
         message_queue_data,
         bondy_config:get([wamp_connection, message_queue_data], off_heap)
@@ -252,7 +254,10 @@ websocket_init(#state{protocol_state = PSt} = State) ->
     ?LOG_INFO(#{description => "Established connection with client."}),
 
     ok = bondy_telemetry:socket_open(wamp, ws),
-    State1 = State#state{start_time = erlang:monotonic_time(second)},
+    State1 = State#state{
+        start_time = erlang:monotonic_time(second),
+        protocol_state = bondy_wamp_protocol:start_auth_timer(PSt)
+    },
 
     maybe_hibernate([], reset_ping(State1), control).
 
@@ -303,13 +308,7 @@ websocket_handle({T, Data}, #state{frame_type = T} = State0) ->
             Cmds = data_frames(T, L) ++ [close],
             {Cmds, disable_ping(State)};
         {stop, Reason, L, ProtoState} ->
-            self() ! {stop, Reason},
-            State = State0#state{
-                protocol_state = ProtoState,
-                shutdown_reason = Reason
-            },
-            Cmds = data_frames(T, L) ++ [{shutdown_reason, Reason}, close],
-            {Cmds, disable_ping(State)}
+            router_abort(Reason, L, State0#state{protocol_state = ProtoState})
     end;
 websocket_handle(Data, State) ->
     %% We ignore this message and carry on listening
@@ -348,6 +347,14 @@ websocket_info({timeout, Ref, ping_timeout}, #state{ping_tref = Ref} = State) ->
     }),
     %% We will retry or fail depending on retry configuration and state
     maybe_send_ping(State);
+websocket_info({timeout, Ref, auth_timeout}, State0) ->
+    PSt0 = State0#state.protocol_state,
+    case bondy_wamp_protocol:handle_auth_timeout(Ref, PSt0) of
+        {noreply, PSt} ->
+            {[], State0#state{protocol_state = PSt}};
+        {stop, Reason, L, PSt} ->
+            router_abort(Reason, L, State0#state{protocol_state = PSt})
+    end;
 websocket_info({timeout, Ref, Msg}, State) ->
     ?LOG_DEBUG(#{
         description => "Received unknown timeout",
@@ -496,6 +503,16 @@ timed_outbound(T, M, State) ->
             websocket, erlang:monotonic_time(microsecond) - Started, Depth
         )
     end.
+
+%% @private
+%% Sends the router's ABORT, then closes. `Reason` is the ABORT's reason URI,
+%% kept for `terminate/3`'s log line.
+router_abort(Reason, L, State0) ->
+    self() ! {stop, Reason},
+    State = State0#state{shutdown_reason = Reason},
+    T = State#state.frame_type,
+    Cmds = data_frames(T, L) ++ [{shutdown_reason, Reason}, close],
+    {Cmds, disable_ping(State)}.
 
 %% @private
 handle_outbound(T, M, State) ->

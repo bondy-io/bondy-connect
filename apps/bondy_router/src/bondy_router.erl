@@ -185,19 +185,17 @@ route(M, #{session := _} = Ctxt) when
     %% get the same subscription back. Same for UNSUBSCRIBE.
     %% REVIEW An alternative approach would be for this to be handled async and
     %% a pool of register servers to block.
-    ok = sync_forward({M, Ctxt}),
-    {ok, Ctxt};
+    outcome(sync_forward({M, Ctxt}), Ctxt);
 route(M, #{session := _} = Ctxt) when
     is_record(M, register) orelse is_record(M, unregister)
 ->
-    %% Sync, to preserve the RPC ordering WAMP RFC 11.2 requires: REGISTERED
-    %% reaches the Callee before any INVOCATION for that procedure, because
-    %% the callee is blocked until the reply. A callee with a second
-    %% connection may still receive an invocation through it first. Same for
-    %% UNREGISTER. This relies on Erlang's causal delivery of messages between
-    %% two processes, also across nodes.
-    ok = sync_forward({M, Ctxt}),
-    {ok, Ctxt};
+    %% Sync, so that the callee handles nothing else until the dealer has
+    %% answered. REGISTERED is the reply the dealer returns, which the
+    %% callee's process writes before it reads the INVOCATIONs in its mailbox
+    %% (`bondy_wamp_protocol_SUITE:an_acknowledgement_precedes_what_it_announces`).
+    %% A callee with a second connection may still receive an invocation
+    %% through it first. Same for UNREGISTER.
+    outcome(sync_forward({M, Ctxt}), Ctxt);
 route(M, #{session := _} = Ctxt) ->
     %% PUBLISH, YIELD, CANCEL and ERROR carry
     %% per-source ordering obligations: events from one publisher reach each
@@ -326,6 +324,8 @@ acknowledge_message(_) ->
 %% later, unless it ends the session.
 outcome(ok, Ctxt) ->
     {ok, Ctxt};
+outcome({reply, Reply}, Ctxt) ->
+    {reply, Reply, Ctxt};
 outcome({stop, Abort}, Ctxt) ->
     {stop, Abort, Ctxt}.
 
@@ -409,7 +409,8 @@ These are messages sent by Caller or Publisher only i.e. client-to-router
 direction.
 This function is called by `async_forward/2`.
 """.
--spec sync_forward(event()) -> ok | {stop, wamp_abort()}.
+-spec sync_forward(event()) ->
+    ok | {reply, wamp_message()} | {stop, wamp_abort()}.
 
 sync_forward({#subscribe{} = M, Ctxt}) ->
     bondy_broker:forward(M, Ctxt);

@@ -222,13 +222,8 @@ create_and_delete_are_not_published(_) ->
     Register = bondy_wamp_message:register(
         1, #{}, <<"com.test.meta.app.proc">>
     ),
-    ok = bondy_dealer:forward(Register, Ctxt),
-    RegId =
-        receive
-            {?BONDY_REQ, _, ?REALM, #registered{registration_id = Id}} -> Id
-        after 5000 ->
-            error(registered_timeout)
-        end,
+    {reply, #registered{registration_id = RegId}} =
+        bondy_dealer:forward(Register, Ctxt),
     #event{subscription_id = OnRegister} = await_event(5000),
     ok = bondy_dealer:unregister(RegId, ?REALM),
     #event{subscription_id = OnUnregister} = await_event(5000),

@@ -80,19 +80,11 @@ Returns `{error, {message_too_large, Size, Max}}` for a message larger than
 holds a term the serializer cannot write. Either refusal concerns that message
 alone, and the connection stays usable.
 
-The function recognises a term that the serializer cannot write by the
-exception that the serializer raises for it:
+`bondy_wamp_encoding:try_encode/2` decides what is unencodable; any other
+exception propagates, such as the `badarg` raised for a term that is not a
+WAMP record.
 
-- json raises `{unsupported_type, _}`, `{invalid_byte, _}`, or
-  `function_clause` in module `json`;
-- msgpack and cbor raise `{badarg, _}`;
-- msgpack and cbor raise `badarg` from `erlang:length/1` for an improper
-  list.
-
-Any other exception propagates. One example is the `badarg` that
-`bondy_wamp_encoding` raises for a term that is not a WAMP record.
-
-`bondy_connect_codec_SUITE` measures these exceptions on OTP 29 for each
+`bondy_connect_codec_SUITE` measures these refusals on OTP 29 for each
 serializer. `prop_bondy_connect_codec` generates arguments and keyword
 arguments inside and outside the WAMP data model, and checks that the function
 writes or refuses each one and never raises.
@@ -108,32 +100,16 @@ writes or refuses each one and never raises.
         | {unencodable, bondy_connect_framing:serializer()}}.
 
 serialize(Msg, Enc, Max) ->
-    try iolist_to_binary(bondy_wamp_encoding:encode(Msg, Enc)) of
-        Payload ->
+    case bondy_wamp_encoding:try_encode(Msg, Enc) of
+        {ok, IOData} ->
+            Payload = iolist_to_binary(IOData),
             Size = byte_size(Payload),
             case Size =< Max of
                 true -> {ok, Payload};
                 false -> {error, {message_too_large, Size, Max}}
-            end
-    catch
-        error:{unsupported_type, _} ->
-            {error, {unencodable, Enc}};
-        error:{invalid_byte, _} ->
-            {error, {unencodable, Enc}};
-        error:function_clause:Stacktrace ->
-            [{Mod, _, _, _} | _] = Stacktrace,
-            case Mod =:= json of
-                true -> {error, {unencodable, Enc}};
-                false -> erlang:raise(error, function_clause, Stacktrace)
             end;
-        error:{badarg, _} ->
-            {error, {unencodable, Enc}};
-        error:badarg:Stacktrace ->
-            [{Mod, Fun, _, _} | _] = Stacktrace,
-            case {Mod, Fun} =:= {erlang, length} of
-                true -> {error, {unencodable, Enc}};
-                false -> erlang:raise(error, badarg, Stacktrace)
-            end
+        {error, {unencodable, Enc}} = Error ->
+            Error
     end.
 
 -doc "Serialize a WAMP record with `serialize/3` and frame it.".

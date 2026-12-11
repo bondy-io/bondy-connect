@@ -54,6 +54,7 @@ all() ->
         too_many_recipients_are_refused,
         encoded_size_is_checked_exactly,
         rate_limit_refuses_transiently,
+        rate_limit_rate_is_per_second,
         queue_full_refuses_transiently,
         %% Dormancy
         dormant_node_reports_not_configured
@@ -470,6 +471,23 @@ rate_limit_refuses_transiently(_) ->
     %% And the first one was allowed: a limiter that refused everything would
     %% satisfy the assertion above just as well.
     ?assertMatch({ok, _}, hd(Results)).
+
+-doc """
+`rate_limit.rate` is messages per second.
+
+`limited` allows one message a second with a burst of one. A second message
+50 ms after the first finds less than a tenth of a token, so it is refused. A
+rate read as messages per millisecond would have refilled the bucket 50 times
+over.
+""".
+rate_limit_rate_is_per_second(_) ->
+    ok = bondy_rate_limiter:forget({bondy_mail, ~"limited"}),
+    Send = fun() ->
+        bondy_mail:send_async(?REALM, (base())#{~"relay" => ~"limited"})
+    end,
+    ?assertMatch({ok, _}, Send()),
+    ok = timer:sleep(50),
+    ?assertMatch({error, {transient, rate_limited, _}}, Send()).
 
 -doc """
 A full queue refuses rather than blocking the caller.

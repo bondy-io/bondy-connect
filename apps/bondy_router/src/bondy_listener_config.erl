@@ -34,6 +34,9 @@ rather than a silently bound phantom listener.
 """.
 
 -type transport() :: tcp | tls | uds.
+%% How the authentication freshness fence applies on a listener: to every
+%% authentication, to none, or to every one except those into the master realm.
+-type auth_fence() :: on | off | master_realm.
 -type protocol() :: http | wamp_rawsocket | bridge_relay.
 -type bind() :: {port, inet:port_number()} | {path, file:filename()}.
 
@@ -45,13 +48,16 @@ rather than a silently bound phantom listener.
     protocol := protocol(),
     services := [atom()],
     enabled := boolean(),
+    auth_fence := auth_fence(),
     start_phase := early | normal,
     bind := bind(),
     driver := driver(),
     carriers := #{atom() => carrier()},
     %% Optional: absent when no address was configured and none is derived —
     %% see `resolve_ip/3`.
-    ip => inet:ip_address()
+    ip => inet:ip_address(),
+    %% Optional: absent when the operator set none — see `auth_timeout/2`.
+    auth_timeout => pos_integer() | infinity
 }.
 
 %% One carrier of one listener, fully resolved.
@@ -72,6 +78,7 @@ rather than a silently bound phantom listener.
 
 -export_type([
     t/0,
+    auth_fence/0,
     transport/0,
     protocol/0,
     driver/0,
@@ -692,13 +699,52 @@ resolve_one(Name, Spec, GetFun) ->
             protocol => Protocol,
             services => Services,
             enabled => Enabled,
+            auth_fence => auth_fence(Name, Services, Spec),
             start_phase => maps:get(start_phase, Spec, normal),
             bind => resolve_bind(Name, Transport, Spec),
             driver => Driver,
             carriers => Carriers
         },
-        resolve_ip(Name, Services, Spec)
+        maps:merge(resolve_ip(Name, Services, Spec), auth_timeout(Name, Spec))
     ).
+
+%% @private
+%% How long a connection may go without a session, in milliseconds. Kept only
+%% when the operator set it: `bondy_wamp_protocol' and
+%% `bondy_bridge_relay_server' each apply their own default.
+auth_timeout(Name, Spec) ->
+    case maps:find(auth_timeout, Spec) of
+        {ok, infinity} ->
+            #{auth_timeout => infinity};
+        {ok, T} when is_integer(T), T > 0 ->
+            #{auth_timeout => T};
+        {ok, Other} ->
+            invalid(Name, {invalid_auth_timeout, Other});
+        error ->
+            #{}
+    end.
+
+%% @private
+%% How the authentication freshness fence applies on this listener
+%% (`bondy_auth:security_fence/2`). An operator's value is `on` or `off` for
+%% the whole listener. Without one, a listener that serves the Admin API
+%% exempts the master realm only, so an operator can reach a node whose fence
+%% is closed while users of other realms on the same listener stay fenced;
+%% every other listener is fenced.
+auth_fence(Name, Services, Spec) ->
+    case maps:find(auth_fence, Spec) of
+        {ok, true} ->
+            on;
+        {ok, false} ->
+            off;
+        {ok, Other} ->
+            invalid(Name, {invalid_auth_fence, Other});
+        error ->
+            case lists:member(admin_api, Services) of
+                true -> master_realm;
+                false -> on
+            end
+    end.
 
 %% @private
 %% Both rules are derived from `?RESERVED_INTERNAL' and `?RESERVED_NAMES', so a

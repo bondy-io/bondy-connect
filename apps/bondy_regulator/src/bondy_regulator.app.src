@@ -12,6 +12,8 @@
     {applications, [
         kernel,
         stdlib,
+        %% `bondy_connect_table_manager', which owns the rate limiter's table.
+        bondy_connect_lib,
         %% `alarm_handler', raised to by the memory monitor.
         sasl
     ]},

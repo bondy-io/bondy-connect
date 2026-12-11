@@ -671,16 +671,15 @@ flush(Ref) ->
 rate_limit(Request) ->
     Name = bondy_mail_request:relay(Request),
     case bondy_mail_config:relay(Name) of
-        {ok, #bondy_mail_relay{rate_limit_rate = 0}} ->
-            ok;
         {ok, Relay} ->
-            Opts = #{
-                rate => Relay#bondy_mail_relay.rate_limit_rate,
-                capacity => Relay#bondy_mail_relay.rate_limit_burst
-            },
-            case bondy_rate_limiter:allow({bondy_mail, Name}, Opts) of
-                true -> ok;
-                false -> {error, {transient, rate_limited, Name}}
+            case bondy_mail_config:rate_limit_opts(Relay) of
+                undefined ->
+                    ok;
+                #{} = Opts ->
+                    case bondy_rate_limiter:allow({bondy_mail, Name}, Opts) of
+                        true -> ok;
+                        false -> {error, {transient, rate_limited, Name}}
+                    end
             end;
         {error, no_such_relay} ->
             {error, {permanent, no_such_relay, Name}}

@@ -17,6 +17,9 @@ dispatching the `bondy.user.*`, `bondy.group.*`, `bondy.grant.*` and
 -export([handle_call/3]).
 -export([handle_event/2]).
 
+%% Shared with `bondy_realm_api` for `bondy.realm.grants`.
+-export([grants_reply/3]).
+
 %% =============================================================================
 %% API
 %% =============================================================================
@@ -115,10 +118,14 @@ handle_call(?BONDY_USER_DISABLE, #call{} = M, Ctxt) ->
     end;
 handle_call(?BONDY_USER_LIST, #call{} = M, Ctxt) ->
     [Uri] = bondy_wamp_api_utils:validate_call_args(M, Ctxt, 1),
-
-    Ext = [bondy_rbac_user:to_external(X) || X <- bondy_rbac_user:list(Uri)],
-    R = bondy_wamp_message:result(M#call.request_id, #{}, [Ext]),
-    {reply, R};
+    bondy_wamp_api_utils:page_reply(
+        M,
+        bondy_rbac_user:page_fingerprint(Uri),
+        bondy_wamp_api_utils:map_pager(
+            fun bondy_rbac_user:to_external/1,
+            fun(Limit, Cursor) -> bondy_rbac_user:page(Uri, Limit, Cursor) end
+        )
+    );
 handle_call(?BONDY_USER_UPDATE, #call{} = M, Ctxt) ->
     [Uri, Username, Info] = bondy_wamp_api_utils:validate_call_args(M, Ctxt, 3),
 
@@ -215,13 +222,11 @@ handle_call(?BONDY_USER_REMOVE_GROUPS, #call{} = M, Ctxt) ->
     end;
 handle_call(?BONDY_USER_GRANTS, #call{} = M, Ctxt) ->
     [Uri, Username] = bondy_wamp_api_utils:validate_call_args(M, Ctxt, 2),
-
-    Ext = [
-        bondy_rbac:externalize_grant(X)
-     || X <- bondy_rbac:user_grants(Uri, Username)
-    ],
-    R = bondy_wamp_message:result(M#call.request_id, #{}, [Ext]),
-    {reply, R};
+    grants_reply(
+        M,
+        {?BONDY_USER_GRANTS, Uri, Username},
+        fun() -> bondy_rbac:user_grants(Uri, Username) end
+    );
 %% -----------------------------------------------------------------------------
 %% bondy.group.*
 %% -----------------------------------------------------------------------------
@@ -262,9 +267,14 @@ handle_call(?BONDY_GROUP_GET, #call{} = M, Ctxt) ->
     end;
 handle_call(?BONDY_GROUP_LIST, #call{} = M, Ctxt) ->
     [Uri] = bondy_wamp_api_utils:validate_call_args(M, Ctxt, 1),
-    Ext = [bondy_rbac_group:to_external(X) || X <- bondy_rbac_group:list(Uri)],
-    R = bondy_wamp_message:result(M#call.request_id, #{}, [Ext]),
-    {reply, R};
+    bondy_wamp_api_utils:page_reply(
+        M,
+        bondy_rbac_group:page_fingerprint(Uri),
+        bondy_wamp_api_utils:map_pager(
+            fun bondy_rbac_group:to_external/1,
+            fun(Limit, Cursor) -> bondy_rbac_group:page(Uri, Limit, Cursor) end
+        )
+    );
 handle_call(?BONDY_GROUP_UPDATE, #call{} = M, Ctxt) ->
     [Uri, Name, Info] = bondy_wamp_api_utils:validate_call_args(M, Ctxt, 3),
 
@@ -327,13 +337,11 @@ handle_call(?BONDY_GROUP_REMOVE_GROUPS, #call{} = M, Ctxt) ->
     end;
 handle_call(?BONDY_GROUP_GRANTS, #call{} = M, Ctxt) ->
     [Uri, GroupName] = bondy_wamp_api_utils:validate_call_args(M, Ctxt, 2),
-
-    Ext = [
-        bondy_rbac:externalize_grant(X)
-     || X <- bondy_rbac:group_grants(Uri, GroupName)
-    ],
-    R = bondy_wamp_message:result(M#call.request_id, #{}, [Ext]),
-    {reply, R};
+    grants_reply(
+        M,
+        {?BONDY_GROUP_GRANTS, Uri, GroupName},
+        fun() -> bondy_rbac:group_grants(Uri, GroupName) end
+    );
 %% -----------------------------------------------------------------------------
 %% bondy.grant.*
 %% -----------------------------------------------------------------------------
@@ -388,21 +396,35 @@ handle_call(?BONDY_SOURCE_GET, #call{} = M, _) ->
     {reply, E};
 handle_call(?BONDY_SOURCE_LIST, #call{} = M, Ctxt) ->
     [Uri] = bondy_wamp_api_utils:validate_call_args(M, Ctxt, 1),
-    Ext = [
-        bondy_rbac_source:to_external(S)
-     || S <- bondy_rbac_source:list(Uri)
-    ],
-    R = bondy_wamp_message:result(M#call.request_id, #{}, [Ext]),
-    {reply, R};
+    bondy_wamp_api_utils:page_reply(
+        M,
+        bondy_rbac_source:page_fingerprint(Uri),
+        bondy_wamp_api_utils:map_pager(
+            fun bondy_rbac_source:to_external/1,
+            fun(Limit, Cursor) -> bondy_rbac_source:page(Uri, Limit, Cursor) end
+        )
+    );
 handle_call(?BONDY_SOURCE_MATCH, #call{} = M, Ctxt) ->
-    %% [Uri, Username] or [Uri, Username, IPAddress]
-    L = bondy_wamp_api_utils:validate_call_args(M, Ctxt, 2, 3),
-    Ext = [
-        bondy_rbac_source:to_external(S)
-     || S <- erlang:apply(bondy_rbac_source, match, L)
-    ],
-    R = bondy_wamp_message:result(M#call.request_id, #{}, [Ext]),
-    {reply, R};
+    {Uri, Username, ConnIP} =
+        case bondy_wamp_api_utils:validate_call_args(M, Ctxt, 2, 3) of
+            [U, Name] -> {U, Name, undefined};
+            [U, Name, IP] -> {U, Name, IP}
+        end,
+    bondy_wamp_api_utils:keyset_reply(
+        M,
+        {?BONDY_SOURCE_MATCH, Uri, Username, ConnIP},
+        fun() ->
+            {
+                [
+                    {K, bondy_rbac_source:to_external(S)}
+                 || {K, S} <- bondy_rbac_source:match_entries(
+                        Uri, Username, ConnIP
+                    )
+                ],
+                #{}
+            }
+        end
+    );
 %% -----------------------------------------------------------------------------
 %% bondy.grant.*
 %% -----------------------------------------------------------------------------
@@ -435,6 +457,29 @@ handle_call(_, #call{} = M, _) ->
 
 handle_event(_, _) ->
     ok.
+
+-doc """
+Returns the reply of a grants procedure: one page of the grants that `Grants`
+reads. Each grant is keyed by what it applies to:
+- a resource, for the grants of a user or a group;
+- a role and a resource, for the grants of a realm.
+
+The key is unique within the list, because `bondy_rbac` merges the
+permissions of one key into one grant.
+""".
+-spec grants_reply(wamp_call(), Identity :: term(), fun(() -> [term()])) ->
+    {reply, wamp_result() | wamp_error()}.
+
+grants_reply(M, Identity, Grants) ->
+    bondy_wamp_api_utils:keyset_reply(M, Identity, fun() ->
+        {
+            [
+                {element(1, G), bondy_rbac:externalize_grant(G)}
+             || G <- Grants()
+            ],
+            #{}
+        }
+    end).
 
 %% =============================================================================
 %% PRIVATE

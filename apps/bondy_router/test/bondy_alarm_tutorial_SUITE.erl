@@ -94,7 +94,7 @@ step_2_and_3_the_failing_relay_raises_one_alarm(_) ->
     ?assertMatch(#error{}, send_test_mail()),
     ok = await_alarm(),
 
-    #{~"alarms" := Alarms, ~"nodes" := Nodes} = call(?BONDY_ALARM_LIST, []),
+    #{~"values" := Alarms, ~"nodes" := Nodes} = call(?BONDY_ALARM_LIST, []),
     [A] = [X || X <- Alarms, id_of(X) == [~"mail_relay_down", ?RELAY]],
 
     %% Every field the tutorial's step-3 payload shows, and the three it then
@@ -153,7 +153,8 @@ step_3_further_failures_neither_add_nor_restate_an_alarm(_) ->
 %% entry is what carries "the part the alarm itself does not", and the tutorial
 %% prints it in full.
 step_4_the_catalogue_entry_carries_the_runbook(_) ->
-    #{~"entries" := Entries} = call(?BONDY_ALARM_CATALOGUE, []),
+    #{~"values" := Entries, ~"has_more" := false} =
+        call(?BONDY_ALARM_CATALOGUE, []),
     [E] = [
         X
      || X <- Entries,
@@ -386,7 +387,7 @@ await(Fun, Tag, Deadline) ->
 
 %% @private
 relay_alarms() ->
-    #{~"alarms" := Alarms} = call(?BONDY_ALARM_LIST, []),
+    #{~"values" := Alarms} = call(?BONDY_ALARM_LIST, []),
     [A || A <- Alarms, id_of(A) == [~"mail_relay_down", ?RELAY]].
 
 %% @private

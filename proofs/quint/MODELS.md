@@ -916,13 +916,18 @@ projection's value.
 
 **Question.** The authentication fence (`bondy_auth:security_fence/0`) lets a
 node authenticate only while its view of the security tables was confirmed
-within `max_lag`. Which events may confirm it?
+within `max_lag`. Which events may confirm it, and what may the isolation
+policy add where the fence is read?
 
 **Protocol modelled.** Two nodes; `Revoker` (`"r1"`) revokes a user. A sync
-round (`sync`) pulls a peer's view and confirms the puller. A round with no
-peer (`isolated`) confirms a node with clustering off, and a clustered one only
-under `policy: Proceed`. A partition (`partition`) cuts the nodes apart.
-`commitBumps` makes a local commit (`localCommit`) confirm too.
+round (`sync`) pulls a peer's view and confirms the puller; nothing else
+confirms. The isolation policy is applied where the fence is read (`passes`):
+a node with clustering off always passes, and a clustered node passes while
+its view is confirmed within `MaxLag`, and under `policy: Proceed` also while
+it reaches no peer. A partition (`partition`) cuts the nodes apart.
+`commitBumps` makes a local commit (`localCommit`) confirm too. The model
+covers a fenced listener; one with `listeners.<name>.auth_fence = off` never
+reads the fence.
 
 **Property.** `fenceSafe`: once the revocation is older than `MaxLag`, a node
 whose fence passes has seen it.
@@ -932,19 +937,25 @@ Bounds: `MaxLag = 1`, `MaxTime = 5`.
 | Config | Differs from | Result |
 |---|---|---|
 | `AuthFence_Refuse` | — two clustered nodes, policy `Refuse` | holds; 1,022 distinct states |
-| `AuthFence_Single` | one node, clustering off (`clustered: false`) | holds; 91 |
+| `AuthFence_Single` | one node, clustering off (`clustered: false`) | holds; 21 |
 | `AuthFence_Refuse_CommitBumps` | `AuthFence_Refuse`: a local commit confirms (`commitBumps: true`) | violated in 5 steps (a cut-off node that writes passes without the revocation) |
-| `AuthFence_Proceed` | `AuthFence_Refuse`: policy `Proceed` | violated in 6 steps (the trade-off `Proceed` accepts) |
+| `AuthFence_Proceed` | `AuthFence_Refuse`: policy `Proceed` | violated in 5 steps (the trade-off `Proceed` accepts) |
 
 `AuthFence_Refuse` is not vacuous: checked against an invariant that no node
-passes after the revocation is older than `MaxLag`, the model checker finds one
+passes after the revocation is older than `MaxLag`, the simulator finds one
 that does, by syncing after the revocation.
 
 **Matching test.** `bondy_db_bookie_restart_test` (`assert_ae_targets_kept/3`):
 local writes leave the shards stale, one anti-entropy round confirms them.
 
-**Not established.** The model has two nodes and one revocation. `quorum` is
-not modelled.
+`AuthFence_Proceed_test` also shows that a `Proceed` node stops passing when
+it reaches a peer again and passes once it has synced.
+
+**Not established.** The model has two nodes and one revocation. It does not
+model `quorum`, the refusal while the catalogue has not provisioned the
+security tables, the master-realm exemption of an Admin API listener, a
+change of policy or of a listener's setting at runtime, or the time between
+boot and the first peer connection, during which a `Proceed` node passes.
 
 ## `IndexIntents.qnt` — can a node keep its secondary index without a rebuild after a crash?
 
@@ -1126,3 +1137,90 @@ writes.
 - That a rolled leveled journal file can lose entries a later file keeps is
   read from `leveled_cdb:close_file`, not probed. The `_Subset` instances cover
   it either way.
+
+## `BootstrapDispatch.qnt` — does every instance that needs a bootstrap get one?
+
+**Question.** An instance needs a catalogue bootstrap when it is
+`pre_bootstrap`, or when it is `live` and holds a gap that only an install
+repairs. The scheduler dispatches a bootstrap session, and the peer's reply
+to `get_catalogue_snapshot_init` may be a snapshot, `busy`, an error, or
+`no_snapshot`. Does the instance always end with an install? Is a
+re-bootstrap that was asked for ever dropped before one?
+
+**Protocol modelled.** One requesting instance, two peers (`p1` heads the
+list), one gap. A live round detects the gap and flags a re-bootstrap
+(`detect`). A dispatch asks one peer (`pick`): the head of the candidate
+list under `first`, the next one under `round_robin`; the flagging peer
+heads the candidates. A peer not yet `up`, or one in `NoProjection`, can
+only answer `no_snapshot`; any other peer answers a snapshot (`install`),
+`busy` or an error (`refuse`). `flagAfter` gives what each reply does to the
+flag. Backoff only delays a dispatch and is left out.
+
+Two rule sets:
+
+- `Shipped`: `no_snapshot` runs a plain pull and exits `normal`, which the
+  scheduler reads as a success; every exit except `busy` deletes the flag
+  (`handle_info({'DOWN', ...})`); strategy `first` (the default).
+- `Fixed`: `no_snapshot` is an error, and only an install deletes the flag.
+- `FixedRotate`: `Fixed`, and a session that ends without an install
+  records the peer it asked (`refuser`); the next dispatch starts the
+  candidates after that peer, wrapping, whatever the instance needs the
+  bootstrap for (`rotateAfterRefusal`). An install clears the record. A
+  flag's first dispatch still asks the peer that raised it.
+
+Invariant `requestKept`: a flagged re-bootstrap stays flagged until an
+install. Temporal property `live`: under fairness, the instance ends `live`
+with no gap. `install` is strongly fair, because `refuse` is enabled
+whenever `install` is.
+
+| Instance | Rules | Result |
+|---|---|---|
+| `BootstrapDispatch_Shipped` | `Shipped`; live start; peers in their start window | `requestKept` violated in 4 steps: compact, detect, dispatch to `p1`, and `p1`'s `no_snapshot` drops the flag with the gap open. `live` holds (54 distinct states), because a later round flags the gap again |
+| `BootstrapDispatch_Fixed` | `Fixed`; as above | `requestKept` and `live` hold; 46 distinct states |
+| `BootstrapDispatch_Shipped_NoProjection` | `Shipped`; `pre_bootstrap` start; `p1` has no projection | `live` violated: every dispatch asks `p1`, which answers `no_snapshot` forever. `requestKept` holds only because a `pre_bootstrap` instance never flags |
+| `BootstrapDispatch_Fixed_NoProjection` | `Fixed`; as above | `live` violated by the same loop: the fix alone does not change which peer is asked |
+| `BootstrapDispatch_Fixed_NoProjection_RoundRobin` | `Fixed` with `round_robin` | `requestKept` and `live` hold; 40 distinct states |
+| `BootstrapDispatch_Shipped_Live_NoProjection` | `Shipped`; live start; `p1` has no projection | `requestKept` violated in 4 steps. `live` violated too: `p1`'s `no_snapshot` drops the flag, a later round against `p1` raises it again, forever (52 distinct states) |
+| `BootstrapDispatch_Fixed_Live_NoProjection` | `Fixed`; as above | `requestKept` holds; `live` violated by an 8-state lasso: the flag `p1` raised is kept and every dispatch asks `p1`, while `p2` is up and could serve |
+| `BootstrapDispatch_FixedRotate_Live_NoProjection` | `FixedRotate`; as above | `requestKept` and `live` hold; 60 distinct states |
+| `BootstrapDispatch_FixedRotate_Live_NoProjection3` | `FixedRotate`; three peers, `p1` and `p2` have no projection | `requestKept` and `live` hold; 216 distinct states |
+| `BootstrapDispatch_FixedRotate` | `FixedRotate`; every peer can serve | `requestKept` and `live` hold; 62 distinct states |
+| `BootstrapDispatch_FixedRotate_NoProjection` | `FixedRotate`; `pre_bootstrap` start, no flag; `p1` has no projection | `requestKept` and `live` hold; 56 distinct states. It stands for a live instance that owes an install too: that one also dispatches with no flag (`maybe_dispatch_rebootstrap(Id, undefined, Peers)`) |
+| `BootstrapDispatch_FixedRotate_RoundRobin_NoProjection3` | `FixedRotate` with `round_robin`; `pre_bootstrap` start; three peers, `p1` and `p3` have no projection | `requestKept` and `live` hold; 180 distinct states. With `round_robin` also rotating after a refusal, `live` is violated (64 distinct states): the dispatches never ask `p2` |
+
+Checked with Quint 0.33.1 and TLC, one worker; the `_Live_NoProjection` and
+`FixedRotate` instances, and a re-run of the five above with the same
+results, with Quint 0.35.0. The `run` tests replay the
+`requestKept` counterexample, the drop by `NotReady` (`notReadyDropsFlagTest`)
+and the head-peer loop. A liveness lasso is not a shortest one.
+
+`live` holding is not vacuous. The probe `noFairRun` (`fairness implies
+false`) is violated on `_Shipped`, `_Fixed`, `_Fixed_NoProjection_RoundRobin` and
+the four `FixedRotate` instances: each has a behaviour that satisfies
+`fairness`.
+
+**Matching tests.** `tests/BootstrapDispatch_test.qnt` replays the drop by
+`no_snapshot`, the drop by an error (`NotReady`), the flag kept by `busy`,
+the fixed rules keeping the flag until the install, the flagging peer asked
+again under `Fixed`, and the rotation reaching the one serving peer of three
+under `FixedRotate`. The Erlang test of the flag rule is
+`bondy_oplog_compaction_cluster_SUITE:rebootstrap_request_survives_a_refused_session`.
+
+**Not established.**
+- The model abstracts the detection of a gap to one step. The real
+  detectors need two `frontier_gap` strikes or three `root_unservable_behind`
+  strikes in a window, so the latency a dropped flag costs is not modelled.
+- Whether a peer opened through `bondy_db` can answer `no_snapshot` outside
+  the start window is read from the code, not shown: the responder refuses
+  first while the instance is down or its tables are not registered.
+- In `_Shipped_Live_NoProjection` the flag can be raised by `p1` forever,
+  because `detect` picks its peer with no fairness per peer. The shipped
+  code resumes live rounds against every peer once the flag is dropped, so
+  a round against `p2` may raise it instead; the model does not tell the
+  two apart.
+- The peer list is fixed. The Partisan peer source samples the members at
+  random each tick once the cluster exceeds the fanout; that is not
+  modelled.
+- `random` is not modelled, nor more than three peers, a re-fold mark that
+  owes an install (`bondy_oplog_registry:owes_install/1`), or a session that
+  crashes.

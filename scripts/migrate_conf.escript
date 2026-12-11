@@ -482,7 +482,12 @@ rules() ->
         {{match, ["wamp", "broker", "sharded_subscription"]},
             {drop, unimplemented_why()}},
         {{match, ["wamp", "broker", "subscription_meta_api"]},
-            {drop, unimplemented_why()}},
+            {drop, "the subscription meta API is a build capability, not a"
+                " setting, and the key is gone. Older releases did not"
+                " implement it: the mapping accepted only the word `off' and"
+                " the node announced false. Bondy now implements the"
+                " `wamp.subscription.*' procedures and announces the feature,"
+                " so a client that branches on it will see it appear."}},
         {{match, ["wamp", "broker", "subscription_revocation"]},
             {drop, unimplemented_why()}},
         {{match, ["wamp", "dealer", "call_reroute"]},
@@ -536,6 +541,11 @@ rules() ->
             {drop, progressive_why()}},
         {{match, ["wamp", "dealer", "progressive_call_results"]},
             {drop, progressive_why()}},
+        {{match, ["wamp", "dealer", "progressive_call_invocations"]},
+            {drop, "no release mapped this key. The key older releases mapped"
+                " for progressive call invocations is"
+                " `wamp.dealer.progressive_calls'; its rule says what changed."
+                " The feature is a capability and Bondy announces it."}},
 
         %% ---------------------------------------------------------------------
         %% Removed OIDC provider keys
@@ -638,6 +648,8 @@ rules() ->
         %% `+K false' leave erlang:system_info(kernel_poll) at true.
         {{match, ["erlang", "kernel_polling"]},
             {drop, "+K is inert in erts 16.4; kernel polling is unconditional"}},
+        {{match, ["serializers", "json", "float_format"]},
+            {drop, float_format_why()}},
 
         %% ---------------------------------------------------------------------
         %% erlang.* -> vm.*
@@ -672,8 +684,8 @@ rules() ->
             {manual, [], "set -name in vm.args; the shipped prod and docker"
                 " releases read $BONDY_ERL_NODENAME"}},
         {{match, ["distributed_cookie"]},
-            {manual, [], "set -setcookie in vm.args; the shipped prod and"
-                " docker releases read $BONDY_ERL_DISTRIBUTED_COOKIE"}},
+            {manual, [], "set $BONDY_ERL_DISTRIBUTED_COOKIE; the shipped releases"
+                " write it to $HOME/.erlang.cookie at start"}},
 
         %% ---------------------------------------------------------------------
         %% Logging: a different surface, not a rename
@@ -796,6 +808,11 @@ rules() ->
                     {tail, 1, ["network_timeout"]}
                 ],
                 "there is no bridge.$name.timeout; pick the phase you meant"}},
+        {{match, ["cluster", "tls", "allow_insecure"]},
+            {manual, [],
+                "removed; a node must authenticate its cluster peers: set"
+                " cluster.peer_auth.methods and cluster.peer_auth.secret, or"
+                " use mutual TLS"}},
         {{match, ["cluster", "peer_discovery", "automatic_join"]},
             {manual, [{tail, 1, ["enabled"]}],
                 "the live surface is cluster.peer_discovery.{enabled,type,"
@@ -860,6 +877,13 @@ progressive_why() ->
     " from the router's advertised set, so a client that never announced it is"
     " not treated as supporting it. If you were holding this `off' to stage a"
     " mixed-version upgrade, that is no longer what it did.".
+
+%% Named so that `selftest_removed/1' can compare the reason it finds.
+float_format_why() ->
+    "JSON floats are always written in the shortest form that reads back as"
+    " the same number, as the OTP json module writes them. The other formats"
+    " lost digits, wrote small numbers as 0.0, or failed on large ones; there"
+    " is no setting.".
 
 unimplemented_why() ->
     "this WAMP feature has no implementation in Bondy, so it is a build"
@@ -2553,8 +2577,11 @@ tmp_dir() ->
 %%
 %% 105 includes `security.oidc.providers.oidc-mock.login_path' and
 %% `.redirect_path', which the corpus sets and no schema maps.
+%%
+%% 106 includes `cluster.tls.allow_insecure', which the corpus sets and the
+%% schema no longer maps.
 -define(DIRTY_REF, "8dd090bf^").
--define(DIRTY_EXPECTED, 105).
+-define(DIRTY_EXPECTED, 106).
 
 selftest(SchemaDirs0) ->
     SchemaDirs = resolve_schema_dirs(SchemaDirs0),
@@ -2572,7 +2599,8 @@ selftest(SchemaDirs0) ->
         selftest_reinterpreted(Schema),
         selftest_values(SchemaDirs, {Schema, Validators}),
         selftest_capabilities(Schema),
-        selftest_carrier_paths(Schema)
+        selftest_carrier_paths(Schema),
+        selftest_removed(Schema)
     ],
     case [R || R <- Results, R =/= ok] of
         [] ->
@@ -3069,6 +3097,34 @@ selftest_capabilities(Schema) ->
                      || K <- Misexplained],
                     failed
             end
+    end.
+
+%% A key this release removed is classified as a drop, with its reason. The
+%% dirty corpus cannot show it for a key no file in it sets, and
+%% `selftest_rules/1' skips drop rules, so the key is fed here. Fails if the
+%% rule is missing or misspelled (`no_rule'), or if a schema still maps the key
+%% (no finding at all).
+selftest_removed(Schema) ->
+    Removed = [
+        {"serializers.json.float_format = [{decimals, 16}]\n",
+            ["serializers", "json", "float_format"], "[{decimals, 16}]",
+            float_format_why()}
+    ],
+    Bad = [
+        Key
+     || {Body, Key, Value, Why} <- Removed,
+        classify(conf_from_string("removed", Body), Schema) =/=
+            [{Key, Value, {drop, Why}}]
+    ],
+    case Bad of
+        [] ->
+            out("  removed keys: ~p key~s, each dropped with its reason  OK",
+                [length(Removed), plural(length(Removed))]),
+            ok;
+        _ ->
+            [err("  removed keys: ~s is not dropped with its reason",
+                [key_str(K)]) || K <- Bad],
+            failed
     end.
 
 %% Migrating a file that has nothing to migrate must return it byte for byte.

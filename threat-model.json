@@ -206,10 +206,10 @@
     },
     {
       "component": "f7-cluster-replication",
-      "boundary": "B3 peer plane: node to node, enforced by NOTHING by default",
-      "reachability_precondition": "reachable from bytes a host on the peer plane can send, or from a bridge-relay peer after cryptosign auth",
+      "boundary": "B3 peer plane: node to node, enforced by peer authentication before any other frame is read; a clustered node with an unauthenticated listener does not start; confidentiality and integrity only with TLS",
+      "reachability_precondition": "reachable from bytes an authenticated peer can send, or from a bridge-relay peer after cryptosign auth",
       "provenance": "documented",
-      "source": "schema/bondy.schema:4334-4343"
+      "source": "deployment/CLUSTER_MTLS.md The startup safety gate; apps/bondy_router/src/bondy_router_app.erl guard_peer_plane/0"
     },
     {
       "component": "f8-storage-at-rest",
@@ -435,11 +435,11 @@
     {
       "entry_point": "partisan-peer-message",
       "parameter": "replicated-crdt-bytes",
-      "attacker_controllable": "yes",
+      "attacker_controllable": "conditional",
       "component": "f7-cluster-replication",
       "provenance": "documented",
-      "source": "deployment/CLUSTER_MTLS.md Securing the Bondy cluster peer plane; schema/bondy.schema:4334-4343",
-      "caller_must_enforce": "isolate the peer network, or enable TLS with verify_peer and a private CA"
+      "source": "deployment/CLUSTER_MTLS.md The startup safety gate; apps/bondy_router/src/bondy_router_app.erl guard_peer_plane/0",
+      "caller_must_enforce": "configure peer authentication or mutual TLS, keep the keys secret, and keep a peer plane without TLS on a private network; only an authenticated peer gets past the authentication exchange of a clustered node's listener; a clustered node with an unauthenticated listener does not start"
     },
     {
       "entry_point": "bridge-relay-link",
@@ -473,14 +473,14 @@
     "assumes": [
       "Erlang/OTP 29 or later; releases ship OTP 29",
       "BEAM process isolation: per-session state lives in a process, not shared mutable memory",
-      "the cluster peer plane sits on a private, operator-controlled network (load-bearing)",
+      "a cluster peer plane that runs without TLS sits on a private, operator-controlled network; the Erlang distribution port is not published",
       "the data directory is private to the Bondy user; the release image runs non-root",
       "clocks are roughly synchronized; hybrid logical clocks tolerate bounded skew"
     ],
     "does_not": [
       "spawn OS child processes on any request path (scan not exhaustive; a dependency could)",
       "inspect, validate, or sanitize application call arguments or event payloads",
-      "authenticate cluster peers by default",
+      "encrypt or sign cluster peer traffic without TLS",
       "encrypt realm signing keys at rest by default"
     ],
     "provenance": "inferred",
@@ -492,16 +492,20 @@
       "authenticated-low-privilege-client",
       "malicious-callee",
       "llm-agent-via-mcp",
-      "bridge-relay-peer"
+      "bridge-relay-peer",
+      "unauthenticated-host-reaching-peer-port",
+      "peer-plane-on-path-attacker-with-tls",
+      "local-user-of-loopback-only-node"
     ],
     "out_of_scope": [
       "peer-plane-on-path-attacker",
       "operator-master-realm-admin",
-      "host-or-container-compromise"
+      "host-or-container-compromise",
+      "erlang-cookie-holder"
     ],
-    "threshold": "none. Replication is CRDT-based with no quorum, no voting, and no Byzantine tolerance; a single rogue peer with peer-plane access can inject security state.",
+    "threshold": "none. Replication is CRDT-based with no quorum, no voting, and no Byzantine tolerance; a single admitted peer can inject security state and run code on the node.",
     "provenance": "documented",
-    "source": "schema/bondy.schema:4334-4343"
+    "source": "deployment/CLUSTER_MTLS.md The startup safety gate; maintainer rulings, 2026-11 and 2026-12-11"
   },
   "properties_provided": [
     {
@@ -617,12 +621,20 @@
       "source": "apps/bondy_mcp/src/bondy_mcp_http_handler.erl moduledoc s5.2"
     },
     {
-      "property": "cluster-insecure-refusal",
-      "conditions": "fires only when cluster.peer_discovery.enabled is on",
-      "violation_symptom": "bad-data-accepted",
+      "property": "peer-plane-gate",
+      "conditions": "a node with cluster.enabled = on refuses to start when its peer listener would admit an unauthenticated peer (no cluster.peer_auth.methods without anonymous, and no cluster TLS with verify_peer in both roles), whatever address the listener binds, loopback included; no override. A node with cluster.enabled = off starts no peer listener and is not gated. Reads this node's configuration only. The 2026-11 loopback-only exemption was withdrawn by the maintainer on 2026-12-11 (Q32 superseded). Partisan implements the exchange; a flaw there violates this property.",
+      "violation_symptom": "integrity-bypass",
       "severity_tier": "security",
       "provenance": "documented",
-      "source": "deployment/CLUSTER_MTLS.md Securing the Bondy cluster peer plane; schema/bondy.schema:4334-4343"
+      "source": "deployment/CLUSTER_MTLS.md The startup safety gate; apps/bondy_router/src/bondy_router_app.erl guard_peer_plane/0"
+    },
+    {
+      "property": "no-fixed-cookie",
+      "conditions": "docker, prod and prod_named releases started through the release script; the cookie is $HOME/.erlang.cookie, random when the operator sets none; as strong as the value the operator sets",
+      "violation_symptom": "integrity-bypass",
+      "severity_tier": "security",
+      "provenance": "documented",
+      "source": "priv/hooks/pre_start_cookie; CHANGELOG.md 1.2.2 Action required"
     },
     {
       "property": "proxy-trust-bounded",
@@ -780,17 +792,24 @@
   "properties_not_provided": [
     {
       "property": "peer-plane",
-      "reason": "Partisan node-to-node traffic only; not client listeners and not the cryptosign-authenticated bridge relay. Rests on a STATED limit.",
+      "reason": "confidentiality or integrity of Partisan node-to-node traffic WITHOUT TLS; peer authentication does not encrypt or sign the frames that follow. Supported only on a private network. Does not cover peer authentication itself, which is claimed (peer-plane-gate). Not client listeners and not the bridge relay.",
+      "false_friend": true,
+      "provenance": "documented",
+      "source": "maintainer ruling, 2026-11"
+    },
+    {
+      "property": "dist-port",
+      "reason": "any protection of the Erlang distribution port beyond the cookie; the port listens on every interface, its traffic is not encrypted, and whoever holds the cookie is treated like an operator",
       "false_friend": false,
       "provenance": "documented",
-      "source": "deployment/CLUSTER_MTLS.md Securing the Bondy cluster peer plane; schema/bondy.schema:4334-4343"
+      "source": "maintainer ruling, 2026-11"
     },
     {
       "property": "byzantine-tolerance",
-      "reason": "no quorum or voting; a single rogue peer with peer-plane access can inject security state",
+      "reason": "no quorum or voting; a single admitted peer can inject security state and run code on the node",
       "false_friend": false,
       "provenance": "documented",
-      "source": "deployment/CLUSTER_MTLS.md Securing the Bondy cluster peer plane; schema/bondy.schema:4334-4343"
+      "source": "deployment/CLUSTER_MTLS.md The startup safety gate; apps/bondy_router/src/bondy_router_app.erl guard_peer_plane/0"
     },
     {
       "property": "at-rest-plaintext",
@@ -899,7 +918,8 @@
     }
   ],
   "downstream_responsibilities": [
-    "bind the peer port to a private interface, or enable cluster TLS with verify_peer and a private cluster CA; TLS without verify_peer does not discharge this",
+    "configure peer authentication or mutual TLS on every node and keep the key or the CA key secret; keep a peer plane without TLS on a private network",
+    "do not publish or route the Erlang distribution port; if you set BONDY_ERL_DISTRIBUTED_COOKIE use a long random value",
     "set security.admin_user.password before first boot, and the same value on every node of a cluster",
     "leave security.allow_anonymous_user at local unless anonymous access from the network is intended",
     "never run a production realm with security_enabled false; it disables authentication and RBAC for that realm",
@@ -924,9 +944,9 @@
       "instead": "create users, groups, and grants and leave security enabled; treat the quick-start realm as disposable"
     },
     {
-      "pattern": "binding the Partisan peer port to 0.0.0.0 or routing it over a shared network to join distant nodes",
-      "why_unsafe": "The peer plane is unauthenticated and plaintext by default. It carries replicated credentials and realm signing keys, and there is no quorum to outvote a rogue peer.",
-      "instead": "use a bridge relay, which is cryptosign-authenticated and per-realm, and keep the peer plane on one private network"
+      "pattern": "binding the Partisan peer port to 0.0.0.0 or routing it over a shared network to join nodes in different trust domains",
+      "why_unsafe": "Every node that holds the cluster key or a certificate of the cluster CA can run code on every other node, and there is no quorum to outvote a rogue peer. Without TLS the plane also carries replicated credentials and realm signing keys in the clear.",
+      "instead": "use a bridge relay, which is cryptosign-authenticated and per-realm, and keep the peer plane for nodes of one trust domain"
     },
     {
       "pattern": "enabling proxy_protocol while leaving trusted_proxies empty, collapsing every request onto the balancer's address",
@@ -988,7 +1008,7 @@
 
   ],
   "confidence": {
-    "documented": 179,
+    "documented": 188,
     "inferred": 0
   },
   "build_variants": [
@@ -998,7 +1018,7 @@
       "effect": "voids peer-plane",
       "discouraged": false,
       "provenance": "documented",
-      "source": "schema/bondy.schema:4319-4323"
+      "source": "schema/bondy.schema cluster.tls.enabled"
     },
     {
       "name": "cluster.tls.server.verify",
@@ -1006,7 +1026,7 @@
       "effect": "voids peer-plane",
       "discouraged": false,
       "provenance": "documented",
-      "source": "schema/bondy.schema:4366-4370"
+      "source": "schema/bondy.schema cluster.tls.server.verify"
     },
     {
       "name": "cluster.tls.client.verify",
@@ -1014,15 +1034,15 @@
       "effect": "voids peer-plane",
       "discouraged": false,
       "provenance": "documented",
-      "source": "schema/bondy.schema:4401-4404"
+      "source": "schema/bondy.schema cluster.tls.client.verify"
     },
     {
-      "name": "cluster.tls.allow_insecure",
-      "default": "off",
-      "effect": "voids cluster-insecure-refusal",
+      "name": "cluster.peer_auth.methods",
+      "default": "unset",
+      "effect": "preserves peer-plane-gate",
       "discouraged": false,
       "provenance": "documented",
-      "source": "deployment/CLUSTER_MTLS.md Securing the Bondy cluster peer plane; schema/bondy.schema:4334-4343"
+      "source": "deployment/CLUSTER_MTLS.md The startup safety gate; apps/bondy_router/src/bondy_router_app.erl guard_peer_plane/0"
     },
     {
       "name": "security.allow_anonymous_user",

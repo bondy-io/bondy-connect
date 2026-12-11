@@ -11,14 +11,18 @@ as its first argument, so a master-realm session can read any realm; the
 only.
 
 The enumerations are **paginated** (`bondy.registration.list|match`,
-`bondy.subscription.list|match`, `bondy.registration.callee.list`): a thin
-adapter over `bondy_registry_meta` reads the `limit` / `cursor` KWArgs (bounded
-by `bondy_registry_meta:{default,max}_page_size/0`), runs the distributed
-keyset page, and externalises it with `bondy_pagination:to_external/1`.
+`bondy.subscription.list|match`, `bondy.registration.callee.list`). Each one
+runs a `bondy_registry_meta:page/4` walk through
+`bondy_wamp_api_utils:page_reply/4`. The page sizes are
+`bondy_registry_meta:{default,max}_page_size/0`.
 
-The procedures addressed by an id (`bondy.registration.get|list_callees|
-count_callees`, `bondy.subscription.get|list_subscribers|count_subscribers`)
-return what their `wamp.*` namesakes return for the caller's realm.
+`bondy.registration.list_callees` and `bondy.subscription.list_subscribers`
+page the members of one entry through the same walk. Each member is a
+`#{node, session_id}`.
+
+The other procedures addressed by an id (`bondy.registration.get|
+count_callees`, `bondy.subscription.get|count_subscribers`) return what their
+`wamp.*` namesakes return for the caller's realm.
 """.
 -behaviour(bondy_wamp_api).
 
@@ -48,13 +52,20 @@ return what their `wamp.*` namesakes return for the caller's realm.
 %% -----------------------------------------------------------------------------
 handle_call(?BONDY_REGISTRATION_LIST, M, Ctxt) ->
     [RealmUri] = bondy_wamp_api_utils:validate_call_args(M, Ctxt, 1),
-    reply_page(M, paginated_list(registration, RealmUri, M));
+    page(M, registration, RealmUri, list);
 handle_call(?BONDY_REGISTRATION_MATCH, M, Ctxt) ->
     [RealmUri, Uri] = bondy_wamp_api_utils:validate_call_args(M, Ctxt, 2),
-    reply_page(M, paginated_match(registration, RealmUri, Uri, M));
+    page(M, registration, RealmUri, {match, Uri});
 handle_call(?BONDY_REGISTRATION_CALLEE_LIST, M, Ctxt) ->
-    Args = bondy_wamp_api_utils:validate_call_args(M, Ctxt, 1, 2),
-    reply_page(M, paginated_callees(Args, M));
+    %% The callees of a realm (1 argument) or of a procedure (2 arguments).
+    %% `bondy_dealer:callees/1,2` is not used: under write-only RIB, it
+    %% answers with the entries of the serving node only.
+    case bondy_wamp_api_utils:validate_call_args(M, Ctxt, 1, 2) of
+        [RealmUri] ->
+            page(M, registration, RealmUri, {members, all});
+        [RealmUri, ProcedureUri] ->
+            page(M, registration, RealmUri, {members, ProcedureUri})
+    end;
 handle_call(?BONDY_REGISTRATION_GET, M, Ctxt) ->
     [RealmUri, Id] = bondy_wamp_api_utils:validate_call_args(M, Ctxt, 2),
     reply_value(
@@ -67,14 +78,7 @@ handle_call(?BONDY_REGISTRATION_GET, M, Ctxt) ->
     );
 handle_call(?BONDY_REGISTRATION_LIST_CALLEES, M, Ctxt) ->
     [RealmUri, Id] = bondy_wamp_api_utils:validate_call_args(M, Ctxt, 2),
-    reply_value(
-        M,
-        registration,
-        Id,
-        bondy_registry_meta:list_members(
-            registration, RealmUri, Id
-        )
-    );
+    page(M, registration, RealmUri, {members_of, Id});
 handle_call(?BONDY_REGISTRATION_COUNT_CALLEES, M, Ctxt) ->
     [RealmUri, Id] = bondy_wamp_api_utils:validate_call_args(M, Ctxt, 2),
     reply_value(
@@ -90,10 +94,10 @@ handle_call(?BONDY_REGISTRATION_COUNT_CALLEES, M, Ctxt) ->
 %% -----------------------------------------------------------------------------
 handle_call(?BONDY_SUBSCRIPTION_LIST, M, Ctxt) ->
     [RealmUri] = bondy_wamp_api_utils:validate_call_args(M, Ctxt, 1),
-    reply_page(M, paginated_list(subscription, RealmUri, M));
+    page(M, subscription, RealmUri, list);
 handle_call(?BONDY_SUBSCRIPTION_MATCH, M, Ctxt) ->
     [RealmUri, Uri] = bondy_wamp_api_utils:validate_call_args(M, Ctxt, 2),
-    reply_page(M, paginated_match(subscription, RealmUri, Uri, M));
+    page(M, subscription, RealmUri, {match, Uri});
 handle_call(?BONDY_SUBSCRIPTION_GET, M, Ctxt) ->
     [RealmUri, Id] = bondy_wamp_api_utils:validate_call_args(M, Ctxt, 2),
     reply_value(
@@ -106,14 +110,7 @@ handle_call(?BONDY_SUBSCRIPTION_GET, M, Ctxt) ->
     );
 handle_call(?BONDY_SUBSCRIPTION_LIST_SUBSCRIBERS, M, Ctxt) ->
     [RealmUri, Id] = bondy_wamp_api_utils:validate_call_args(M, Ctxt, 2),
-    reply_value(
-        M,
-        subscription,
-        Id,
-        bondy_registry_meta:list_members(
-            subscription, RealmUri, Id
-        )
-    );
+    page(M, subscription, RealmUri, {members_of, Id});
 handle_call(?BONDY_SUBSCRIPTION_COUNT_SUBSCRIBERS, M, Ctxt) ->
     [RealmUri, Id] = bondy_wamp_api_utils:validate_call_args(M, Ctxt, 2),
     reply_value(
@@ -142,77 +139,33 @@ reply_value(M, Type, Id, Result) ->
     end.
 
 %% @private
-reply_page(M, {ok, PageMap}) ->
-    R = bondy_wamp_message:result(M#call.request_id, #{}, [PageMap]),
-    {reply, R};
-reply_page(M, {error, Reason}) ->
-    E = bondy_wamp_api_utils:error(Reason, M),
-    {reply, E}.
-
-%% @private
-%% A cluster-wide keyset page of the realm's entries of `Type`, externalised for
-%% the wire. Distributed and paginated via `bondy_registry_meta`.
-paginated_list(Type, RealmUri, M) ->
-    externalise(
-        fun() -> bondy_registry_meta:list(Type, RealmUri, page_opts(M)) end
-    ).
-
-%% @private
-paginated_match(Type, RealmUri, Uri, M) ->
-    externalise(
-        fun() ->
-            bondy_registry_meta:match(Type, RealmUri, Uri, page_opts(M))
-        end
-    ).
-
-%% @private
-%% The callees of a realm (1 arg) or of a procedure (2 args), as
-%% `#{node, session_id}`. Paginated and cluster-wide like the four procedures
-%% above. Reading it through `bondy_dealer:callees/1,2` instead would reach
-%% `bondy_registry:match/3,4`, which under write-only RIB answers with the
-%% SERVING node's entries only — silently omitting every callee living
-%% elsewhere, and growing less complete as the cluster grows.
-paginated_callees([RealmUri], M) ->
-    paginated_callees(RealmUri, all, M);
-paginated_callees([RealmUri, ProcedureUri], M) ->
-    paginated_callees(RealmUri, ProcedureUri, M).
-
-%% @private
-paginated_callees(RealmUri, Query, M) ->
-    externalise(
-        fun() ->
-            bondy_registry_meta:page_members(
-                registration, RealmUri, Query, page_opts(M)
-            )
-        end
-    ).
-
-%% @private
-externalise(Fun) ->
-    try Fun() of
-        {ok, ResultSet} ->
-            {ok, bondy_pagination:to_external(ResultSet)};
-        {error, _} = Error ->
-            Error
-    catch
-        Class:Reason:Stacktrace ->
-            ?LOG_ERROR(#{
-                class => Class,
-                reason => Reason,
-                stacktrace => Stacktrace
-            }),
-            {error, Reason}
-    end.
-
-%% @private
-%% Keyset pagination from the `limit` and `cursor` KWArgs. The bounds are the
-%% engine's, not this module's.
-page_opts(M) ->
-    #{
-        limit => bondy_wamp_api_utils:page_limit(
-            M,
+%% One cluster-wide keyset page of the walk `Scope`. The page sizes are the
+%% ones `bondy_registry_meta` configures, not the shared ones.
+page(M, Type, RealmUri, Scope) ->
+    bondy_wamp_api_utils:page_reply(
+        M,
+        {
             bondy_registry_meta:default_page_size(),
             bondy_registry_meta:max_page_size()
-        ),
-        cursor => bondy_wamp_api_utils:page_cursor(M)
-    }.
+        },
+        bondy_registry_meta:fingerprint(Type, RealmUri, Scope),
+        fun(Limit, Cursor) ->
+            Opts = #{limit => Limit, cursor => Cursor},
+            case bondy_registry_meta:page(Type, RealmUri, Scope, Opts) of
+                {ok, _} = OK ->
+                    OK;
+                {error, Reason} = Error when
+                    Reason == stale; Reason == malformed
+                ->
+                    Error;
+                {error, Reason} when
+                    Reason == not_found; Reason == unavailable
+                ->
+                    %% Only the `{members_of, Id}` walk resolves an id.
+                    {members_of, Id} = Scope,
+                    bondy_wamp_api_utils:entry_result(
+                        Type, Id, {error, Reason}
+                    )
+            end
+        end
+    ).

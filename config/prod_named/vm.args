@@ -4,7 +4,13 @@
 
 -name bondy
 
--setcookie bondy
+## No -setcookie here: the node reads its cookie from $HOME/.erlang.cookie.
+## The pre_start_cookie hook writes that file from
+## BONDY_ERL_DISTRIBUTED_COOKIE, or with a random cookie when the variable is
+## not set and the file has no content.
+## Bondy uses the cookie only for `bondy-connect remote_console` and the
+## `ping` and `stop` commands, which connect the same way. Nodes cluster over
+## Partisan and share no cookie.
 
 ## Explicit connections only.
 -connect_all false

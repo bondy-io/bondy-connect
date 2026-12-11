@@ -271,7 +271,7 @@ publisher_context(RealmUri) ->
 off_the_wire(Enc, M) ->
     Bin = iolist_to_binary(bondy_wamp_encoding:encode(M, Enc)),
     {[Decoded], <<>>} = bondy_wamp_encoding:decode(subprotocol(Enc), Bin),
-    ?assertMatch({Enc, _}, bondy_wamp_message:partial(Decoded)),
+    ?assertEqual(Enc, element(1, bondy_wamp_message:partial(Decoded))),
     Decoded.
 
 %% @private

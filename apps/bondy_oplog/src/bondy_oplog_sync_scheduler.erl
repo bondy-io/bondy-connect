@@ -19,6 +19,12 @@ Periodic `gen_server` that, on each tick, asks
 — for each — invokes the configured peer source and dispatches a sync
 session to each peer.
 
+The tick reads each instance's state from `bondy_oplog_registry` and sends
+no request to an instance, so an instance that is busy or stuck cannot hold
+the tick or exit the scheduler
+(`bondy_oplog_sync_scheduler_SUITE:a_suspended_instance_does_not_hold_the_tick`,
+`a_suspended_throttled_instance_does_not_hold_the_tick`).
+
 ## Configuration
 
 Read from app env at boot:
@@ -84,7 +90,8 @@ raise it and each session pulls a smaller batch.
 
 Every spawned session — bootstrap and live alike — is tracked and monitored
 in a named ETS table keyed by session Pid, with the entry tagged by kind and
-(for live) peer: `{Pid, InstanceId, bootstrap | live, Peer | undefined}`.
+(for live) peer:
+`{Pid, InstanceId, bootstrap | live, Peer | undefined, StartedAtMs}`.
 The total row count is the in-flight count the cap reads (fresh per
 dispatch, so the cap holds across instances within a tick). Entries are
 removed when the session process exits (monitored via `erlang:monitor/2`);
@@ -201,8 +208,8 @@ this is a constant, pointless load — the dominant steady-state cost of
 running AAE.
 
 The throttle (default on; disable with `live_sync_adaptive = false`)
-makes the live-sync cadence adaptive per instance, using the instance's
-in-memory MST root as a free change detector:
+makes the live-sync cadence adaptive per instance, using the root of the MST
+the instance publishes to `bondy_oplog_registry` as a change detector:
 
 - While the local root is moving — a local write, data arriving via
   normal replication, or a prior sync catching up — the instance
@@ -262,13 +269,33 @@ holds a snapshot covering the reclaimed pages — but any member does:
 reclamation only ever discards what EVERY member confirmed holding.
 While the re-bootstrap session is in flight no live syncs are dispatched
 for the instance (they would fail with the same reason and waste cap
-slots). The flag is dropped when the session ends, so a failed re-bootstrap
-re-enters via the normal live path — the next unavailable pull re-flags it,
-and the bootstrap backoff paces the retries. A session the peer refused
-because it serves as many bootstraps as it may
-(`bondy_oplog_catalogue_cursor:mint/7`) keeps the flag: nothing was tried,
-and the same re-bootstrap is dispatched again after the backoff
-(`bondy_registry_rib_restart_SUITE:refused_rebootstrap_stays_scheduled`).
+slots). Only an install drops the flag: a bootstrap session exits `normal`
+only after one, including one whose trailing sync round failed. A session
+that ends any other way — refused `busy`
+(`bondy_oplog_catalogue_cursor:mint/7`), answered `no_snapshot`, failed
+with an error — keeps it, and the re-bootstrap is dispatched again after
+the bootstrap backoff (`bondy_registry_rib_restart_SUITE:
+refused_rebootstrap_stays_scheduled`, `bondy_oplog_compaction_cluster_SUITE:
+rebootstrap_request_survives_a_refused_session`; model
+`BootstrapDispatch.qnt`, `requestKept`).
+
+Under `first`, every bootstrap dispatch after a session that installed
+nothing asks the peer after the one that session asked, in the peer list,
+wrapping: a flagged re-bootstrap, an owed install and a `pre_bootstrap`
+instance alike. A peer that keeps refusing would otherwise be asked forever,
+and a flagged or owed instance runs no live sync meanwhile
+(`bondy_oplog_compaction_cluster_SUITE:rebootstrap_moves_past_a_refusing_peer`,
+`owed_install_moves_past_a_refusing_peer`; model `FixedRotate`, `live`).
+`round_robin` and `random` already move on, and ignore the refusal
+(`round_robin_asks_every_peer_after_refusals`).
+
+A stopped instance takes its scheduler state with it
+(`bondy_oplog:stop_instance/2`, `forget_instance/1`), including a pending
+re-bootstrap request: the request belongs to the running instance, as across
+a node restart. A restarted instance's live rounds flag the gap again
+(`maybe_flag_rebootstrap/3`); an owed install is kept by the instance itself
+(`bondy_oplog_registry:owes_install/1`)
+(`bondy_oplog_sync_scheduler_SUITE:stopped_instance_leaves_no_scheduler_state`).
 
 ## Re-bootstrap on a standing frontier gap
 
@@ -344,6 +371,7 @@ pull.
 -export([set_interval_ms/1]).
 -export([info/0]).
 -export([inflight_for/1]).
+-export([forget_instance/1]).
 -export([default_dispatch/2]).
 
 -define(RR_TAB, bondy_oplog_sync_scheduler_rr).
@@ -353,6 +381,7 @@ pull.
 -define(LOAD_TAB, bondy_oplog_sync_scheduler_load).
 -define(REBOOTSTRAP_TAB, bondy_oplog_sync_scheduler_rebootstrap).
 -define(GAP_STRIKE_TAB, bondy_oplog_sync_scheduler_gap_strikes).
+-define(REFUSER_TAB, bondy_oplog_sync_scheduler_refusers).
 %% A `frontier_gap` only schedules a rebootstrap on the SECOND consecutive
 %% strike for the same (instance, peer) within this window; a successful round
 %% clears the count. A single verdict is evidence of compacted-past-me history
@@ -514,6 +543,24 @@ inflight_for(InstanceId) ->
      || [Pid, Kind, Peer, StartedAt] <- Rows
     ].
 
+-doc """
+Drops everything the scheduler holds for `InstanceId`: its in-flight
+sessions, retry backoff, live-sync window, round-robin counter, gap
+strikes, last refuser and pending re-bootstrap request. Called when the
+instance is stopped (`bondy_oplog:stop_instance/2`).
+
+The in-flight rows go too, so the `'DOWN'` of a session still running
+against the stopped instance finds no row and records nothing. Such a
+session no longer counts against `max_inflight_bootstraps` or
+`aae_max_concurrency`.
+
+A cast, so a node whose tree never started the scheduler drops it.
+""".
+-spec forget_instance(instance_id()) -> ok.
+
+forget_instance(InstanceId) ->
+    gen_server:cast(?MODULE, {forget_instance, InstanceId}).
+
 %% =============================================================================
 %% gen_server CALLBACKS
 %% =============================================================================
@@ -527,6 +574,7 @@ init(Opts) ->
     _ = ensure_table(?LOAD_TAB),
     _ = ensure_table(?REBOOTSTRAP_TAB),
     _ = ensure_table(?GAP_STRIKE_TAB),
+    _ = ensure_table(?REFUSER_TAB),
     Dispatch =
         case maps:find(dispatch, Opts) of
             {ok, V} ->
@@ -604,6 +652,23 @@ handle_call(_Req, _From, State) ->
 
 handle_cast(tick, State) ->
     {noreply, run_tick(State)};
+handle_cast({forget_instance, InstanceId}, State) ->
+    _ = ets:match_delete(?INFLIGHT_TAB, {'_', InstanceId, '_', '_', '_'}),
+    _ = [
+        ets:delete(Tab, InstanceId)
+     || Tab <- [
+            ?BACKOFF_TAB,
+            ?LIVE_BACKOFF_TAB,
+            ?RR_TAB,
+            ?REBOOTSTRAP_TAB,
+            ?REFUSER_TAB
+        ]
+    ],
+    _ = ets:select_delete(?GAP_STRIKE_TAB, [
+        {{{InstanceId, '_'}, '_'}, [], [true]},
+        {{{unservable, InstanceId, '_'}, '_', '_'}, [], [true]}
+    ]),
+    {noreply, State};
 handle_cast(_Msg, State) ->
     {noreply, State}.
 
@@ -621,10 +686,11 @@ handle_info({'DOWN', _MonRef, process, Pid, Reason}, State) ->
             %% EXCEPT the terminal one: `peer_pages_unavailable` means the
             %% peer reclaimed pages we still need — no retry can succeed, so
             %% the instance is flagged for a snapshot re-bootstrap instead.
+            %% A bootstrap's end settles its request and last refuser
+            %% (`settle_rebootstrap/3`).
             Kind =:= bootstrap andalso update_backoff(InstanceId, Reason),
             Kind =:= bootstrap andalso
-                Reason =/= {bootstrap_catalogue_failed, busy} andalso
-                ets:delete(?REBOOTSTRAP_TAB, InstanceId),
+                settle_rebootstrap(InstanceId, Peer, Reason),
             Kind =:= live andalso
                 maybe_flag_rebootstrap(InstanceId, Peer, Reason),
             telemetry:execute(
@@ -761,7 +827,8 @@ current_load() ->
 %% Idempotently creates one of the scheduler's named work tables (all share
 %% the same `set, public, read+write-concurrency` shape). Tolerates a race on
 %% first creation (`badarg`). The named tables are `?RR_TAB`, `?INFLIGHT_TAB`,
-%% `?BACKOFF_TAB`, `?LIVE_BACKOFF_TAB`, `?LOAD_TAB`, `?REBOOTSTRAP_TAB`.
+%% `?BACKOFF_TAB`, `?LIVE_BACKOFF_TAB`, `?LOAD_TAB`, `?REBOOTSTRAP_TAB`,
+%% `?GAP_STRIKE_TAB`, `?REFUSER_TAB`.
 ensure_table(Name) ->
     case ets:info(Name) of
         undefined ->
@@ -925,18 +992,21 @@ hole_action(raise, Id, VV, Pending, {Since, true}, Now) ->
 
 %% @private
 raise_hole_alarm(Id, VV, Pending, HeldForMs) ->
-    Origins = maps:map(
-        fun(Origin, Set) ->
-            Prefix = maps:get(Origin, VV, 0),
-            #{
-                prefix => Prefix,
-                missing_from => Prefix + 1,
-                holes => bondy_connect_interval_set:size(Set),
-                stranded => bondy_connect_interval_set:flat_size(Set)
-            }
-        end,
-        Pending
-    ),
+    %% An origin is arbitrary bytes, so the alarm and the log name it by its
+    %% lowercase hexadecimal digits: text that every serializer carries.
+    Origins =
+        #{
+            binary:encode_hex(Origin, lowercase) => begin
+                Prefix = maps:get(Origin, VV, 0),
+                #{
+                    prefix => Prefix,
+                    missing_from => Prefix + 1,
+                    holes => bondy_connect_interval_set:size(Set),
+                    stranded => bondy_connect_interval_set:flat_size(Set)
+                }
+            end
+         || Origin := Set <- Pending
+        },
     Holes = lists:sum([
         bondy_connect_interval_set:size(S)
      || S <- maps:values(Pending)
@@ -977,11 +1047,9 @@ clear_hole_alarm(Id) ->
 %% absorbed by the session process and reported via peer_state / logs;
 %% the scheduler does not wait for completion.
 default_dispatch(InstanceId, []) ->
-    %% Empty peer list this round. `maybe_bump_ae_isolated/1` certifies a
-    %% genuine single-node deployment unconditionally (no peer to lag), and
-    %% otherwise applies the `db.oplog.aae.fence.on_isolation` policy: `refuse`
-    %% leaves freshness to decay (the fence refuses); `proceed`/`quorum` may
-    %% certify so the node keeps authenticating.
+    %% Empty peer list this round. `maybe_bump_ae_isolated/1` stamps a node
+    %% with clustering disabled, which has no peer to lag behind, and leaves a
+    %% clustered node's stamps to age.
     bondy_oplog_sync_session:maybe_bump_ae_isolated(InstanceId);
 default_dispatch(InstanceId, Peers) ->
     %% A shard instance whose catalogue is still registering its declared
@@ -1034,7 +1102,8 @@ maybe_dispatch_bootstrap(InstanceId, Peers) ->
 %% cap (`aae_max_concurrency`) is not consulted: live sessions that bypass it
 %% (`backs_fence/1`) would otherwise hold every slot a bootstrap must fit under.
 %% Over the budget the dispatch is skipped: the instance keeps its pending state
-%% and the next tick retries, advancing the round-robin peer counter.
+%% and the next tick retries. A skipped dispatch picks no peer, so it leaves
+%% the round-robin counter where it was.
 maybe_dispatch_bootstrap_cap_check(InstanceId, Peers) ->
     BootCap = bondy_oplog_config:max_inflight_bootstraps(),
     BootCount = inflight_bootstrap_count(),
@@ -1065,24 +1134,21 @@ dispatch_bootstrap(InstanceId, Peer, Strategy) ->
         }
     ),
     SessionOpts = session_opts(),
-    {ok, Pid} = bondy_oplog_sync_session:start_bootstrap_catalogue(
+    {ok, Pid, _MonRef} = bondy_oplog_sync_session:start_bootstrap_catalogue(
         InstanceId, Peer, SessionOpts
     ),
-    track_inflight(Pid, InstanceId),
+    track_inflight(Pid, InstanceId, Peer),
     ok.
 
 %% @private
-%% Inserts the spawned session pid into the in-flight table and
-%% monitors it so DOWN messages reach the scheduler gen_server's
-%% mailbox. Safe to call from outside the gen_server (e.g. tests):
-%% in that case the monitor is owned by the caller and the DOWN goes
-%% to the caller's mailbox instead. Production calls happen inside
-%% the gen_server's `run_tick/1` so the DOWN reaches the scheduler.
-track_inflight(Pid, InstanceId) ->
+%% Inserts the spawned session pid, and the peer it asks, into the in-flight
+%% table. The session start function already monitors it on behalf of the
+%% scheduler, which handles the `'DOWN'` only after this call returns, so
+%% the row is there to match.
+track_inflight(Pid, InstanceId, Peer) ->
     _ = ensure_table(?INFLIGHT_TAB),
-    _ = erlang:monitor(process, Pid),
     ets:insert(
-        ?INFLIGHT_TAB, {Pid, InstanceId, bootstrap, undefined, now_ms()}
+        ?INFLIGHT_TAB, {Pid, InstanceId, bootstrap, Peer, now_ms()}
     ),
     telemetry:execute(
         [bondy_oplog, sync_scheduler, bootstrap, started],
@@ -1092,12 +1158,28 @@ track_inflight(Pid, InstanceId) ->
     ok.
 
 %% @private
-%% Strategy-driven peer selection for pre_bootstrap dispatch. The
-%% round-robin counter is held in a small named ETS table created in
-%% `init/1`; on a cold call (e.g. unit-testing the function in
-%% isolation) the table is created lazily.
-pick_bootstrap_peer(first, _InstanceId, [P | _]) ->
-    P;
+%% Strategy-driven peer selection for a bootstrap dispatch. `first` takes the
+%% head of `Peers`, or, after a session that installed nothing, the peer after
+%% the one that session asked, wrapping (`settle_rebootstrap/3`). The order of
+%% `Peers` is the caller's, so a re-bootstrap keeps its flagging peer's place
+%% in the cycle. `round_robin` and `random` move on by themselves and ignore
+%% the refuser: shifting the list a `round_robin` index points into adds a
+%% second advance per dispatch, and with three peers the index never reaches
+%% the middle one (`bondy_oplog_sync_scheduler_SUITE:
+%% round_robin_asks_every_peer_after_refusals`). The round-robin counter and
+%% the last refuser live in named ETS tables created in `init/1`.
+pick_bootstrap_peer(first, InstanceId, Peers) ->
+    case ets:lookup(?REFUSER_TAB, InstanceId) of
+        [{InstanceId, Q}] ->
+            case lists:splitwith(fun(P) -> P =/= Q end, Peers) of
+                {_, [Q, Next | _]} -> Next;
+                {[Head | _], [Q]} -> Head;
+                {[], [Q]} -> Q;
+                {_, []} -> hd(Peers)
+            end;
+        [] ->
+            hd(Peers)
+    end;
 pick_bootstrap_peer(random, _InstanceId, Peers) ->
     lists:nth(rand:uniform(length(Peers)), Peers);
 pick_bootstrap_peer(round_robin, InstanceId, Peers) ->
@@ -1109,8 +1191,8 @@ pick_bootstrap_peer(round_robin, InstanceId, Peers) ->
         ?RR_TAB, InstanceId, {2, 1}, {InstanceId, 0}
     ),
     lists:nth(((Idx - 1) rem N) + 1, Peers);
-pick_bootstrap_peer(_UnknownStrategy, _InstanceId, [P | _]) ->
-    P.
+pick_bootstrap_peer(_UnknownStrategy, InstanceId, Peers) ->
+    pick_bootstrap_peer(first, InstanceId, Peers).
 
 %% @private
 %% Total in-flight sync sessions (bootstrap + live) — the quantity the
@@ -1288,6 +1370,24 @@ backs_fence(InstanceId) ->
     end.
 
 %% @private
+%% What a bootstrap session's end does to the instance's re-bootstrap
+%% request and to its last refuser. A session exits `normal` only after an
+%% install, and only an install answers the request (`BootstrapDispatch.qnt`,
+%% `requestKept`). Any other end keeps the request and records `Peer`, the
+%% peer that session asked, as the last refuser. Under `first` the next
+%% dispatch of the instance, whatever it needs the install for, asks the peer
+%% after it (`pick_bootstrap_peer/3`); a peer that keeps refusing would
+%% otherwise be asked forever (`_FixedRotate_Live_NoProjection`,
+%% `_FixedRotate_NoProjection`).
+settle_rebootstrap(InstanceId, _Peer, normal) ->
+    _ = ets:delete(?REBOOTSTRAP_TAB, InstanceId),
+    _ = ets:delete(?REFUSER_TAB, InstanceId),
+    ok;
+settle_rebootstrap(InstanceId, Peer, _Reason) ->
+    true = ets:insert(?REFUSER_TAB, {InstanceId, Peer}),
+    ok.
+
+%% @private
 %% Flags a live instance for snapshot re-bootstrap when its sync session
 %% died on the terminal `peer_pages_unavailable` reason (the peer reclaimed
 %% pages we still need — see the module doc). Any other exit reason is the
@@ -1425,10 +1525,11 @@ maybe_flag_rebootstrap(_InstanceId, _Peer, _Reason) ->
 %% The re-bootstrap disposition for a live instance this tick. `inflight`: a
 %% bootstrap session is already running, so dispatch nothing (live pulls would
 %% fail with the same terminal reason and waste cap slots). `{pending, Peer}`:
-%% flagged by a prior `peer_pages_unavailable` exit; dispatch a re-bootstrap
-%% instead of live syncs, `Peer` being the one that reported it.
+%% flagged by a live session's exit (`maybe_flag_rebootstrap/3`); dispatch a
+%% re-bootstrap instead of live syncs, `Peer` being the one that reported it.
 %% `{pending, undefined}`: the instance holds a re-fold mark that only a
-%% re-bootstrap clears (`bondy_oplog_instance:owes_install/1`). `none`: live.
+%% re-bootstrap clears (`bondy_oplog_registry:owes_install/1`, a registry read,
+%% so a busy instance cannot hold the tick). `none`: live.
 rebootstrap_state(InstanceId) ->
     _ = ensure_table(?REBOOTSTRAP_TAB),
     case select_inflight_count({'_', InstanceId, bootstrap, '_', '_'}) > 0 of
@@ -1436,21 +1537,14 @@ rebootstrap_state(InstanceId) ->
             inflight;
         false ->
             case ets:lookup(?REBOOTSTRAP_TAB, InstanceId) of
-                [{InstanceId, Peer}] -> {pending, Peer};
-                [] -> owed_rebootstrap(InstanceId)
+                [{InstanceId, Peer}] ->
+                    {pending, Peer};
+                [] ->
+                    case bondy_oplog_registry:owes_install(InstanceId) of
+                        true -> {pending, undefined};
+                        false -> none
+                    end
             end
-    end.
-
-%% @private
-%% An instance that stops, or is stopping, while asked owes nothing yet.
-owed_rebootstrap(InstanceId) ->
-    try bondy_oplog_instance:owes_install(InstanceId) of
-        true -> {pending, undefined};
-        false -> none
-    catch
-        exit:{noproc, _} -> none;
-        exit:{normal, _} -> none;
-        exit:{shutdown, _} -> none
     end.
 
 %% @private
@@ -1459,10 +1553,12 @@ owed_rebootstrap(InstanceId) ->
 %% live instance competes for slots and paces retries like any other bootstrap.
 %% The flagging peer is offered first, but any member's snapshot covers the
 %% reclaimed pages (reclamation requires all-member confirmation), so the rest
-%% of the peer list stays as fallback for the configured strategy. The pending
-%% flag outlives the dispatch: the `'DOWN'` handler drops it when the session
-%% ends, unless the peer refused it as busy. Until then `rebootstrap_state/1`
-%% answers `inflight`, so nothing else is dispatched for the instance.
+%% of the peer list stays as fallback for the configured strategy. After a
+%% refusal `first` asks the peer after the refusing one
+%% (`pick_bootstrap_peer/3`). The pending flag outlives the dispatch: only an
+%% install drops it (`settle_rebootstrap/3`). Until the session ends
+%% `rebootstrap_state/1` answers `inflight`, so nothing else is dispatched
+%% for the instance.
 maybe_dispatch_rebootstrap(InstanceId, Peer, Peers) ->
     Candidates =
         case lists:member(Peer, Peers) of
@@ -1478,12 +1574,17 @@ maybe_dispatch_rebootstrap(InstanceId, Peer, Peers) ->
 %% WindowMs}`. A first sight or a changed local root counts as activity:
 %% dispatch now and reset the window to the base interval. An unchanged root
 %% polls on the elapsed window — to detect peer-side divergence — growing it x2
-%% up to the cap, and skips until then.
+%% up to the cap, and skips until then. The root is the one the instance
+%% publishes to the registry (`bondy_oplog_registry:root/1`), so a busy
+%% instance cannot hold the tick. The root and not the applied frontier: a raw
+%% op moves the root, and no projection folds it into the frontier
+%% (`bondy_oplog_sync_scheduler_SUITE:a_root_change_ends_the_quiet_window`
+%% fails with a frontier detector).
 live_should_dispatch(InstanceId) ->
     _ = ensure_table(?LIVE_BACKOFF_TAB),
     live_decide(
         InstanceId,
-        current_root(InstanceId),
+        bondy_oplog_registry:root(InstanceId),
         now_ms(),
         live_sync_base_ms(),
         live_sync_max_ms()
@@ -1528,20 +1629,6 @@ live_decide(InstanceId, Root, Now, Base, Max) ->
                 #{instance_id => InstanceId}
             ),
             false
-    end.
-
-%% @private
-%% The instance's in-memory MST root, used purely as a change detector
-%% for the throttle. `undefined` (treated as "no change" against a prior
-%% `undefined`) while the instance is not running or is stopping.
-current_root(InstanceId) ->
-    try
-        bondy_oplog_instance:root_hash(InstanceId)
-    catch
-        error:{noproc, {bondy_oplog_instance, InstanceId}} -> undefined;
-        exit:{noproc, _} -> undefined;
-        exit:{normal, _} -> undefined;
-        exit:{shutdown, _} -> undefined
     end.
 
 %% @private
@@ -1593,7 +1680,7 @@ maybe_start_live(InstanceId, Peer, SessionOpts, Capped) ->
                     ),
                     ok;
                 false ->
-                    {ok, Pid} = bondy_oplog_sync_session:start(
+                    {ok, Pid, _MonRef} = bondy_oplog_sync_session:start(
                         InstanceId, Peer, SessionOpts
                     ),
                     track_live(Pid, InstanceId, Peer)
@@ -1601,13 +1688,11 @@ maybe_start_live(InstanceId, Peer, SessionOpts, Capped) ->
     end.
 
 %% @private
-%% Inserts a spawned live session into the in-flight table and monitors it,
-%% so it counts against the node-wide cap and is cleaned up on exit. As with
-%% `track_inflight/2`, when called from outside the gen_server (tests) the
-%% monitor and its DOWN are owned by the caller.
+%% Inserts a spawned live session into the in-flight table, so it counts
+%% against the node-wide cap and is cleaned up on exit. As with
+%% `track_inflight/2`, the session start function already monitors it.
 track_live(Pid, InstanceId, Peer) ->
     _ = ensure_table(?INFLIGHT_TAB),
-    _ = erlang:monitor(process, Pid),
     ets:insert(?INFLIGHT_TAB, {Pid, InstanceId, live, Peer, now_ms()}),
     telemetry:execute(
         [bondy_oplog, sync_scheduler, live, started],

@@ -116,28 +116,30 @@ remote_credential_change_closes_user_sessions_test() ->
 %% sessions alone leaves them behind. Pinning `teardown/1` here is what keeps
 %% the peer path and the deleting node's path on one implementation.
 remote_delete_tears_down_realm_test() ->
-    ok = meck:new(bondy_realm, [passthrough]),
-    ok = meck:expect(bondy_realm, teardown, fun(R) -> {torn_down, R} end),
-    try
+    with_teardown_mock(fun() ->
         ?assertEqual(
             {torn_down, ?REALM},
             bondy_aae_reactor:react_realm(?REALM_KEY, clear)
         ),
         ?assert(meck:called(bondy_realm, teardown, [?REALM]))
-    after
-        meck:unload(bondy_realm)
-    end.
+    end).
 
-%% A remote realm `set` (create / update) is a no-op here — it must NOT tear
+%% A remote realm `set` (create / update), in either op form, must NOT tear
 %% the realm down.
 remote_set_does_not_tear_down_realm_test() ->
-    ok = meck:new(bondy_realm, [passthrough]),
-    ok = meck:expect(bondy_realm, teardown, fun(_) -> ok end),
-    try
-        ?assertEqual(
-            ok, bondy_aae_reactor:react_realm(?REALM_KEY, {set, #{}})
-        ),
+    with_teardown_mock(fun() ->
+        [
+            ?assertEqual(ok, bondy_aae_reactor:react_realm(?REALM_KEY, Op))
+         || Op <- [{set, #{}}, {set, 1, #{}}]
+        ],
         ?assertNot(meck:called(bondy_realm, teardown, ['_']))
+    end).
+
+with_teardown_mock(Fun) ->
+    ok = meck:new(bondy_realm, [passthrough]),
+    ok = meck:expect(bondy_realm, teardown, fun(R) -> {torn_down, R} end),
+    try
+        Fun()
     after
         meck:unload(bondy_realm)
     end.
@@ -534,9 +536,9 @@ bootstrap_reaction_rebuilds_the_rib_test() ->
         meck:unload(bondy_registry_rib)
     end.
 
-%% Every other kind is an INVALIDATION (close sessions, drop a cached RBAC
-%% context). A node taking a snapshot bootstrap has nothing cached to
-%% invalidate, so these are a deliberate no-op — and specifically must NOT
+%% Every other kind but `realm` is an INVALIDATION (close sessions, drop a
+%% cached RBAC context). A node taking a snapshot bootstrap has nothing cached
+%% to invalidate, so these are a deliberate no-op — and specifically must NOT
 %% reach into the RIB, which owns a different table entirely.
 bootstrap_reaction_is_a_noop_for_invalidating_kinds_test() ->
     ok = meck:new(bondy_registry_rib, [passthrough]),
@@ -547,7 +549,7 @@ bootstrap_reaction_is_a_noop_for_invalidating_kinds_test() ->
                 ok,
                 bondy_aae_reactor:bootstrap_reaction(K, ?BONDY_DB_USER_TAB)
             )
-         || K <- [user, realm, grant, member, group, source]
+         || K <- [user, grant, member, group, source]
         ],
         ?assertNot(
             meck:called(bondy_registry_rib, rebuild, '_'),
@@ -555,6 +557,23 @@ bootstrap_reaction_is_a_noop_for_invalidating_kinds_test() ->
         )
     after
         meck:unload(bondy_registry_rib)
+    end.
+
+%% A snapshot install of the realm table names no realm, so it drops every
+%% realm from the view of rate-limit budgets.
+bootstrap_reaction_drops_every_realm_budget_test() ->
+    ok = meck:new(bondy_rate_limit, [passthrough]),
+    ok = meck:expect(bondy_rate_limit, forget_realm_budgets, fun() -> ok end),
+    try
+        ?assertEqual(
+            ok,
+            bondy_aae_reactor:bootstrap_reaction(realm, ?BONDY_DB_REALM_TAB)
+        ),
+        ?assertEqual(
+            1, meck:num_calls(bondy_rate_limit, forget_realm_budgets, [])
+        )
+    after
+        meck:unload(bondy_rate_limit)
     end.
 
 %% Totality: the reactor dispatches on whatever the subscription table says,

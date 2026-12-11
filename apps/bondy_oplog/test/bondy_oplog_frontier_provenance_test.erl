@@ -83,6 +83,17 @@ an_inherited_overclaim_is_not_laundered(Dir) ->
         {ok, _} = open_instance(Id, NS, Dir, Origin),
         ?assertEqual(7, maps:get(Remote, frontier(Id), 0)),
         ?assertEqual(1, alarm_count(Id)),
+        %% The alarm names the origin by its lowercase hexadecimal digits. An
+        %% origin is arbitrary bytes, which a JSON client cannot receive.
+        ?assertEqual(
+            [#{binary:encode_hex(Remote, lowercase) => 7}],
+            [
+                maps:get(claimed, Details)
+             || {{?ALARM, AlarmId}, _Desc, #{details := Details}} <-
+                    alarm_handler:get_alarms(),
+                AlarmId =:= Id
+            ]
+        ),
 
         ok = bondy_oplog_instance:persist_frontier(Id),
         ?assertEqual([receipt_derived], stamps(Dir, Id)),

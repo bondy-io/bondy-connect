@@ -73,6 +73,7 @@ cases() ->
         call_round_trip,
         pubsub_round_trip,
         payload_from_an_encoding_peer,
+        bytes_from_an_encoding_peer,
         unregister_stops_routing,
         disconnect_stops_routing,
         router_closed_session_is_observed,
@@ -275,6 +276,21 @@ payload_from_an_encoding_peer(Config) ->
             payload_from_an_encoding_peer(Config, Serializer)
         end,
         [json, cbor]
+    ).
+
+-doc """
+Bytes that are not UTF-8 reach this transport's peer as the same bytes, from a
+TCP peer under each serializer and back to it: in the arguments of a call, in
+its result, and in an event. `json` has no type for bytes, so a `json` side
+carries them in the WAMP string form; a `cbor` or `msgpack` side carries a byte
+string. Also bytes that start with 0, which `json` must not send as text.
+""".
+bytes_from_an_encoding_peer(Config) ->
+    lists:foreach(
+        fun(Serializer) ->
+            bytes_from_an_encoding_peer(Config, Serializer)
+        end,
+        [json, cbor, msgpack]
     ).
 
 -doc """
@@ -863,6 +879,45 @@ payload_from_an_encoding_peer(Config, Serializer) ->
     ok = bondy_connect_client:publish(Peer, Topic, Args),
     receive
         {event, EventArgs} -> ?assertEqual(Args, EventArgs)
+    after ?RECV_TIMEOUT ->
+        ct:fail({no_event, Serializer})
+    end,
+
+    ok = bondy_connect_client:disconnect(Peer),
+    ok = bondy_connect_client:disconnect(Conn).
+
+bytes_from_an_encoding_peer(Config, Serializer) ->
+    Name = atom_to_binary(Serializer, utf8),
+    Uri = <<"com.example.conformance.bytes.", Name/binary>>,
+    PeerUri = <<"com.example.conformance.bytes_peer.", Name/binary>>,
+    Topic = <<"com.example.conformance.bytes.topic.", Name/binary>>,
+    Args = [<<255, 254, 0>>, <<0>>, <<0, "AAAA">>, [<<16#C3>>]],
+    KWArgs = #{<<"bytes">> => <<128, 129>>},
+    Echo = fun(A, K, _) -> {ok, #{args => A, kwargs => K}} end,
+    Self = self(),
+    Conn = bondy_connect_ct:connect(Config),
+    TCP = maps:with([transport, endpoint], bondy_connect_ct:spec(tcp, Config)),
+    Peer = bondy_connect_ct:connect(Config, TCP#{serializers => [Serializer]}),
+
+    {ok, _} = bondy_connect_client:register(Conn, Uri, Echo),
+    {ok, Called} = bondy_connect_client:call(Peer, Uri, Args, KWArgs),
+    ?assertEqual({Serializer, Args, KWArgs}, {
+        Serializer, maps:get(args, Called), maps:get(kwargs, Called)
+    }),
+
+    {ok, _} = bondy_connect_client:register(Peer, PeerUri, Echo),
+    {ok, Result} = bondy_connect_client:call(Conn, PeerUri, Args, KWArgs),
+    ?assertEqual({Serializer, Args, KWArgs}, {
+        Serializer, maps:get(args, Result), maps:get(kwargs, Result)
+    }),
+
+    {ok, _} = bondy_connect_client:subscribe(
+        Conn, Topic, bondy_connect_ct:event_handler(Self)
+    ),
+    ok = bondy_connect_client:publish(Peer, Topic, Args),
+    receive
+        {event, EventArgs} ->
+            ?assertEqual({Serializer, Args}, {Serializer, EventArgs})
     after ?RECV_TIMEOUT ->
         ct:fail({no_event, Serializer})
     end,

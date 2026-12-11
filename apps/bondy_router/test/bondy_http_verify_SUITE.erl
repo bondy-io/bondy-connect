@@ -87,7 +87,11 @@ groups() ->
             malformed_credentials_never_500,
             deleted_realm_never_500,
             oidc_paths_answer_a_missing_provider_or_realm,
-            post_is_not_allowed
+            post_is_not_allowed,
+            oidc_preflight_is_answered_without_a_crash,
+            preflight_draws_from_the_http_class,
+            verify_routes_draw_from_the_http_class,
+            oidc_routes_draw_from_the_auth_class
         ]},
         {sso, [], [
             sso_ticket_is_sso_shaped,
@@ -773,6 +777,83 @@ post_is_not_allowed(_) ->
     ),
     ?assertEqual(405, Status).
 
+%% A CORS preflight to each OIDC route answers `200` and the handler logs no
+%% error after replying.
+oidc_preflight_is_answered_without_a_crash(_) ->
+    Base = binary_to_list(?BASE_PATH),
+    Paths = [
+        Base ++ "/oidc/login",
+        Base ++ "/oidc/" ++ binary_to_list(?PROVIDER) ++ "/callback",
+        Base ++ "/oidc/logout"
+    ],
+    {Statuses, Errors} = errors_mentioning(bondy_oidc_handler, fun() ->
+        [preflight(P) || P <- Paths]
+    end),
+    ?assertEqual({[200, 200, 200], []}, {Statuses, Errors}).
+
+%% A CORS preflight authenticates nothing, so on an `auth` route it draws from
+%% the `http` class: only `http` trips 429 for it.
+preflight_draws_from_the_http_class(_) ->
+    Path = binary_to_list(?BASE_PATH) ++ "/oidc/logout",
+    Observed = [
+        {Class, lists:member(429, burst(Class, fun() -> preflight(Path) end))}
+     || Class <- [auth, http]
+    ],
+    ?assertEqual([{auth, false}, {http, true}], Observed).
+
+%% Both verify routes draw from the `http` class and not from `auth`: with
+%% `http` tightened a burst trips 429, with `auth` tightened it never does.
+%% Statuses before the 429 are not asserted; requests carry no credential.
+verify_routes_draw_from_the_http_class(_) ->
+    Base = "/voauth/v1.0",
+    Id = <<"com.example.verify.oauth2">>,
+    Sec = #{
+        <<"type">> => <<"oauth2">>,
+        <<"flow">> => <<"resource_owner_password_credentials">>
+    },
+    ok = bondy_http_gateway:load(
+        spec(Id, ?REALM, list_to_binary(Base), Sec, #{})
+    ),
+    _ = bondy_http_gateway:rebuild_dispatch_tables(),
+    Observed =
+        try
+            ok = await_route(Base ++ "/oauth/verify", 50),
+            [
+                {Path, Class, lists:member(429, burst(Class, Path))}
+             || Path <- [?VERIFY_PATH, Base ++ "/oauth/verify"],
+                Class <- [http, auth]
+            ]
+        after
+            ok = bondy_http_gateway:delete(Id)
+        end,
+    ?assertEqual(
+        [
+            {?VERIFY_PATH, http, true},
+            {?VERIFY_PATH, auth, false},
+            {Base ++ "/oauth/verify", http, true},
+            {Base ++ "/oauth/verify", auth, false}
+        ],
+        Observed
+    ).
+
+%% The OIDC login, callback and logout routes draw from the `auth` class and
+%% not from `http`. The callback names no state, so no provider is contacted.
+oidc_routes_draw_from_the_auth_class(_) ->
+    Base = binary_to_list(?BASE_PATH),
+    Paths = [
+        Base ++ "/oidc/login",
+        Base ++ "/oidc/" ++ binary_to_list(?PROVIDER) ++ "/callback",
+        Base ++ "/oidc/logout"
+    ],
+    Observed = [
+        {Path, Class, lists:member(429, burst(Class, Path))}
+     || Path <- Paths, Class <- [auth, http]
+    ],
+    ?assertEqual(
+        [{P, C, C =:= auth} || P <- Paths, C <- [auth, http]],
+        Observed
+    ).
+
 %% =============================================================================
 %% SSO AND REALM INHERITANCE
 %% =============================================================================
@@ -901,6 +982,46 @@ get_verify(Path, Headers) ->
         end,
     {Status, RespHeaders, Body}.
 
+%% The status of a CORS preflight for a `POST` to `Path`.
+preflight(Path) ->
+    {ok, Status, _, Ref} = hackney:request(
+        options,
+        api_url(Path),
+        [
+            {~"origin", ~"http://127.0.0.1"},
+            {~"access-control-request-method", ~"POST"}
+        ],
+        <<>>,
+        []
+    ),
+    _ = hackney:body(Ref),
+    Status.
+
+%% Six GETs of `Path` with the node scope on and `Class` at rate 1 and
+%% capacity 2, from fresh buckets. The node switch enables every class, so
+%% the other classes run at their defaults, which six requests cannot
+%% exhaust.
+burst(Class, Path) when is_list(Path) ->
+    burst(Class, fun() -> element(1, get_verify(Path, [])) end);
+burst(Class, Request) when is_function(Request, 0) ->
+    ok = lists:foreach(
+        fun(C) ->
+            ok = bondy_rate_limiter:forget(
+                {bondy_rate_limit, C, {127, 0, 0, 1}}
+            )
+        end,
+        [http, auth]
+    ),
+    ok = bondy_config:set([security, rate_limit], #{
+        enabled => true,
+        Class => #{rate => 1, capacity => 2}
+    }),
+    try
+        [Request() || _ <- lists:seq(1, 6)]
+    after
+        ok = bondy_config:set([security, rate_limit], undefined)
+    end.
+
 cookie_header(RealmUri, JWT) ->
     Name = bondy_http_utils:ticket_cookie_name(RealmUri),
     [{<<"cookie">>, <<Name/binary, "=", JWT/binary>>}].
@@ -1002,6 +1123,31 @@ legacy_cookie_warnings(Realm, Fun) ->
         ok = logger:remove_handler(Id)
     end.
 
+%% Runs `Fun` and returns its result with the error events logged while it ran
+%% that mention `Module`, each formatted on one line.
+errors_mentioning(Module, Fun) ->
+    Id = verify_suite_errors,
+    ok = logger:add_handler(Id, ?MODULE, #{
+        level => error, config => #{pid => self(), errors => true}
+    }),
+    try
+        Result = Fun(),
+        {Result, collect_errors(atom_to_binary(Module), [])}
+    after
+        ok = logger:remove_handler(Id)
+    end.
+
+collect_errors(Needle, Acc) ->
+    receive
+        {logged_error, Text} ->
+            case binary:match(Text, Needle) of
+                nomatch -> collect_errors(Needle, Acc);
+                _ -> collect_errors(Needle, [Text | Acc])
+            end
+    after 500 ->
+        lists:reverse(Acc)
+    end.
+
 count_warnings(N) ->
     receive
         legacy_cookie_warning -> count_warnings(N + 1)
@@ -1009,6 +1155,10 @@ count_warnings(N) ->
         N
     end.
 
+log(Event, #{config := #{pid := Pid, errors := true}}) ->
+    Text = logger_formatter:format(Event, #{single_line => true}),
+    Pid ! {logged_error, unicode:characters_to_binary(Text)},
+    ok;
 log(
     #{msg := {report, #{realm_uri := Realm, description := Description}}},
     #{config := #{pid := Pid, realm := Realm}}

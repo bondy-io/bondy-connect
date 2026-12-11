@@ -761,9 +761,9 @@ listeners.public_wamp_tls.tls.keyfile  = /path/to/key.pem
 This block is the only place a certificate is read from — the reserved `admin`
 listener can be given one here directly, like any other.
 
-For mTLS, `tls.verify = verify_peer` on its own only *requests* a client
-certificate — a client presenting none still connects. Requiring one takes
-both keys:
+For mTLS, `tls.verify = verify_peer` requires a client certificate issued by
+a CA in `tls.cacertfile`; a client presenting none is refused unless
+`tls.fail_if_no_peer_cert = off`:
 
 ```
 listeners.public_wamp_tls.tls.verify               = verify_peer
@@ -774,6 +774,12 @@ listeners.public_wamp_tls.tls.fail_if_no_peer_cert = on
 Bondy sets neither `supported_groups` nor `signature_algs` on a listener, so the
 key-exchange groups and signature algorithms offered are OTP's `ssl` defaults
 for the negotiated TLS version.
+
+Bondy does not serve TLS 1.2 RSA key exchange (`TLS_RSA_WITH_*` suites such as
+`AES128-SHA`): it holds the private key as a signing function, and OTP's `ssl`
+cannot decrypt with one. TLS 1.3 and the default TLS 1.2 ECDHE suites are not
+affected; new deployments should use TLS 1.3. A listener with an RSA key whose
+`ciphers` socket option lists such suites is refused at boot and on rotation.
 
 `tls` is one option block among several — `transport_opts`, `protocol_opts`,
 `cors`, and the rest below — and each is written key by key, so setting one

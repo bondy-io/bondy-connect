@@ -31,7 +31,10 @@ response headers. Anything else answers `401`. Those are the only two outcomes
 a proxy can act on: NGINX `auth_request` treats 401 and 403 as a denial and
 turns every other non-2xx into a `500` for the end user, so failures that are
 arguably server-side — an unknown realm, an internal error — are still reported
-as `401` here, with the real cause logged.
+as `401` here, with the real cause logged. The exception is the `http`
+rate-limit class the route draws from: `bondy_http_admission` answers a
+throttled request `429` before this handler runs
+(`bondy_http_verify_SUITE:verify_routes_draw_from_the_http_class`).
 
 ## What is verified
 
@@ -337,7 +340,7 @@ check_method(
             Authid,
             Roles,
             source_ip(Req),
-            #{claims => Identity}
+            #{claims => Identity, listener => maps:get(ref, Req)}
         )
     of
         {ok, Ctxt} ->

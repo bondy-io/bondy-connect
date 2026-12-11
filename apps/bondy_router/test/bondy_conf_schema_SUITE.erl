@@ -45,7 +45,11 @@
 -export([enabled_off_reaches_the_spec/1]).
 -export([port_out_of_range_is_refused/1]).
 -export([stream_and_http_integer_options_reject_non_positive_values/1]).
+-export([http_max_header_list_size_stays_within_32_bits/1]).
 -export([cors_max_age_rejects_negative/1]).
+-export([rate_limit_budgets_stay_within_the_bucket_bounds/1]).
+-export([a_listener_budget_states_its_numbers/1]).
+-export([the_node_switch_renders_every_class_at_its_default/1]).
 -export([linger_timeout_rejects_below_minus_one/1]).
 -export([linger_timeout_is_in_seconds/1]).
 -export([a_security_header_can_be_switched_off_on_its_own/1]).
@@ -60,6 +64,7 @@ all() ->
     [
         new_style_block_produces_inventory,
         omitted_carrier_key_is_absent,
+        auth_fence_renders_a_boolean_or_is_absent,
         port_has_no_default,
         unset_option_block_is_absent,
         ip_is_parsed_at_spec_top_level,
@@ -76,7 +81,11 @@ all() ->
         enabled_off_reaches_the_spec,
         port_out_of_range_is_refused,
         stream_and_http_integer_options_reject_non_positive_values,
+        http_max_header_list_size_stays_within_32_bits,
         cors_max_age_rejects_negative,
+        rate_limit_budgets_stay_within_the_bucket_bounds,
+        a_listener_budget_states_its_numbers,
+        the_node_switch_renders_every_class_at_its_default,
         linger_timeout_rejects_below_minus_one,
         linger_timeout_is_in_seconds,
         a_security_header_can_be_switched_off_on_its_own,
@@ -85,7 +94,18 @@ all() ->
         oidc_provider_keys_render,
         oidc_provider_without_issuer_is_left_out,
         oidc_provider_with_a_non_http_issuer_is_left_out,
-        refresh_token_limit_is_a_token_count
+        refresh_token_limit_is_a_token_count,
+        peer_auth_keys_reach_partisan,
+        an_unknown_peer_auth_method_is_refused,
+        a_malformed_peer_auth_key_is_refused,
+        a_peer_auth_key_without_methods_is_refused,
+        cryptosign_keys_reach_partisan,
+        an_incomplete_cryptosign_conf_is_refused,
+        a_standalone_conf_needs_no_peer_auth,
+        listen_addresses_reach_partisan_as_a_flat_list,
+        schema_braces_are_release_variables,
+        allow_insecure_is_not_a_key,
+        kafka_socket_buffers_are_socket_options
     ].
 
 init_per_suite(Config) ->
@@ -140,6 +160,32 @@ new_style_block_produces_inventory(Config) ->
     ?assertEqual(
         4096,
         key_value:get([transport_opts, max_connections], Spec, undefined)
+    ).
+
+%% `listeners.<name>.auth_fence` renders `true` or `false` at the top level of
+%% the spec, where `bondy_listener_config:resolve_one/3` reads it, and is
+%% absent when unset so the default by service applies.
+auth_fence_renders_a_boolean_or_is_absent(Config) ->
+    Base = fun(Name) ->
+        [
+            "listeners." ++ Name ++ ".transport = tcp\n",
+            "listeners." ++ Name ++ ".protocol = http\n",
+            "listeners." ++ Name ++ ".port = 0\n",
+            "listeners." ++ Name ++ ".services = wamp_ws\n"
+        ]
+    end,
+    Inventory = inventory(
+        Config,
+        Base("a") ++ ["listeners.a.auth_fence = off\n"] ++
+            Base("b") ++ ["listeners.b.auth_fence = on\n"] ++
+            Base("c")
+    ),
+    ?assertEqual(
+        [{a, false}, {b, true}, {c, unset}],
+        lists:sort([
+            {N, maps:get(auth_fence, Spec, unset)}
+         || {N, Spec} <- Inventory
+        ])
     ).
 
 omitted_carrier_key_is_absent(Config) ->
@@ -531,6 +577,36 @@ stream_and_http_integer_options_reject_non_positive_values(Config) ->
         1, key_value:get([transport_opts, socket_opts, backlog], Spec)
     ).
 
+http_max_header_list_size_stays_within_32_bits(Config) ->
+    %% HTTP/2 SETTINGS carries the value in 32 bits, and cow_http2 truncates a
+    %% wider one without error. Both bounds are accepted; one past each is
+    %% refused.
+    Base = [
+        "listeners.pub.transport = tcp\n",
+        "listeners.pub.protocol = http\n",
+        "listeners.pub.port = 18080\n",
+        "listeners.pub.services = wamp_ws\n"
+    ],
+    Line = fun(V) ->
+        "listeners.pub.http.max_header_list_size = " ++
+            integer_to_list(V) ++ "\n"
+    end,
+    [
+        ?assertMatch(
+            {error, apply_translations, _}, render(Config, Base ++ [Line(V)])
+        )
+     || V <- [0, 16#100000000]
+    ],
+    [
+        begin
+            [{pub, Spec}] = inventory(Config, Base ++ [Line(V)]),
+            ?assertEqual(
+                V, key_value:get([protocol_opts, max_header_list_size], Spec)
+            )
+        end
+     || V <- [1, 16#ffffffff]
+    ].
+
 cors_max_age_rejects_negative(Config) ->
     %% `api_gateway.http.cors.max_age' carried
     %% `{validators, ["non_neg_integer"]}'. `wamp.tcp.*' has no `cors', so
@@ -551,6 +627,119 @@ cors_max_age_rejects_negative(Config) ->
         "listeners.pub.cors.max_age = 0\n"
     ]),
     ?assertEqual(<<"0">>, key_value:get([cors, max_age], Spec)).
+
+%% A node or listener budget outside the bounds the token bucket accepts
+%% (`bondy_rate_limit_test:schema_bounds_are_the_bucket_bounds`) is refused
+%% here, so it never reaches a check that would raise. Each bound renders; one
+%% past it does not.
+rate_limit_budgets_stay_within_the_bucket_bounds(Config) ->
+    Listener = [
+        "listeners.pub.transport = tcp\n",
+        "listeners.pub.protocol = http\n",
+        "listeners.pub.port = 18080\n",
+        "listeners.pub.services = api_gateway\n"
+    ],
+    %% The key under test, and its sibling at 1: a listener budget states both
+    %% numbers (`a_listener_budget_states_its_numbers/1`).
+    Line = fun(Prefix, Key, V) ->
+        Sibling =
+            case Key of
+                "rate" -> "capacity";
+                "capacity" -> "rate"
+            end,
+        Prefix ++ Key ++ " = " ++ integer_to_list(V) ++ "\n" ++ Prefix ++
+            Sibling ++ " = 1\n"
+    end,
+    Cases = [
+        {Prefix, Key, V}
+     || Prefix <- [
+            "security.rate_limit.http.", "listeners.pub.rate_limit.http."
+        ],
+        {Key, V} <- [
+            {"rate", 0},
+            {"rate", -1},
+            {"rate", 1_000_001},
+            {"capacity", 0},
+            {"capacity", 4_611_686_019}
+        ]
+    ],
+    [
+        ?assertMatch(
+            {error, _, _},
+            render(Config, Listener ++ [Line(Prefix, Key, V)]),
+            {Prefix, Key, V}
+        )
+     || {Prefix, Key, V} <- Cases
+    ],
+    Accepted = [
+        {Prefix, Key, V}
+     || Prefix <- [
+            "security.rate_limit.http.", "listeners.pub.rate_limit.http."
+        ],
+        {Key, V} <- [
+            {"rate", 1},
+            {"rate", 1_000_000},
+            {"capacity", 1},
+            {"capacity", 4_611_686_018}
+        ]
+    ],
+    [
+        ?assert(
+            is_list(render(Config, Listener ++ [Line(Prefix, Key, V)]))
+        )
+     || {Prefix, Key, V} <- Accepted
+    ].
+
+%% Listener keys have no defaults, so a listener class block in force states its
+%% `rate` and `capacity`; a block missing either is refused, where it used to
+%% take numbers from a table in the code. A parked block (`enabled = off`) may
+%% omit them.
+a_listener_budget_states_its_numbers(Config) ->
+    Base = [
+        "listeners.pub.transport = tcp\n",
+        "listeners.pub.protocol = http\n",
+        "listeners.pub.port = 18080\n",
+        "listeners.pub.services = api_gateway\n"
+    ],
+    Block = "listeners.pub.rate_limit.http.",
+    Refused = [
+        [Block ++ "enabled = on\n"],
+        [Block ++ "rate = 5\n"],
+        [Block ++ "capacity = 5\n"],
+        [Block ++ "enabled = on\n", Block ++ "rate = 5\n"]
+    ],
+    [
+        ?assertMatch({error, _, _}, render(Config, Base ++ Lines), Lines)
+     || Lines <- Refused
+    ],
+    [{pub, Parked}] = inventory(Config, Base ++ [Block ++ "enabled = off\n"]),
+    ?assertEqual(
+        #{http => #{enabled => false}}, maps:get(rate_limit, Parked)
+    ),
+    [{pub, Stated}] = inventory(
+        Config, Base ++ [Block ++ "rate = 5\n", Block ++ "capacity = 7\n"]
+    ),
+    ?assertEqual(
+        #{http => #{rate => 5, capacity => 7}}, maps:get(rate_limit, Stated)
+    ).
+
+%% The node switch alone renders every class with the schema's default numbers,
+%% and `message` off. The schema is where those defaults live: the code has no
+%% table of its own.
+the_node_switch_renders_every_class_at_its_default(Config) ->
+    AppEnv = render(Config, ["security.rate_limit.enabled = on\n"]),
+    Router = proplists:get_value(bondy_router, AppEnv, []),
+    ?assertEqual(
+        #{
+            enabled => true,
+            handshake => #{rate => 10, capacity => 50},
+            auth => #{rate => 5, capacity => 20},
+            connection => #{rate => 20, capacity => 100},
+            http => #{rate => 100, capacity => 500},
+            message => #{enabled => false, rate => 1000, capacity => 2000}
+        },
+        key_value:get([security, rate_limit], Router)
+    ).
 
 linger_timeout_rejects_below_minus_one(Config) ->
     %% `wamp.tcp.linger.timeout' carried
@@ -700,6 +889,7 @@ all_116_keys_reach_their_documented_paths(Config) ->
         "listeners.pub.http.max_cookie_header_value_length = 4096\n",
         "listeners.pub.http.max_cookies = 50\n",
         "listeners.pub.http.max_empty_lines = 5\n",
+        "listeners.pub.http.max_header_list_size = 65536\n",
         "listeners.pub.http.max_header_name_length = 64\n",
         "listeners.pub.http.max_header_value_length = 4096\n",
         "listeners.pub.http.max_headers = 100\n",
@@ -843,6 +1033,7 @@ all_116_keys_reach_their_documented_paths(Config) ->
             %% `bondy_http_utils:parse_cookies/1' reads it back from here.
             max_cookies => 50,
             max_empty_lines => 5,
+            max_header_list_size => 65536,
             max_header_name_length => 64,
             max_header_value_length => 4096,
             max_headers => 100,
@@ -1126,3 +1317,317 @@ max_tokens_per_user(Config, Lines) ->
             Router = proplists:get_value(bondy_router, AppEnv, []),
             {ok, key_value:get([oauth2, max_tokens_per_user], Router)}
     end.
+
+%% The `cluster.peer_auth.*` keys render the values Partisan reads: methods as
+%% atoms in the order written, keys as binaries. With the keys unset the
+%% options are absent, so Partisan's defaults apply.
+peer_auth_keys_reach_partisan(Config) ->
+    Partisan = fun(Lines) ->
+        proplists:get_value(partisan, render(Config, Lines), [])
+    end,
+    Set = Partisan([
+        "cluster.peer_auth.methods = gossip_keyring, hmac_secret\n",
+        "cluster.peer_auth.secret = 0123456789abcdef0123456789abcdef\n",
+        "cluster.peer_auth.keyring = first-key-of-the-ring, second-key-of-ring\n"
+    ]),
+    ?assertEqual(
+        [gossip_keyring, hmac_secret],
+        proplists:get_value(peer_auth_methods, Set)
+    ),
+    ?assertEqual(
+        ~"0123456789abcdef0123456789abcdef",
+        proplists:get_value(peer_auth_secret, Set)
+    ),
+    ?assertEqual(
+        [~"first-key-of-the-ring", ~"second-key-of-ring"],
+        proplists:get_value(peer_auth_keyring, Set)
+    ),
+    Unset = Partisan([]),
+    [
+        ?assertNot(proplists:is_defined(Key, Unset), Key)
+     || Key <- [peer_auth_methods, peer_auth_secret, peer_auth_keyring]
+    ],
+    ok.
+
+an_unknown_peer_auth_method_is_refused(Config) ->
+    ?assertMatch(
+        {error, apply_translations, _},
+        render(Config, ["cluster.peer_auth.methods = hmac_secret, cookie\n"])
+    ).
+
+%% Every form the option documents gives Partisan one flat list of addresses.
+%% An address left empty by a stray comma is refused, and so is an IPv6
+%% address that is not written as `[address]:port`.
+listen_addresses_reach_partisan_as_a_flat_list(Config) ->
+    Addrs = fun(Value) ->
+        Rendered = render(Config, ["cluster.listen_addresses = ", Value, "\n"]),
+        proplists:get_value(
+            listen_addrs, proplists:get_value(partisan, Rendered, [])
+        )
+    end,
+    A = ~"192.168.50.174:18086",
+    B = ~"192.168.50.180:18086",
+    C = ~"192.168.50.181:18086",
+    ?assertEqual([A], Addrs("192.168.50.174:18086")),
+    ?assertEqual([A], Addrs("[192.168.50.174:18086]")),
+    ?assertEqual(
+        [A, B], Addrs("192.168.50.174:18086, 192.168.50.180:18086")
+    ),
+    ?assertEqual(
+        [A, B, C],
+        Addrs(
+            "[192.168.50.174:18086, 192.168.50.180:18086,"
+            " 192.168.50.181:18086]"
+        )
+    ),
+    %% An IPv6 address reaches Partisan as a tuple, in a list with or without
+    %% the list brackets, and next to an IPv4 address.
+    V6 = {{16#fd00, 0, 0, 0, 0, 0, 0, 1}, 18086},
+    Loopback = {{0, 0, 0, 0, 0, 0, 0, 1}, 18087},
+    ?assertEqual([V6], Addrs("[fd00::1]:18086")),
+    ?assertEqual([V6], Addrs("[[fd00::1]:18086]")),
+    ?assertEqual([V6, Loopback], Addrs("[fd00::1]:18086, [::1]:18087")),
+    ?assertEqual([V6, Loopback], Addrs("[[fd00::1]:18086, [::1]:18087]")),
+    ?assertEqual([A, V6], Addrs("192.168.50.174:18086, [fd00::1]:18086")),
+    [
+        ?assertMatch(
+            {error, apply_translations, _},
+            render(Config, ["cluster.listen_addresses = ", Bad, "\n"]),
+            Bad
+        )
+     || Bad <- [
+            "192.168.50.174:18086,",
+            "fd00::1",
+            "[fd00::1]",
+            "[fd00::1]:0",
+            "[fd00::1]:port",
+            "[192.168.50.174]:18086"
+        ]
+    ],
+    ok.
+
+%% The release build reads every schema file as a template: two opening
+%% braces start a tag, and a tag that names no release variable is replaced
+%% with nothing. Outside a comment, every such pair must therefore be a tag
+%% that names a variable of `config/prod/vars.config`. Erlang code with a
+%% tuple nested in a tuple breaks this, and the schema then fails to parse in
+%% the release build only.
+%%
+%% Not covered: the release build itself, and tags inside comments.
+schema_braces_are_release_variables(Config) ->
+    SchemaDir = ?config(schema_dir, Config),
+    {ok, Vars} = file:consult(
+        filename:join([repo_root(), "config", "prod", "vars.config"])
+    ),
+    Known = [atom_to_binary(Name) || {Name, _} <- Vars],
+    Files =
+        filelib:wildcard(filename:join(SchemaDir, "*.schema")) ++
+            filelib:wildcard(filename:join([SchemaDir, "hidden", "*.schema"])),
+    ?assertNotEqual([], Files),
+    Offending = [
+        {filename:basename(File), LineNo, Line}
+     || File <- Files,
+        {LineNo, Line} <- lists:enumerate(
+            binary:split(element(2, file:read_file(File)), ~"\n", [global])
+        ),
+        re:run(Line, ~"^\\s*%") =:= nomatch,
+        Pairs <- [length(binary:matches(Line, ~"{{"))],
+        Pairs > 0,
+        Tags <- [
+            case
+                re:run(Line, ~"{{([a-z_]+)}}", [global, {capture, [1], binary}])
+            of
+                {match, Matches} -> lists:append(Matches);
+                nomatch -> []
+            end
+        ],
+        length(Tags) =/= Pairs orelse Tags -- Known =/= []
+    ],
+    ?assertEqual([], Offending).
+
+%% `cluster.tls.allow_insecure` was removed: the schema refuses a
+%% configuration that sets it.
+allow_insecure_is_not_a_key(Config) ->
+    ?assertMatch(
+        {error, transform_datatypes, _},
+        render(Config, ["cluster.tls.allow_insecure = on\n"])
+    ).
+
+%% A key shorter than 16 characters, or with whitespace in it, is refused
+%% where the configuration is read. The keyring
+%% case has an empty key between two commas.
+a_malformed_peer_auth_key_is_refused(Config) ->
+    Methods = "cluster.peer_auth.methods = hmac_secret, gossip_keyring\n",
+    [
+        ?assertMatch(
+            {error, apply_translations, _},
+            render(Config, [Methods, Line]),
+            Line
+        )
+     || Line <- [
+            "cluster.peer_auth.secret = 0123456789abcde\n",
+            "cluster.peer_auth.secret = 0123456789abcdef\tghij\n",
+            "cluster.peer_auth.keyring = first-key-of-the-ring, short\n",
+            "cluster.peer_auth.keyring = first-key-of-the-ring, , second-key-of-ring\n"
+        ]
+    ],
+    ok.
+
+%% A configuration with `cluster.enabled = off` and no `cluster.peer_auth.*`
+%% key renders: clustering is off and no peer authentication option is set.
+%% `bondy_cluster_standalone_SUITE` starts a node with these settings. The
+%% control is the default, which renders clustering on.
+a_standalone_conf_needs_no_peer_auth(Config) ->
+    Enabled = fun(Rendered) ->
+        proplists:get_value(
+            enabled, proplists:get_value(bondy_cluster, Rendered, [])
+        )
+    end,
+    Rendered = render(Config, ["cluster.enabled = off\n"]),
+    ?assertEqual(false, Enabled(Rendered)),
+    ?assertEqual(true, Enabled(render(Config, []))),
+    Partisan = proplists:get_value(partisan, Rendered, []),
+    [
+        ?assertNot(proplists:is_defined(Key, Partisan), Key)
+     || Key <- [peer_auth_methods, peer_auth_secret, peer_auth_keyring]
+    ],
+    ok.
+
+%% A key with no method would be read by nothing: the node would start with
+%% no peer authentication.
+a_peer_auth_key_without_methods_is_refused(Config) ->
+    [
+        ?assertMatch(
+            {error, apply_translations, _},
+            render(Config, [Line]),
+            Line
+        )
+     || Line <- [
+            "cluster.peer_auth.secret = 0123456789abcdef0123456789abcdef\n",
+            "cluster.peer_auth.keyring = first-key-of-the-ring\n"
+        ]
+    ],
+    ok.
+
+-define(CS_PRIVATE,
+    "0101010101010101010101010101010101010101010101010101010101010101"
+).
+-define(CS_PUBLIC_2,
+    "0202020202020202020202020202020202020202020202020202020202020202"
+).
+-define(CS_PUBLIC_3,
+    "03030303030303030303030303030303030303030303030303030303030303AB"
+).
+
+%% `socket.sndbuf` and `socket.recbuf` of a Kafka client render the
+%% `extra_sock_opts` that brod hands to `gen_tcp:connect/4`. The connect is
+%% the check: it raises `badarg` on an option name inet does not know.
+kafka_socket_buffers_are_socket_options(Config) ->
+    Env = render(Config, [
+        "broker_bridge.kafka.clients.default.socket.sndbuf = 1MB\n",
+        "broker_bridge.kafka.clients.default.socket.recbuf = 2MB\n"
+    ]),
+    Bridges = proplists:get_value(
+        bridges, proplists:get_value(bondy_broker_bridge, Env)
+    ),
+    Clients = proplists:get_value(
+        clients, proplists:get_value(bondy_kafka_bridge, Bridges)
+    ),
+    SockOpts = proplists:get_value(
+        extra_sock_opts, proplists:get_value(default, Clients)
+    ),
+    ?assertEqual(
+        [{recbuf, 2097152}, {sndbuf, 1048576}], lists:sort(SockOpts)
+    ),
+    {ok, Listen} = gen_tcp:listen(0, [{ip, {127, 0, 0, 1}}]),
+    {ok, Port} = inet:port(Listen),
+    {ok, Socket} = gen_tcp:connect(
+        {127, 0, 0, 1}, Port, [binary | SockOpts], 5000
+    ),
+    ok = gen_tcp:close(Socket),
+    ok = gen_tcp:close(Listen).
+
+%% The `cluster.peer_auth.cryptosign.*` keys render the map
+%% `partisan_peer_auth_cryptosign:validate/1` reads: the private key and one
+%% trusted key per node name, as hexadecimal binaries. Without the keys the
+%% option is absent.
+cryptosign_keys_reach_partisan(Config) ->
+    Partisan = fun(Lines) ->
+        proplists:get_value(partisan, render(Config, Lines), [])
+    end,
+    Set = Partisan([
+        "cluster.peer_auth.methods = cryptosign\n",
+        "cluster.peer_auth.cryptosign.private_key = " ?CS_PRIVATE "\n",
+        "cluster.peer_auth.cryptosign.trusted_peers.1.node = "
+        "bondy@node2.internal\n",
+        "cluster.peer_auth.cryptosign.trusted_peers.1.public_key = "
+        ?CS_PUBLIC_2
+        "\n",
+        "cluster.peer_auth.cryptosign.trusted_peers.b.node = bondy@10.0.0.3\n",
+        "cluster.peer_auth.cryptosign.trusted_peers.b.public_key = "
+        ?CS_PUBLIC_3
+        "\n"
+    ]),
+    Expected = #{
+        private_key => list_to_binary(?CS_PRIVATE),
+        trusted_peers => #{
+            ~"bondy@node2.internal" => list_to_binary(?CS_PUBLIC_2),
+            ~"bondy@10.0.0.3" => list_to_binary(?CS_PUBLIC_3)
+        }
+    },
+    ?assertEqual([cryptosign], proplists:get_value(peer_auth_methods, Set)),
+    ?assertEqual(Expected, proplists:get_value(peer_auth_cryptosign, Set)),
+    ?assertMatch(
+        #{private_key := <<_:32/binary>>, trusted_peers := #{}},
+        partisan_peer_auth_cryptosign:validate(Expected)
+    ),
+    ?assertNot(proplists:is_defined(peer_auth_cryptosign, Partisan([]))),
+    ok.
+
+%% A `cryptosign` configuration that would leave a node without a key, or
+%% without a peer to admit, or keys that no method reads, or a key that is
+%% not 64 hexadecimal characters, or two keys for one node name, is refused
+%% where the configuration is read, with a message that names the key. The
+%% control is the last render, which has every key.
+an_incomplete_cryptosign_conf_is_refused(Config) ->
+    Methods = "cluster.peer_auth.methods = cryptosign\n",
+    Private = "cluster.peer_auth.cryptosign.private_key = " ?CS_PRIVATE "\n",
+    Node = "cluster.peer_auth.cryptosign.trusted_peers.1.node = bondy@n2\n",
+    Public =
+        "cluster.peer_auth.cryptosign.trusted_peers.1.public_key = "
+        ?CS_PUBLIC_2
+        "\n",
+    Hmac = [
+        "cluster.peer_auth.methods = hmac_secret\n",
+        "cluster.peer_auth.secret = 0123456789abcdef0123456789abcdef\n"
+    ],
+    Again = [
+        "cluster.peer_auth.cryptosign.trusted_peers.2.node = bondy@n2\n",
+        "cluster.peer_auth.cryptosign.trusted_peers.2.public_key = "
+        ?CS_PUBLIC_3
+        "\n"
+    ],
+    Short = "cluster.peer_auth.cryptosign.private_key = 0102\n",
+    NotHex =
+        "cluster.peer_auth.cryptosign.trusted_peers.1.public_key = "
+        "zz02020202020202020202020202020202020202020202020202020202020202\n",
+    Refusal = fun(Lines) ->
+        {error, apply_translations, Detail} = render(Config, Lines),
+        lists:flatten(io_lib:print(Detail, 1, 1000000, -1))
+    end,
+    [
+        ?assertNotEqual(nomatch, string:find(Refusal(Lines), Why), Why)
+     || {Lines, Why} <- [
+            {[Methods, Node, Public], "private_key is not set"},
+            {[Methods, Private], "trusted_peers is empty"},
+            {[Methods, Private, Node], "1 has no public_key"},
+            {[Methods, Private, Public], "1 has no node"},
+            {[Private, Node, Public], "does not list cryptosign"},
+            {Hmac ++ [Private, Node, Public], "does not list cryptosign"},
+            {[Methods, Short, Node, Public], "private_key must be 64"},
+            {[Methods, Private, Node, NotHex], "public_key must be 64"},
+            {[Methods, Private, Node, Public | Again], "more than once"}
+        ]
+    ],
+    ?assertMatch([_ | _], render(Config, [Methods, Private, Node, Public])),
+    ok.

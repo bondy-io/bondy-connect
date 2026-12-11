@@ -54,9 +54,13 @@
 -define(BONDY_CLUSTER_MEMBERS, <<"bondy.cluster.members">>).
 -define(BONDY_CLUSTER_BCAST_MEMBERS, <<"bondy.cluster.broadcast_members">>).
 -define(BONDY_CLUSTER_INFO, <<"bondy.cluster.info">>).
+-define(BONDY_CLUSTER_AUTH_FENCE_GET, <<"bondy.cluster.auth_fence.get">>).
+-define(BONDY_CLUSTER_AUTH_FENCE_SET, <<"bondy.cluster.auth_fence.set">>).
 
 -define(BONDY_LISTENER_SUSPEND, <<"bondy.listener.suspend">>).
 -define(BONDY_LISTENER_RESUME, <<"bondy.listener.resume">>).
+-define(BONDY_LISTENER_AUTH_FENCE_GET, <<"bondy.listener.auth_fence.get">>).
+-define(BONDY_LISTENER_AUTH_FENCE_SET, <<"bondy.listener.auth_fence.set">>).
 
 -define(BONDY_ROUTER_BRIDGE_ADD, <<"bondy.router.bridge.add">>).
 -define(BONDY_ROUTER_BRIDGE_CHECK_SPEC, <<"bondy.router.bridge.check_spec">>).

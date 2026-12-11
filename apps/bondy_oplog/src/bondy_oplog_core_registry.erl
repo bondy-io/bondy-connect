@@ -547,12 +547,14 @@ list() ->
     ets:select(?TABLE, [{'_', [], ['$_']}]).
 
 -doc """
-Record on the shard's atomics counter that the shard has just had a
-fresh round of applier activity (or anti-entropy convergence). Wait-free.
+Record on the shard's atomics counter that the shard has just proved
+itself current. Wait-free. A primary shard is stamped by a completed
+anti-entropy round (`bump_ae_targets/2`); an index shard by its secondary
+writer, by an index rebuild, or by `bondy_db` when it opens a trusted index.
 
-Uses `erlang:monotonic_time(millisecond)` as the bump timestamp. For
-applier loops that bump several shards in one logical step and want
-to reuse the same "now" across them, see `bump_ae/4`.
+Uses `erlang:monotonic_time(millisecond)` as the bump timestamp. For a
+caller that stamps several shards in one logical step and wants to reuse
+the same "now" across them, see `bump_ae/4`.
 """.
 -spec bump_ae(atom(), atom(), non_neg_integer()) -> ok | not_found.
 

@@ -50,12 +50,14 @@ ip_of() { fly machines list -a $APP --json | jq -r --arg m "$1" '.[]|select(.id=
 state_of() { fly machines list -a $APP --json | jq -r --arg m "$1" '.[]|select(.id==$m)|.state'; }
 # `fly ssh console` reads stdin, so every call takes it from /dev/null: inside
 # a `while read` loop it would otherwise consume the loop's input.
+# `fly ssh` runs as root with HOME=/root; the release script reads the node's
+# cookie from $HOME/.erlang.cookie, which the node wrote under /bondy.
 evalf() {
     local M=$1 F=$2 V=${3:-}
     local IP; IP=$(ip_of "$M")
     local B64; B64=$(sed -e "s/@@VICTIM@@/$V/" "$F" | base64 | tr -d '\n')
     fly ssh console -a $APP --machine "$M" \
-        -C "sh -c 'echo $B64 | base64 -d > /tmp/probe.erl; env BONDY_ERL_NODENAME=bondy@$IP /bondy/bin/bondy-connect eval \"\$(cat /tmp/probe.erl)\"'" \
+        -C "sh -c 'echo $B64 | base64 -d > /tmp/probe.erl; env HOME=/bondy BONDY_ERL_NODENAME=bondy@$IP /bondy/bin/bondy-connect eval \"\$(cat /tmp/probe.erl)\"'" \
         2>&1 < /dev/null | tr -d '\r' | grep -vE '^\s*$|^Connecting to'
 }
 oneline() { tr -d '\r\n ' ; echo; }
@@ -64,7 +66,7 @@ health() {
     for M in $(machines); do
         local IP; IP=$(ip_of "$M")
         echo "  $M $(fly ssh console -a $APP --machine "$M" \
-            --command "env BONDY_ERL_NODENAME=bondy@$IP /bondy/bin/bondy-connect eval {bondy_router_app:is_ready(),bondy_alarm_api:local_alarms()}." \
+            --command "env HOME=/bondy BONDY_ERL_NODENAME=bondy@$IP /bondy/bin/bondy-connect eval {bondy_router_app:is_ready(),bondy_alarm_api:local_alarms()}." \
             2>&1 < /dev/null | tail -1)"
     done
 }

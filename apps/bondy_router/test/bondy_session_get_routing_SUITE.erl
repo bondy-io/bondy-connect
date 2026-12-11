@@ -129,7 +129,7 @@ meta_api_decodes_partial_payload(Config) ->
         fun(Enc) ->
             Call = off_the_wire(Enc, [Guid]),
             ?assertEqual(undefined, Call#call.args),
-            ?assertMatch({Enc, _}, bondy_wamp_message:partial(Call)),
+            ?assertEqual(Enc, element(1, bondy_wamp_message:partial(Call))),
             ?assertMatch(
                 {continue, #call{procedure_uri = Uri}, _},
                 bondy_wamp_meta_api:handle_call(Call, Ctxt)

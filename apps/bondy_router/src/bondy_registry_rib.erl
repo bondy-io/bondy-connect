@@ -677,9 +677,12 @@ Merges a node's local registration entries for a procedure with the remote
 stub groups from `match_stubs/2` into one group per `(Pattern, Policy)`.
 Each group is `{{Pattern, Policy}, {Invoke, LocalEntries, StubNodes}}`.
 
-The groups are ranked in match-policy precedence: exact first, then prefix
-patterns most specific first, then wildcard. The dealer tries them in this
-order to route a `CALL`, and `wamp.registration.match` answers with the first.
+The groups are ranked as WAMP ranks the registrations a call matches ("Calls
+matching multiple registrations"): exact first, then prefix patterns longest
+first, then wildcard patterns by the longest portion matched before each
+wildcard (`bondy_registry_entry:wildcard_degree/1`). The dealer tries them in
+this order to route a `CALL`, and `wamp.registration.match` answers with the
+first (`bondy_dealer_SUITE:a_call_goes_to_the_best_matching_registration`).
 """.
 -spec rank_groups(
     Locals :: [bondy_registry_entry:t()],
@@ -1417,6 +1420,13 @@ db_table_for(Name) ->
     end.
 
 %% @private
-group_rank({Pattern, ?EXACT_MATCH}) -> {0, -byte_size(Pattern)};
-group_rank({Pattern, ?PREFIX_MATCH}) -> {1, -byte_size(Pattern)};
-group_rank({Pattern, _}) -> {2, -byte_size(Pattern)}.
+%% The prefix patterns that match one URI are prefixes of one another, so the
+%% longer in bytes has the more components. The wildcard patterns that match
+%% one URI have the same number of components, which `wildcard_degree/1`
+%% needs to compare them.
+group_rank({Pattern, ?EXACT_MATCH}) ->
+    {0, -byte_size(Pattern)};
+group_rank({Pattern, ?PREFIX_MATCH}) ->
+    {1, -byte_size(Pattern)};
+group_rank({Pattern, ?WILDCARD_MATCH}) ->
+    {2, -bondy_registry_entry:wildcard_degree(Pattern)}.

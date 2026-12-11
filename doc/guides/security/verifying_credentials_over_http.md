@@ -109,11 +109,19 @@ headers. The headers exist so a proxy can propagate the identity upstream:
 }
 ```
 
-Anything else answers `401` with `{"active": false, ...}`. There are deliberately
-only two outcomes: NGINX `auth_request` reads `401` and `403` as a denial and
-turns every other non-2xx into a `500` for the end user, so conditions that are
-arguably server-side — an unknown realm, an internal failure — are still
-reported as `401`, with the real cause in Bondy's log.
+Anything else answers `401` with `{"active": false, ...}`. A credential has
+deliberately only two outcomes: NGINX `auth_request` reads `401` and `403` as a
+denial and turns every other non-2xx into a `500` for the end user, so
+conditions that are arguably server-side — an unknown realm, an internal
+failure — are still reported as `401`, with the real cause in Bondy's log.
+
+The rate limit is the one exception. The endpoint draws from the `http` class,
+keyed by the caller's source IP. When the budget is spent, Bondy answers `429`
+without reading the credential, and NGINX shows the end user a `500`. NGINX
+calls the endpoint once for every request it serves. Unless the listener trusts
+NGINX's forwarded client address (see the warning below), every user behind
+NGINX shares one budget. See
+[Load regulation and rate limiting](../configuration/load_regulation_and_rate_limiting.md).
 
 Note that this differs from RFC 7662 token introspection, which answers `200`
 with `"active": false` for a bad token. A proxy would read that as *allow*.

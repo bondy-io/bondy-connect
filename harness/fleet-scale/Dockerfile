@@ -55,7 +55,6 @@ RUN rebar3 as docker tar && \
 FROM debian:trixie-20261005-slim AS runner
 
 ENV BONDY_ERL_NODENAME=bondy@127.0.0.1
-ENV BONDY_ERL_DISTRIBUTED_COOKIE=bondy
 ENV BONDY_LOG_CONSOLE=console
 ENV BONDY_LOG_LEVEL=info
 ENV ERL_CRASH_DUMP=/dev/null
@@ -66,6 +65,9 @@ ENV HOME="/bondy"
 
 # libstdc++6: C++ stdlib for the crc32cer NIF (google/crc32c is C++).
 # util-linux: provides setpriv, used by setup.sh to drop root -> bondy.
+# /bondy, the bondy user's home, is chowned as in deployment/Dockerfile: the
+# pre_start_cookie hook writes /bondy/.erlang.cookie at first start, and the
+# node refuses to boot when it cannot.
 RUN apt-get update && \
     apt-get -y upgrade && \
     apt-get -y install --no-install-recommends \
@@ -75,7 +77,7 @@ RUN apt-get update && \
     && groupadd -g 1000 -r bondy \
     && useradd -u 1000 -r -g bondy -d /bondy -s /bin/bash -c "bondy" bondy \
     && mkdir -p /bondy/etc /bondy/data /bondy/log /bondy/tmp /bondy/run \
-    && chown -R bondy:bondy /bondy/etc /bondy/data /bondy/log /bondy/tmp \
+    && chown -R bondy:bondy /bondy /bondy/etc /bondy/data /bondy/log /bondy/tmp \
         /bondy/run
 
 WORKDIR /bondy

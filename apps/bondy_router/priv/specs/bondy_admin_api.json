@@ -18,9 +18,11 @@
             "schemes" : "{{variables.schemes}}"
         },
         "query_spec" :
-            "{{request.query_params |> with([_q,_p,_limit,_sort,_page])}}",
+            "{{request.query_params |> with([_q,_p,_limit,_cursor,_sort,_page])}}",
         "query_match" :
-            "{{request.query_params |> without([_q,_p,_limit,_sort,_page])}}",
+            "{{request.query_params |> without([_q,_p,_limit,_cursor,_sort,_page])}}",
+        "page_kwargs" :
+            "{{request.query_params |> with([_limit,_cursor]) |> rename(_limit, limit) |> rename(_cursor, cursor)}}",
         "schemes" : ["http", "https"],
         "headers": {},
         "wamp_error_body": "{{action.error.kwargs |> put(code, {{action.error.error_uri}})}}"
@@ -106,6 +108,110 @@
                             "args" : [
                                 "{{request.body}}"
                             ]
+                        },
+                        "response" : {
+                           "on_error" : {
+                                "status_code" : "{{status_codes |> get({{action.error.error_uri}}, 500) |> integer}}",
+                                "body" : "{{variables.wamp_error_body}}"
+                            },
+                            "on_result" : {
+                                "body" :
+                                    "{{action.result.args |> head}}"
+                            }
+                        }
+                    }
+                },
+                "/cluster/auth_fence" : {
+                    "is_collection" : false,
+                    "options": {
+                        "action": {},
+                        "response": {
+                            "on_error": {
+                                "body": ""
+                            },
+                            "on_result": {
+                                "body": ""
+                            }
+                        }
+                    },
+                    "get": {
+                        "action" : {
+                            "type" : "wamp_call",
+                            "procedure" : "bondy.cluster.auth_fence.get",
+                            "options" : {},
+                            "args" : [],
+                            "kwargs" : {}
+                        },
+                        "response" : {
+                           "on_error" : {
+                                "status_code" : "{{status_codes |> get({{action.error.error_uri}}, 500) |> integer}}",
+                                "body" : "{{variables.wamp_error_body}}"
+                            },
+                            "on_result" : {
+                                "body" :
+                                    "{{action.result.args |> head}}"
+                            }
+                        }
+                    },
+                    "put": {
+                        "action" : {
+                            "type" : "wamp_call",
+                            "procedure" : "bondy.cluster.auth_fence.set",
+                            "options" : {},
+                            "args" : ["{{request.body |> get(on_isolation, missing)}}"],
+                            "kwargs" : {}
+                        },
+                        "response" : {
+                           "on_error" : {
+                                "status_code" : "{{status_codes |> get({{action.error.error_uri}}, 500) |> integer}}",
+                                "body" : "{{variables.wamp_error_body}}"
+                            },
+                            "on_result" : {
+                                "body" :
+                                    "{{action.result.args |> head}}"
+                            }
+                        }
+                    }
+                },
+                "/listeners/:name/auth_fence" : {
+                    "is_collection" : false,
+                    "options": {
+                        "action": {},
+                        "response": {
+                            "on_error": {
+                                "body": ""
+                            },
+                            "on_result": {
+                                "body": ""
+                            }
+                        }
+                    },
+                    "get": {
+                        "action" : {
+                            "type" : "wamp_call",
+                            "procedure" : "bondy.listener.auth_fence.get",
+                            "options" : {},
+                            "args" : ["{{request.bindings.name}}"],
+                            "kwargs" : {}
+                        },
+                        "response" : {
+                           "on_error" : {
+                                "status_code" : "{{status_codes |> get({{action.error.error_uri}}, 500) |> integer}}",
+                                "body" : "{{variables.wamp_error_body}}"
+                            },
+                            "on_result" : {
+                                "body" :
+                                    "{{action.result.args |> head}}"
+                            }
+                        }
+                    },
+                    "put": {
+                        "action" : {
+                            "type" : "wamp_call",
+                            "procedure" : "bondy.listener.auth_fence.set",
+                            "options" : {},
+                            "args" : ["{{request.bindings.name}}", "{{request.body |> get(enabled, missing)}}"],
+                            "kwargs" : {}
                         },
                         "response" : {
                            "on_error" : {
@@ -239,7 +345,7 @@
                             "procedure" : "bondy.http_gateway.api.list",
                             "options" : {},
                             "args" : [],
-                            "kwargs" : {}
+                            "kwargs" : "{{variables.page_kwargs}}"
                         },
                         "response" : {
                            "on_error" : {
@@ -259,8 +365,7 @@
                             "args" : [
                                 "{{request.body}}"
                             ],
-                            "kwargs" : {
-                            }
+                            "kwargs" : {}
                         },
                         "response" : {
                            "on_error" : {
@@ -375,7 +480,7 @@
                             "procedure" : "bondy.realm.list",
                             "options" : {},
                             "args" : [],
-                            "kwargs" : {}
+                            "kwargs" : "{{variables.page_kwargs}}"
                         },
                         "response" : {
                            "on_error" : {
@@ -450,8 +555,7 @@
                                 "{{request.bindings.realm_uri}}",
                                 "{{request.body}}"
                             ],
-                            "kwargs" : {
-                            }
+                            "kwargs" : {}
                         },
                         "response" : {
                            "on_error" : {
@@ -790,8 +894,7 @@
                             "args" : [
                                 "{{request.bindings.realm_uri}}"
                             ],
-                            "kwargs" : {
-                            }
+                            "kwargs" : "{{variables.page_kwargs}}"
                         },
                         "response" : {
                            "on_error" : {
@@ -1206,8 +1309,7 @@
                             "args" : [
                                 "{{request.bindings.realm_uri}}"
                             ],
-                            "kwargs" : {
-                            }
+                            "kwargs" : "{{variables.page_kwargs}}"
                         },
                         "response" : {
                            "on_error" : {
@@ -1350,52 +1452,16 @@
                     "get" : {
                         "action" : {
                             "type" : "wamp_call",
-                            "procedure" : "bondy.wamp.callee.list",
+                            "procedure" : "bondy.registration.callee.list",
                             "options" : {},
                             "args" : [
                                 "{{request.bindings.realm_uri}}"
                             ],
-                            "kwargs" : {
-                            }
+                            "kwargs" : "{{variables.page_kwargs}}"
                         },
                         "response" : {
                            "on_error" : {
-                                "body" : "{{variables.wamp_error_body}}"
-                            },
-                            "on_result" : {
-                                "body" :
-                                    "{{action.result.args |> head}}"
-                            }
-                        }
-                    }
-                },
-                "/realms/:realm_uri/callees/:session_id" : {
-                    "is_collection" : false,
-                    "options": {
-                        "action": {},
-                        "response": {
-                            "on_error": {
-                                "body": ""
-                            },
-                            "on_result": {
-                                "body": ""
-                            }
-                        }
-                    },
-                    "get" : {
-                        "action" : {
-                            "type" : "wamp_call",
-                            "procedure" : "bondy.wamp.callee.get",
-                            "options" : {},
-                            "args" : [
-                                "{{request.bindings.realm_uri}}",
-                                "{{request.bindings.session_id |> integer}}"
-                            ],
-                            "kwargs" : {
-                            }
-                        },
-                        "response" : {
-                           "on_error" : {
+                                "status_code" : "{{status_codes |> get({{action.error.error_uri}}, 500) |> integer}}",
                                 "body" : "{{variables.wamp_error_body}}"
                             },
                             "on_result" : {
@@ -1426,8 +1492,7 @@
                             "args" : [
                                 "{{request.bindings.realm_uri}}"
                             ],
-                            "kwargs" : {
-                            }
+                            "kwargs" : "{{variables.page_kwargs}}"
                         },
                         "response" : {
                            "on_error" : {
@@ -1498,8 +1563,7 @@
                                 "{{request.bindings.realm_uri}}",
                                 "{{request.bindings.id |> integer}}"
                             ],
-                            "kwargs" : {
-                            }
+                            "kwargs" : "{{variables.page_kwargs}}"
                         },
                         "response" : {
                            "on_error" : {
@@ -1533,8 +1597,7 @@
                             "args" : [
                                 "{{request.bindings.realm_uri}}"
                             ],
-                            "kwargs" : {
-                            }
+                            "kwargs" : "{{variables.page_kwargs}}"
                         },
                         "response" : {
                            "on_error" : {
@@ -1567,7 +1630,8 @@
                             "options" : {},
                             "args" : [
                                 "{{request.bindings.realm_uri}}"
-                            ]
+                            ],
+                            "kwargs" : "{{variables.page_kwargs}}"
                         },
                         "response" : {
                            "on_error" : {
@@ -1648,7 +1712,8 @@
                             "args" : [
                                 "{{request.bindings.realm_uri}}",
                                 "{{request.bindings.id}}"
-                            ]
+                            ],
+                            "kwargs" : "{{variables.page_kwargs}}"
                         },
                         "response" : {
                            "on_error" : {
@@ -1683,7 +1748,8 @@
                             "args" : [
                                 "{{request.bindings.realm_uri}}",
                                 "{{request.bindings.id}}"
-                            ]
+                            ],
+                            "kwargs" : "{{variables.page_kwargs}}"
                         },
                         "response" : {
                            "on_error" : {
@@ -1717,7 +1783,8 @@
                             "options" : {},
                             "args" : [
                                 "{{request.bindings.realm_uri}}"
-                            ]
+                            ],
+                            "kwargs" : "{{variables.page_kwargs}}"
                         },
                         "response" : {
                            "on_error" : {
@@ -1775,7 +1842,8 @@
                             "args" : [
                                 "{{request.bindings.realm_uri}}",
                                 "{{request.bindings.id}}"
-                            ]
+                            ],
+                            "kwargs" : "{{variables.page_kwargs}}"
                         },
                         "response" : {
                            "on_error" : {

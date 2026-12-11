@@ -31,6 +31,7 @@ all() ->
         count_agrees_with_match_enumeration,
         members_by_id,
         stale_cursor_rejected,
+        a_refused_cursor_is_an_invalid_argument,
         wamp_get_maps_engine_outcomes_to_uris,
         get_cancellation_reaps_workers
     ].
@@ -117,20 +118,44 @@ count_exact_match(Config) ->
 stale_cursor_rejected(Config) ->
     RealmUri = ?config(realm_uri, Config),
     {ok, Page} = bondy_registry_meta:list(registration, RealmUri, #{limit => 5}),
-    Wire = bondy_pagination:encode_cursor(maps:get(next, Page)),
-
+    Next = maps:get(next, Page),
+    Wire = bondy_pagination:encode_cursor(Next),
     ?assertEqual(
         {error, stale},
-        bondy_registry_meta:list(
-            subscription, RealmUri, #{limit => 5, cursor => Wire}
+        bondy_pagination:decode_cursor(
+            bondy_registry_meta:fingerprint(subscription, RealmUri, list), Wire
         )
     ),
     ?assertEqual(
-        {error, malformed},
+        {error, stale},
+        bondy_pagination:decode_cursor(
+            bondy_registry_meta:fingerprint(
+                registration, RealmUri, {match, ~"a"}
+            ),
+            Wire
+        )
+    ),
+    %% A decoded cursor handed straight to the wrong walk is refused too.
+    ?assertEqual(
+        {error, stale},
         bondy_registry_meta:list(
-            registration, RealmUri, #{limit => 5, cursor => <<"garbage">>}
+            subscription, RealmUri, #{limit => 5, cursor => Next}
         )
     ).
+
+%% Over WAMP, a cursor that `bondy_registry_meta` refuses is the caller's
+%% mistake: `wamp.error.invalid_argument`, as `bondy.alarm.history` answers.
+a_refused_cursor_is_an_invalid_argument(Config) ->
+    RealmUri = ?config(realm_uri, Config),
+    M = bondy_wamp_message:call(
+        1, #{}, ~"bondy.registration.list", [RealmUri], #{
+            ~"cursor" => ~"garbage"
+        }
+    ),
+    {reply, E} = bondy_wamp_api:handle_call(
+        M, bondy_context:local_context(RealmUri)
+    ),
+    ?assertEqual(~"wamp.error.invalid_argument", E#error.error_uri).
 
 %% count/3 (from RIB summaries) must agree with the length of the enumerated
 %% match/4 page for a quiescent set — a regression guard on the two staying
@@ -287,10 +312,15 @@ drain(RealmUri, Limit, Cursor, Acc, Iter, Pages) ->
             ?assertEqual(undefined, Next),
             Acc1;
         true ->
+            %% Through the wire form and back, as `page_reply/4` does.
+            {ok, Resumed} = bondy_pagination:decode_cursor(
+                bondy_registry_meta:fingerprint(registration, RealmUri, list),
+                bondy_pagination:encode_cursor(Next)
+            ),
             drain(
                 RealmUri,
                 Limit,
-                bondy_pagination:encode_cursor(Next),
+                Resumed,
                 Acc1,
                 Iter + 1,
                 [Ids | Pages]

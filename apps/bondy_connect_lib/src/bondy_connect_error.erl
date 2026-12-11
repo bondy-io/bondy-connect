@@ -703,6 +703,38 @@ convert({no_such_user, Authid}) ->
     new(no_such_user, #{details => #{authid => Authid}});
 convert(reserved_name) ->
     new(invalid_value, #{description => ~"The name is reserved."});
+%% A group, a role or a user that an RBAC operation refers to and that does
+%% not exist. `unknown_group` is the group the operation itself is on.
+convert({no_such_groups, Names}) when is_list(Names) ->
+    new(no_such_role, #{details => #{groups => Names}});
+convert({unknown_roles, Names}) when is_list(Names) ->
+    new(no_such_role, #{details => #{roles => Names}});
+convert(unknown_group) ->
+    new(not_found, #{message => ~"The group does not exist."});
+%% A grant to a name that is both a user and a group.
+convert({duplicate_roles, Names}) when is_list(Names) ->
+    new(invalid_value, #{
+        description => ~"Each name is the name of a user and of a group.",
+        details => #{key => ~"roles", roles => Names}
+    });
+%% Both grant refusals at once (`bondy_rbac:grant/3`). The unknown roles are
+%% the error and the ambiguous names are its cause.
+convert([{unknown_roles, _} = Unknown, {duplicate_roles, _} = Duplicate]) ->
+    wrap(convert(Unknown), convert(Duplicate));
+convert({no_such_users, Names}) when is_list(Names) ->
+    new(no_such_user, #{details => #{usernames => Names}});
+convert(invalid_sso_realm) ->
+    new(invalid_value, #{
+        description =>
+            ~"The realm does not allow this realm as its SSO realm.",
+        details => #{key => ~"sso_realm_uri"}
+    });
+convert(bad_signature) ->
+    new(invalid_credentials);
+convert(export_in_progress) ->
+    new(conflict, #{message => ~"An export is in progress."});
+convert(import_in_progress) ->
+    new(conflict, #{message => ~"An import is in progress."});
 convert({badarg, {decoding, Format}}) ->
     new(invalid_data, #{details => #{format => Format}});
 convert({badarg, {body_max_bytes_exceeded, Max}}) ->
@@ -920,6 +952,10 @@ from_legacy_map(Code0, Map) ->
     }.
 
 %% @private
+%% `invalid_datatype` is the code `maps_utils:validate/2` gives a value of the
+%% wrong datatype. It has no entry of its own: it is an invalid value.
+type_of_code(~"invalid_datatype") ->
+    invalid_value;
 type_of_code(Code) ->
     Pred = fun(Type) -> maps:get(code, entry(Type)) == Code end,
 
@@ -2195,7 +2231,7 @@ entry(invalid_payload) ->
         ~"wamp.error.invalid_payload",
         ~"W012",
         permanent,
-        ~"The payload could not be decoded."
+        ~"The payload could not be decoded, or could not be encoded for the peer."
     );
 entry(canceled) ->
     entry(

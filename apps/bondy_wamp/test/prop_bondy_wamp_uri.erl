@@ -41,6 +41,7 @@ one defect, so a rejection is attributable to that defect.
 -export([prop_prefix_match_reflexive/0]).
 -export([prop_wildcard_match_reflexive/0]).
 -export([prop_prefix_match_empty_pattern/0]).
+-export([prop_prefix_match_is_a_string_prefix/0]).
 -export([prop_wildcard_match_is_componentwise/0]).
 %% Components
 -export([prop_components_valid_uri/0]).
@@ -471,6 +472,28 @@ prop_prefix_match_reflexive() ->
 prop_wildcard_match_reflexive() ->
     ?FORALL(
         Uri, uri(loose_byte()), bondy_wamp_uri:match(Uri, Uri, ?WILDCARD_MATCH)
+    ).
+
+%% WAMP "Prefix Matching": `match(Uri, Pattern, prefix)' holds exactly when
+%% `Uri' starts with the bytes of `Pattern'. The match does not stop at a URI
+%% component. Half the patterns are a leading part of the URI, cut at any
+%% byte, so matches inside a component are common. The oracle is
+%% `binary:longest_common_prefix/1'.
+prop_prefix_match_is_a_string_prefix() ->
+    ?FORALL(
+        {Uri, Pattern},
+        ?LET(
+            U,
+            uri(loose_byte()),
+            {U,
+                oneof([
+                    ?LET(N, range(0, byte_size(U)), binary:part(U, 0, N)),
+                    uri(loose_byte())
+                ])}
+        ),
+        bondy_wamp_uri:match(Uri, Pattern, ?PREFIX_MATCH) =:=
+            (binary:longest_common_prefix([Uri, Pattern]) =:=
+                byte_size(Pattern))
     ).
 
 %% The empty prefix matches every URI.

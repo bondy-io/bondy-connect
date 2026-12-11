@@ -112,6 +112,10 @@ end_per_suite(Config) ->
         _:_ -> ok
     end,
     mock_auth_http_server:stop(),
+    %% The suite started this supervisor outside the application. Left
+    %% running, it keeps the registered name and the next suite that starts
+    %% `bondy_http_connector` fails with `already_started`.
+    ok = gen_server:stop(?config(pool_sup, Config)),
     bondy_metrics_ct:stop_registry(?config(metrics_started, Config)).
 
 init_per_testcase(_TC, Config) ->
@@ -155,21 +159,15 @@ stop_all_pools() ->
         undefined ->
             ok;
         _ ->
-            Children = supervisor:which_children(
-                bondy_http_connector_http_pool_sup
-            ),
+            %% `terminate_child/2`, not `gen_server:stop/1`: the pools are
+            %% permanent children, so the supervisor restarts one that
+            %% stops by itself.
+            Sup = bondy_http_connector_http_pool_sup,
             lists:foreach(
-                fun
-                    ({_, Pid, _, _}) when is_pid(Pid) ->
-                        try
-                            gen_server:stop(Pid)
-                        catch
-                            _:_ -> ok
-                        end;
-                    (_) ->
-                        ok
+                fun({_, Pid, _, _}) when is_pid(Pid) ->
+                    ok = supervisor:terminate_child(Sup, Pid)
                 end,
-                Children
+                supervisor:which_children(Sup)
             )
     end.
 

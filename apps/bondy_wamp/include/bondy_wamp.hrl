@@ -53,6 +53,7 @@
 
 -type encoding() ::
     json
+    | cbor
     | msgpack
     | bert
     | erl
@@ -512,21 +513,18 @@ end).
     ]},
     {cancel, ?WAMP_TRACE_ATTRS},
     {interrupt, [
-        'x_session_info',
         '_session_info'
         | ?WAMP_TRACE_ATTRS
     ]},
     {register, [
-        'x_disclose_session_info',
         '_disclose_session_info',
-        '_prefer_local',
         '_prefer_local',
         %% Running an invocation twice is safe, so the dealer may retry a call
         %% that asked for `_retries`.
         '_idempotent',
         %% number of concurrent, outstanding calls that can exist
         %% for a single endpoint
-        'x_concurrency'
+        '_concurrency'
         | ?WAMP_TRACE_ATTRS
     ]},
     {publish, [
@@ -535,25 +533,25 @@ end).
         | ?WAMP_TRACE_ATTRS
     ]},
     {subscribe, [
-        'x_disclose_session_info', '_disclose_session_info'
+        '_disclose_session_info'
     ]},
     {yield, ?WAMP_TRACE_ATTRS}
 ]).
 -define(WAMP_EXT_DETAILS, [
     {abort, ?WAMP_TRACE_ATTRS},
-    {hello, ['x_authroles', '_authroles' | ?WAMP_TRACE_ATTRS]},
-    {welcome, ['x_authroles', '_authroles' | ?WAMP_TRACE_ATTRS]},
+    {hello, ['_authroles' | ?WAMP_TRACE_ATTRS]},
+    {welcome, ['_authroles' | ?WAMP_TRACE_ATTRS]},
     {goodbye, ?WAMP_TRACE_ATTRS},
     {error, ?WAMP_TRACE_ATTRS},
     {event, [
-        'x_session_info',
-        '_session_info'
+        '_session_info',
+        '_publisher_guid'
         | ?WAMP_TRACE_ATTRS
     ]},
     {call, ?WAMP_TRACE_ATTRS},
     {invocation, [
-        'x_session_info',
-        '_session_info'
+        '_session_info',
+        '_caller_guid'
         | ?WAMP_TRACE_ATTRS
     ]},
     {result, ?WAMP_TRACE_ATTRS}
@@ -767,12 +765,14 @@ end).
         %% wishes to authenticate as.">>,
         alias => <<"authid">>,
         required => false,
-        datatype => [binary, atom]
+        datatype => [binary, atom],
+        validator => fun bondy_wamp_utils:is_text/1
     },
     authrole => #{
         alias => <<"authrole">>,
         required => false,
-        datatype => [binary, atom]
+        datatype => [binary, atom],
+        validator => fun bondy_wamp_utils:is_text/1
     },
     authextra => #{
         %% description => <<"Not in RFC">>,
@@ -865,9 +865,10 @@ end).
         required => true,
         datatype => binary
     },
+    %% Absent for a session with no role.
     authrole => #{
         alias => <<"authrole">>,
-        required => true,
+        required => false,
         datatype => [binary, atom]
     },
     authmethod => #{
@@ -1024,7 +1025,10 @@ end).
     error_uri :: uri(),
     args :: list() | undefined,
     kwargs :: map() | undefined,
-    partial :: binary() | undefined
+    partial ::
+        bondy_wamp_message:partial()
+        | bondy_wamp_message:external_partial()
+        | undefined
 }).
 -type wamp_error() :: #error{}.
 
@@ -1041,7 +1045,10 @@ end).
     topic_uri :: uri(),
     args :: list() | undefined,
     kwargs :: map() | undefined,
-    partial :: binary() | undefined
+    partial ::
+        bondy_wamp_message:partial()
+        | bondy_wamp_message:external_partial()
+        | undefined
 }).
 
 -type wamp_publish() :: #publish{}.
@@ -1189,7 +1196,10 @@ end).
     details :: map(),
     args :: list() | undefined,
     kwargs :: map() | undefined,
-    partial :: {encoding(), binary()} | undefined
+    partial ::
+        bondy_wamp_message:partial()
+        | bondy_wamp_message:external_partial()
+        | undefined
 }).
 
 -type wamp_event() :: #event{}.
@@ -1289,7 +1299,10 @@ end).
     procedure_uri :: uri(),
     args :: list() | undefined,
     kwargs :: map() | undefined,
-    partial :: binary() | undefined
+    partial ::
+        bondy_wamp_message:partial()
+        | bondy_wamp_message:external_partial()
+        | undefined
 }).
 
 -type wamp_call() :: #call{}.
@@ -1430,7 +1443,10 @@ end).
     details :: map(),
     args :: list() | undefined,
     kwargs :: map() | undefined,
-    partial :: binary() | undefined
+    partial ::
+        bondy_wamp_message:partial()
+        | bondy_wamp_message:external_partial()
+        | undefined
 }).
 
 -type wamp_result() :: #result{}.
@@ -1571,7 +1587,10 @@ end).
     details :: map(),
     args :: list() | undefined,
     kwargs :: map() | undefined,
-    partial :: binary() | undefined
+    partial ::
+        bondy_wamp_message:partial()
+        | bondy_wamp_message:external_partial()
+        | undefined
 }).
 
 -type wamp_invocation() :: #invocation{}.
@@ -1653,7 +1672,10 @@ end).
     options :: map(),
     args :: list() | undefined,
     kwargs :: map() | undefined,
-    partial :: binary() | undefined
+    partial ::
+        bondy_wamp_message:partial()
+        | bondy_wamp_message:external_partial()
+        | undefined
 }).
 
 -type wamp_yield() :: #yield{}.

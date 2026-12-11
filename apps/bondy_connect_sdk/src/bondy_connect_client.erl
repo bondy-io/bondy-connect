@@ -58,8 +58,10 @@ write:
 - a tuple, except a `calendar:datetime()`, which the serializers write as a
   string, and a pair in a list of pairs, which they write as a map;
 - an improper list;
-- a binary that is not valid UTF-8, in JSON;
 - an integer outside 64 bits, in msgpack.
+
+Every serializer writes a binary that is not valid UTF-8. JSON, which has no
+type for bytes, writes it as a string in the WAMP form for binary data.
 
 The transport refuses a request over the size limit with
 `{message_too_large, Size, Max}`. In both cases the transport sends nothing

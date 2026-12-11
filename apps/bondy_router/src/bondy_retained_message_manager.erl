@@ -74,7 +74,7 @@ match(Cont) ->
 -spec match(
     Realm :: uri(),
     Topic :: uri(),
-    SessionId :: id(),
+    SessionId :: id() | undefined,
     Strategy :: binary()
 ) ->
     {[bondy_retained_message:t()], bondy_retained_message:continuation()}
@@ -86,7 +86,7 @@ match(Realm, Topic, SessionId, Strategy) ->
 -spec match(
     Realm :: uri(),
     Topic :: uri(),
-    SessionId :: id(),
+    SessionId :: id() | undefined,
     Strategy :: binary(),
     Opts :: bondy_retained_message:scan_opts()
 ) ->

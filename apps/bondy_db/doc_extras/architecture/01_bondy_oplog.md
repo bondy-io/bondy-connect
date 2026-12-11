@@ -1,10 +1,13 @@
 # bondy_oplog: the write side
 
+> Audience: anyone who wants the mental model of the write side before
+> reading its code.
+> Time to read: ~20 min.
+
 This chapter explains what happens between `bondy_oplog:append/2` and the
 point where an event survives a power cut, reaches every peer, and finally
-leaves the log. It is written for a reader who knows the overview in
-[chapter 00](00_overview.md) and wants the mental model of the write side
-before reading its code.
+leaves the log. It assumes the overview in
+[The storage packages](00_overview.md).
 
 The oplog has four jobs:
 
@@ -22,7 +25,7 @@ log does not grow without bound.
 A `bondy_oplog_instance` is the smallest replicated unit. One instance owns
 one MST, one WAL, one overlay, one validator and one compaction checkpoint.
 A durable instance also has an applier, the process that materialises
-events into the projection ([chapter 04](04_applier.md)). Several instances
+events into the projection ([The applier](04_applier.md)). Several instances
 run side by side on one node, and they share no state.
 
 ```mermaid
@@ -34,6 +37,7 @@ flowchart LR
         APP["Applier<br/>(omitted in fused mode)"]
         VAL["Validator<br/>signs / verifies"]
         CKPT[Compaction checkpoint]
+        SCRUB["Scrubber<br/>CRC check of sealed segments"]
     end
 
     User(["Application"]) -- "append(Event)" --> INSTANCE
@@ -58,8 +62,8 @@ serialises the rest:
 
 Every event carries an **event key**:
 
-```
-{HLC, Origin, Seq}
+```erlang
+#bondy_oplog_event_key{hlc, origin, seq}
 ```
 
 - **HLC** is a 64-bit Hybrid Logical Clock value. Each instance keeps its
@@ -70,8 +74,10 @@ Every event carries an **event key**:
   (`bondy_oplog_origin:default/0`). Two replicas never share an origin
   unless an operator configures the same `origin` for both.
 - **Seq** is a per-origin counter. It increases with every event of that
-  origin and is never reused. A failed append returns its sequence numbers,
-  so the sequence of an origin has no gaps.
+  origin and is never reused. A failed append returns its sequence numbers
+  when no later reservation exists. Otherwise the instance burns them and
+  fills them with signed `seq_fill` events that carry no operation, so the
+  sequence of an origin has no gaps.
 
 The event key is the sort key of the MST. Keys sort by HLC first, then by
 origin, then by sequence. Peers agree on the order of events without
@@ -79,7 +85,7 @@ consensus, because the order is part of the data.
 
 The event also carries an **operation**. The oplog never interprets it; its
 meaning lives in the CRDT module of the table
-([chapter 05](05_crdt_model.md)). The optional `meta` field carries the
+([The CRDT model](05_crdt_model.md)). The optional `meta` field carries the
 causal metadata of the tier, and the validator adds a signature.
 
 ## The append path
@@ -95,7 +101,10 @@ sequenceDiagram
 
     C->>I: append(Event)
     Note over C,I: For stateless validators<br/>the caller process does this directly<br/>via append_fast.
-    I->>V: bondy_oplog_event:key/3 + sign_event
+    I->>I: admit (overlay caps, working set)
+    Note over I: refuses with backpressure or working_set_full
+    I->>I: mint key (bondy_oplog_event:key/3)
+    I->>V: sign_event
     V-->>I: signed Event'
     I->>OV: stage_to_overlay(Event')
     I->>W: append_batch(frame)
@@ -111,6 +120,7 @@ sequenceDiagram
     else WAL fails
         W-->>I: {error, _}
         I->>OV: unstage_overlay(Event')
+        I->>I: release_seq_range (or burn and fill)
         I-->>C: {error, _}
     end
 ```
@@ -192,7 +202,7 @@ flowchart LR
     end
     subgraph BATCHED[batched]
         AB[append] --> WB[write] --> OKB[ok queued]
-        T[timer / barrier] --> FB[fsync] --> NEXT[durable_position advances]
+        T[timer / byte threshold / sync barrier] --> FB[fsync] --> NEXT[durable_position advances]
     end
 ```
 
@@ -259,13 +269,19 @@ Two mechanisms make this work:
 1. The **MST** is a content-addressed tree. A sync session compares the
    root of the peer with its own. When they differ, the session walks the
    tree of the peer and requests only the pages that the local store lacks
-   (`missing_set`), a bounded batch per round. The MST chapter in the
-   bondy_mst library docs (`02_bondy_mst.md`) explains the structure.
+   (`missing_set`), a bounded batch per round. *bondy_mst: the Merkle
+   Search Tree* (`apps/bondy_mst/doc_extras/architecture/02_bondy_mst.md`)
+   explains the structure.
 2. One node-wide **`bondy_oplog_sync_scheduler`** ticks every
    `sync_interval_ms` (default 500 ms). On each tick it walks the running
-   instances. For each instance it asks the configured peer source for a
-   set of peers, and it starts one `bondy_oplog_sync_session` per peer
-   (`bondy_oplog_sync_session:start/3` by default).
+   instances in turn, in an order that rotates from tick to tick. For each
+   instance it asks the configured peer source for a set of peers. A
+   `live` instance gets one `bondy_oplog_sync_session` per peer
+   (`bondy_oplog_sync_session:start/3`), subject to the regulators in
+   [Keeping anti-entropy subordinate to routing][subordinate]. An
+   instance that has not bootstrapped yet gets one catalogue bootstrap
+   from one peer instead
+   ([Bootstrap: how a new replica joins][bootstrap]).
 
 ```mermaid
 sequenceDiagram
@@ -279,15 +295,22 @@ sequenceDiagram
     loop every sync_interval_ms (500 ms default)
         SCHED->>INSTS: bondy_oplog:list_instances/0
         INSTS-->>SCHED: [I1, I2, ...]
-        par per instance
+        loop per instance (rotated order)
             SCHED->>PS: peers_for(InstanceId, Opts)
             PS-->>SCHED: [Peer1, Peer2, ...]
-            par per peer
+            par per peer (live instance)
                 SCHED->>SESS: start(InstanceId, PeerN)
-                SESS->>PEER: get_frontier + get_root
+                SESS->>PEER: get_frontier, then get_root
                 PEER-->>SESS: frontiers + PeerRoot
-                SESS->>SESS: missing_set + pull pages + merge_pages
+                SESS->>SESS: pin_peer_root (local instance)
+                loop until missing_set is empty
+                    SESS->>SESS: missing_set (local instance)
+                    SESS->>PEER: get_pages(Batch)
+                    PEER-->>SESS: Pages
+                    SESS->>SESS: merge_pages (local instance)
+                end
                 SESS->>SESS: integrate_peer_root (local instance)
+                SESS->>SESS: record peer durable frontier (peer_state)
                 SESS->>PEER: confirm_frontier
             end
         end
@@ -323,7 +346,7 @@ round the session records the durable frontier of the peer in
 `bondy_oplog_peer_state`, and `confirm_frontier` hands the peer its own.
 Compaction reads those recorded durable frontiers as its witnesses. The
 construction and recovery of the applied frontier are in
-[chapter 06](06_compaction_and_bootstrap.md#the-applied-frontier-the-convergence-oracle).
+[Causal stability, compaction and bootstrap](06_compaction_and_bootstrap.md#the-applied-frontier-the-convergence-oracle).
 
 ### Cadence and freshness
 
@@ -331,18 +354,20 @@ A converged instance has nothing to pull, so the **live-sync throttle** (on
 by default) backs off its poll window while its MST root stays quiescent, up
 to `live_sync_max_ms` (default 5 s). An instance that backs the read-side
 freshness fence is never throttled. The rules are in
-[chapter 06](06_compaction_and_bootstrap.md#the-live-sync-adaptive-throttle).
+[Causal stability, compaction and bootstrap](06_compaction_and_bootstrap.md#the-live-sync-adaptive-throttle).
 
 A complete round also advances the freshness signal of each shard the
 instance backs. `bump_ae_on_sync/2` stamps the `ae_atomics` timestamp of
 each `(NS, primary, Shard)` with the current monotonic time, even when the
 round pulled nothing. That heartbeat lets a low-churn shard show that it is
-still in contact with its peers. An **isolation policy** (`refuse`,
-`proceed` or `quorum`; default `refuse`) decides whether a round may certify
-freshness. Under `refuse`, a node that reaches no peer does not certify its
-own data. The policy lives on the side that produces freshness, so the read
-path stays a single atomic read. [Chapter 03](03_bondy_db.md#the-freshness-fence)
-explains the fence that reads the signal.
+still in contact with its peers. The stamp records that a round with a
+peer completed, and nothing else: a node that reaches no peer stamps
+nothing, so its signal ages. The storage layer holds no isolation policy.
+A consumer that reads the signal decides what an ageing signal means,
+which is where Bondy Router applies its isolation policy. A node with
+clustering disabled has no peer to lag behind, so it stamps on each tick
+(`maybe_bump_ae_isolated/1`). [The freshness fence][fence] explains the
+predicate that reads the signal.
 
 ### Transports
 
@@ -366,14 +391,13 @@ flowchart TB
     SCAN[tail-scan to last valid CRC]
     TRUNC[truncate any torn trailing bytes]
     OFF[clamp committed segment + load consumer.offset]
-    II["instance init/1<br/>(HLC + MST + snapshot setup)"]
+    II["instance init/1<br/>(registry row, HLC, MST, checkpoint)"]
+    SEED["instance:wal_opened/3<br/>(seed the seq counter)"]
     AI[applier init/1]
-    DRAIN["wal_reader drains → applier folds → installs"]
+    DRAIN["drain gate → boot replay_cell_events → WAL drain"]
 
-    BOOT --> WI --> M --> HEAD --> SCAN --> TRUNC --> OFF
-    BOOT --> II
-    OFF --> AI --> DRAIN
-    II --> AI
+    BOOT --> II --> WI --> M --> HEAD --> SCAN --> TRUNC --> OFF
+    OFF --> SEED --> AI --> DRAIN
 ```
 
 - Recovery runs in the `init/1` of the WAL writer, not in the `init/1` of
@@ -386,12 +410,12 @@ flowchart TB
   backend resumes at the committed consumer offset of the WAL
   (`start_pos_from_consumer_offset/1`). A volatile backend (`ets` or
   `map`) replays from `beginning` to rebuild its lost MST.
-  [Chapter 04](04_applier.md#crash-recovery) explains why MST state is not
+  [The applier](04_applier.md#crash-recovery) explains why MST state is not
   a safe resume source.
 - The committed segment also bounds WAL retention: the retention sweep
   deletes only the segments below it.
 - The applier re-applies any event past the resume position. CRDT
-  idempotency makes the replay safe ([chapter 05](05_crdt_model.md)).
+  idempotency makes the replay safe ([The CRDT model](05_crdt_model.md)).
 - **The origin survives restarts.** When `storage_path` is set and no
   explicit `origin` is configured, the supervisor loads the origin of the
   instance from disk, or persists a new one on first boot
@@ -490,7 +514,7 @@ runs one cycle in the instance gen_server:
    Then `compute_frontier_for/2` computes the **stability frontier**: the
    largest key such that every witness confirms every key up to it. Every
    member counts, however long it has been silent
-   ([chapter 06](06_compaction_and_bootstrap.md#what-does-stable-mean-here)).
+   ([Causal stability, compaction and bootstrap](06_compaction_and_bootstrap.md#what-does-stable-mean-here)).
 2. `capped_truncation_point/2` caps the truncation point strictly below the
    first key that the applied frontier does not cover. `compact/1` drains
    nothing first, because of this cap.
@@ -499,7 +523,9 @@ runs one cycle in the instance gen_server:
    per-key deletes
    (`bondy_mst_truncate_test:truncate_matches_delete_and_fresh_test_/0`).
    On the ETS backend, `bondy_mst:gc/2` then sweeps the dropped pages,
-   because truncation only unlinks them. No step re-folds events: the
+   because truncation only unlinks them. On a durable instance the
+   projection is synced before the truncation, and pack reclamation runs
+   at the start of the cycle (see below). No step re-folds events: the
    projection, maintained on write, is the materialised state.
 4. The instance makes the truncated root durable and writes the
    **compaction checkpoint** (`bondy_oplog_compaction_checkpoint`), which
@@ -523,33 +549,48 @@ flowchart LR
     FRONT["compute_frontier_for"]
     CAP["capped_truncation_point"]
     TRUNC["bondy_mst:truncate/2<br/>(structural O(log N) prefix drop)"]
-    GC["bondy_mst:gc/2<br/>(sweep unlinked pages · ETS backend)"]
-    CKPT["compaction_checkpoint:put<br/>(watermark + applied frontier)"]
+    GC["bondy_mst:gc/2<br/>(sweep unlinked pages · ETS backend only)"]
+    FLUSH["flush_mst_root<br/>(truncated root made durable)"]
+    CKPT["put_checkpoint<br/>(watermark + applied frontier)"]
     WM[WAL watermark advance]
 
     PEERS --> FRONT --> CAP --> TRUNC --> GC
-    GC --> CKPT --> WM
+    GC --> FLUSH --> CKPT --> WM
 ```
+
+A durable instance reclaims space differently. Truncation leaves the
+unlinked pages in sealed pack files, and each compaction cycle first asks
+whether to rewrite those packs (`maybe_collect_durable/1`). It rewrites
+them once `db.oplog.pack.gc.interval` (default `1h`) has passed since the
+last rewrite. It also rewrites them once the shard's sealed record count
+reaches `db.oplog.pack.gc.growth_factor` (default `2`) times the larger of
+two values: the count the last rewrite left, and
+`db.oplog.pack.gc.min_records` (default `10000`). The growth trigger keeps
+the space that unlinked pages hold in step with the write volume, not the
+clock. The first cycle after boot only records the baseline, so a node
+that reopens with many sealed packs does not start with a full rewrite.
 
 When the cluster is quiescent and every witness has caught up, the live MST
 is empty. A new replica then joins through the catalogue bootstrap
 (`bondy_oplog_sync_session:bootstrap_catalogue/3`) instead of replaying
-history. [Chapter 06](06_compaction_and_bootstrap.md) covers the whole
+history. [Causal stability, compaction and bootstrap](06_compaction_and_bootstrap.md) covers the whole
 lifecycle.
 
 ## Things to keep in mind
 
 - **The disk WAL has one writer process.** The in-memory WAL takes
   concurrent inserts from callers, and its reader stops at the first gap.
-- **Events are signed.** The validator signs local appends, and the applier
-  verifies events before it materialises them ([chapter 04](04_applier.md)).
+- **Local events are signed.** The validator signs local appends, and the
+  applier verifies them again when it drains the WAL. Events that arrive
+  through page sync are not verified: the cluster is one trust domain
+  ([The applier](04_applier.md#validator-gateway)).
 - **The WAL is not the replication log.** Each instance has its own WAL,
   and peers never replay each other's WALs. The MST is the replication
   structure.
 - **The overlay gives read-your-writes.** Without it, a read would have to
   wait for the applier.
 - **The live MST is a window, not a log.** Compaction deletes stable events
-  ([chapter 06](06_compaction_and_bootstrap.md)).
+  ([Causal stability, compaction and bootstrap](06_compaction_and_bootstrap.md)).
 
 ## Pointers
 
@@ -590,24 +631,32 @@ Implementation:
 - `bondy_oplog_sync_scheduler.erl`: the node-wide scheduler (`run_tick/1`,
   `dispatch_for/2`).
 - `bondy_oplog_sync_session.erl`: `run/3`, `bootstrap_catalogue/3` and
-  `pull_until_complete`; `bump_ae_on_sync/2` and
-  `maybe_bump_ae_isolated/1`, the per-round freshness heartbeat; and
-  `should_certify_freshness/1`, the isolation policy.
+  `pull_until_complete`; `bump_ae_on_sync/2`, the per-round freshness
+  heartbeat; and `maybe_bump_ae_isolated/1`, which stamps a node with
+  clustering disabled. Bondy Router applies its isolation policy where it
+  reads the fence (`bondy_auth:security_fence/0`).
 - `bondy_oplog_transport.erl` (with `_partisan.erl`, `_disterl.erl` and
   `_inline.erl`): the transport behaviour and its three implementations.
 - `bondy_oplog_registry.erl`: the per-instance applied frontier and its
   max-merge (`merge_applied/2`). `bondy_oplog_cell_apply.erl` turns applied
   events into a frontier claim, and `bondy_oplog_responder.erl` serves the
   `get_frontier` request
-  ([chapter 06](06_compaction_and_bootstrap.md#the-applied-frontier-the-convergence-oracle)).
+  ([Causal stability, compaction and bootstrap](06_compaction_and_bootstrap.md#the-applied-frontier-the-convergence-oracle)).
 - `bondy_oplog_config.erl`: the configuration surface of the layer. It has
   one accessor per setting, holds each default once and reads the
   application environment on every call, so a runtime `set_env` takes
   effect on the next read. It covers the scheduler cadence; the
   anti-entropy regulators (`aae_max_concurrency`,
   `aae_max_pages_in_flight`, the live-sync throttle bounds and the
-  `aae_load_adaptive` yield); the durable-seal mode and threshold
+  `aae_load_adaptive` yield); the bootstrap budgets
+  (`max_inflight_bootstraps`, `max_served_bootstraps`), the bootstrap peer
+  strategy and the retry backoff; the durable-seal mode and threshold
   (`pack_seal_mode`, `pack_auto_seal_bytes`); the instance heap monitor
-  (`instance_gc_interval_ms`, `instance_gc_heap_delta_bytes`); the fence
-  isolation policy; and the GC concurrency.
+  (`instance_gc_interval_ms`, `instance_gc_heap_delta_bytes`); and the GC
+  concurrency. The isolation policy of the authentication fence is not
+  here: it belongs to Bondy Router.
 - `bondy_oplog_validator.erl` (with `_crypto.erl` and `_trust.erl`).
+
+[subordinate]: 06_compaction_and_bootstrap.md#keeping-anti-entropy-subordinate-to-routing
+[bootstrap]: 06_compaction_and_bootstrap.md#bootstrap-how-a-new-replica-joins
+[fence]: 03_bondy_db.md#the-freshness-fence

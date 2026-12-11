@@ -235,8 +235,9 @@ hash_length(#{version := <<"1.1">>, hash_len := Val}) ->
     Val;
 hash_length(#{version := ?VERSION, params := #{hash_length := Val}}) ->
     Val;
-hash_length(#{} = PW) ->
-    hash_length(maybe_add_version(PW)).
+hash_length(#{} = PW) when not is_map_key(version, PW) ->
+    %% A record from before versions were written is a 1.0 record.
+    hash_length(add_version(PW)).
 
 -doc """
 Returns a current-version password of `Protocol` from already-derived `Data`,
@@ -275,8 +276,9 @@ verify_hash(Hash, #{version := <<"1.0">>} = PW) when is_binary(Hash) ->
     #{hash_pass := Salted} = PW,
     %% in version 1.0 the stored hash is hex encoded
     crypto:hash_equals(Hash, hex_utils:hexstr_to_bin(Salted));
-verify_hash(Hash, #{} = PW) ->
-    verify_string(Hash, add_version(PW)).
+verify_hash(Hash, #{} = PW) when not is_map_key(version, PW) ->
+    %% A record from before versions were written is a 1.0 record.
+    verify_hash(Hash, add_version(PW)).
 
 -spec verify_string(String :: binary(), Password :: t()) -> boolean().
 
@@ -323,8 +325,9 @@ verify_string(String, #{version := <<"1.0">>} = PW) ->
 %% example: [{bondy_password,verify_string,[<<\"Nes 2907\">>,[{hash_pass,<<\"adcebee9a2cbbe4e26c340f95da646a1ab60c676\">>},{auth_name,pbkdf2},{hash_func,sha},{salt,<<76,202,0,27,196,167,217,222,194,142,96,185,219,169,96,233>>},{iterations,65536}]]
 verify_string(Hash, PWList) when is_list(PWList) ->
     verify_string(Hash, maps:from_list(PWList));
-verify_string(Hash, #{} = PW) ->
-    verify_string(Hash, add_version(PW)).
+verify_string(String, #{} = PW) when not is_map_key(version, PW) ->
+    %% A record from before versions were written is a 1.0 record.
+    verify_string(String, add_version(PW)).
 
 -spec upgrade(
     String :: tuple() | binary(), T0 :: map() | proplists:proplist()

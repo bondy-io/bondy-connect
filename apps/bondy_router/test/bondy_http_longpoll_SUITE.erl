@@ -16,6 +16,7 @@ subprotocol validation, and encoding round-trips.
 -include_lib("stdlib/include/assert.hrl").
 -include_lib("bondy_wamp/include/bondy_wamp.hrl").
 -include("bondy.hrl").
+-include("bondy_security.hrl").
 
 -compile([nowarn_export_all, export_all]).
 
@@ -32,6 +33,7 @@ all() ->
         close_transport,
         send_unknown_transport,
         queued_message_precedes_later_synchronous_reply,
+        subscribed_precedes_the_first_event,
         open_refuses_a_non_object_body
     ].
 
@@ -406,6 +408,123 @@ shape({ok, {replies, [Bin | _]}}) ->
         {http_longpoll, text, json}, Bin
     ),
     element(1, M).
+
+%% While four other sessions publish to the topic without pause, a long-poll
+%% session subscribes and unsubscribes 500 times. No EVENT of a subscription
+%% may be ahead of its SUBSCRIBED in what the client polls. An EVENT that
+%% arrives late, for a subscription already removed, names another id and does
+%% not count. The case can pass by chance on code that has the race; it never
+%% fails on code that does not.
+subscribed_precedes_the_first_event(_Config) ->
+    RealmUri = <<"com.leapsight.test.longpoll_subscribed_first">>,
+    Topic = <<"com.example.longpoll.order">>,
+    _ = bondy_realm:create(RealmUri),
+    ok = bondy_realm:disable_security(RealmUri),
+
+    {ok, Pid} = bondy_http_transport_session_sup:start_child(
+        make_transport_id(), <<>>, bondy_session_id:new()
+    ),
+    ok = bondy_http_transport_session:init_protocol(
+        Pid, {http_longpoll, text, json}, {{127, 0, 0, 1}, 12345}
+    ),
+    ok = bondy_http_transport_session:handle_client_message(
+        Pid, encode(hello(RealmUri))
+    ),
+    {ok, {replies, [_Welcome]}} =
+        bondy_http_transport_session:poll_receive(Pid, 5000),
+
+    Test = self(),
+    Publishers = [
+        spawn_link(fun() ->
+            Session0 = bondy_session:new(RealmUri, #{
+                peer => {{127, 0, 0, 1}, 10994},
+                authid => anonymous,
+                authmethod => ?WAMP_ANON_AUTH,
+                is_anonymous => true,
+                security_enabled => false,
+                authroles => [<<"anonymous">>],
+                roles => #{publisher => #{}}
+            }),
+            {ok, Session} = bondy_session:store(Session0),
+            Ctxt = bondy_context:new(
+                bondy_session:peer(Session),
+                {ws, text, json},
+                #{session => Session}
+            ),
+            Test ! publishing,
+            publish_until_stopped(Topic, Ctxt, 1)
+        end)
+     || _ <- lists:seq(1, 4)
+    ],
+    lists:foreach(
+        fun(_) ->
+            receive
+                publishing -> ok
+            after 5000 -> ct:fail(no_publisher)
+            end
+        end,
+        Publishers
+    ),
+    Early = lists:sum([
+        events_before_subscribed(Pid, Topic, N)
+     || N <- lists:seq(1, 500)
+    ]),
+    lists:foreach(fun(P) -> P ! stop end, Publishers),
+    ok = bondy_http_transport_session:close(Pid),
+    ?assertEqual(0, Early).
+
+%% @private
+publish_until_stopped(Topic, Ctxt, N) ->
+    receive
+        stop -> ok
+    after 0 ->
+        ok = bondy_broker:forward(
+            bondy_wamp_message:publish(N, #{}, Topic), Ctxt
+        ),
+        publish_until_stopped(Topic, Ctxt, N + 1)
+    end.
+
+%% @private
+%% Subscribes, counts the events of the new subscription that the client polls
+%% before its SUBSCRIBED, and unsubscribes.
+events_before_subscribed(Pid, Topic, N) ->
+    ok = bondy_http_transport_session:handle_client_message(
+        Pid, encode(bondy_wamp_message:subscribe(N, #{}, Topic))
+    ),
+    {SubId, Before} = poll_until_subscribed(Pid, N, []),
+    ok = bondy_http_transport_session:handle_client_message(
+        Pid, encode(bondy_wamp_message:unsubscribe(N, SubId))
+    ),
+    ok = poll_until_unsubscribed(Pid, N),
+    length([Id || Id <- Before, Id =:= SubId]).
+
+%% @private
+poll_until_subscribed(Pid, N, Before) ->
+    case polled(Pid) of
+        #subscribed{request_id = N, subscription_id = Id} ->
+            {Id, Before};
+        #event{subscription_id = Id} ->
+            poll_until_subscribed(Pid, N, [Id | Before])
+    end.
+
+%% @private
+poll_until_unsubscribed(Pid, N) ->
+    case polled(Pid) of
+        #unsubscribed{request_id = N} -> ok;
+        #event{} -> poll_until_unsubscribed(Pid, N)
+    end.
+
+%% @private The next message the client polls, as a record.
+polled(Pid) ->
+    case bondy_http_transport_session:poll_receive(Pid, 5000) of
+        {ok, {messages, [M]}} ->
+            M;
+        {ok, {replies, [Bin]}} ->
+            {[M], <<>>} = bondy_wamp_encoding:decode(
+                {http_longpoll, text, json}, Bin
+            ),
+            M
+    end.
 
 %% @private
 encode(M) ->

@@ -32,7 +32,10 @@ back to the origin `wamp_call()` and Caller
     %% (`bondy_rpc_promise_SUITE:refresh_never_hides_the_promise`).
     expiry :: timeout(),
     timestamp :: pos_integer(),
-    info :: optional(map())
+    info :: optional(map()),
+    %% A field, not a key of `info`: `end_input/1` replaces the whole `info`
+    %% map, and a flag kept there could be lost.
+    interrupted = false :: boolean()
 }).
 
 %% Wildcards are allowed only when the key is used as a pattern. All lookups
@@ -86,6 +89,7 @@ back to the origin `wamp_call()` and Caller
 
 -export([add/1]).
 -export([call_id/1]).
+-export([claim_interrupt/1]).
 -export([call_key_pattern/3]).
 -export([callee/1]).
 -export([caller/1]).
@@ -102,6 +106,7 @@ back to the origin `wamp_call()` and Caller
 -export([info/1]).
 -export([invocation_id/1]).
 -export([invocation_key_pattern/5]).
+-export([is_interrupted/1]).
 -export([key/1]).
 -export([new_call/4]).
 -export([new_invocation/6]).
@@ -603,6 +608,59 @@ refresh(#bondy_rpc_promise{}) ->
     ok.
 
 -doc """
+Claims the single INTERRUPT of an invocation promise that is still in the
+table.
+
+Returns `true` to the first caller. Returns `false` to every later caller, and
+when the promise has left the table, for example because the call settled.
+
+The dealer uses it for a `kill` CANCEL. That mode leaves the promise in the
+table until the callee answers, so the caller can send CANCEL again. The claim
+is one `ets:select_replace/2` that matches the key and `interrupted = false`.
+ETS applies it to the object atomically, so concurrent claims get one `true`
+(`bondy_rpc_promise_SUITE:an_interrupt_is_claimed_once`). The claim keeps the
+other fields of the object in the table, not those of `Promise`
+(`a_claim_keeps_what_changed_since_the_read`).
+""".
+-spec claim_interrupt(t()) -> boolean().
+
+claim_interrupt(#bondy_rpc_promise{key = Key}) ->
+    Tab = ?TAB(Key#bondy_rpc_promise_key.realm_uri),
+    %% The replacement copies the fields of the stored object, so a concurrent
+    %% `refresh/1` or `end_input/1` survives. The bound key makes the select
+    %% a lookup, not a scan.
+    Fields = #bondy_rpc_promise{
+        key = Key,
+        procedure_uri = '$2',
+        callee = '$3',
+        caller = '$4',
+        via = '$5',
+        timeout = '$6',
+        expiry = '$7',
+        timestamp = '$8',
+        info = '$9',
+        interrupted = false
+    },
+    Replacement =
+        {Fields#bondy_rpc_promise{key = {const, Key}, interrupted = true}},
+    ets:select_replace(Tab, [{Fields, [], [Replacement]}]) =:= 1.
+
+-doc """
+Returns `true` when the invocation of `Promise` already has its INTERRUPT.
+
+Use it on a promise that the caller took from the table. `ets:take/2` and the
+claim of `claim_interrupt/1` each act on the object atomically. A claim
+therefore happened before the take, and this function sees it, or the claim
+found no object. The sequential case is tested
+(`bondy_dealer_SUITE:a_killnowait_after_a_kill_does_not_interrupt_again`). No
+test runs a claim and a take concurrently.
+""".
+-spec is_interrupted(t()) -> boolean().
+
+is_interrupted(#bondy_rpc_promise{interrupted = Interrupted}) ->
+    Interrupted.
+
+-doc """
 Marks the end of a progressive call's input: sets `input_ended` in the
 promise's info, in place, so a CALL that reuses the call's id afterwards is
 not taken for a chunk
@@ -844,7 +902,8 @@ match_pattern(Key, Expiry) ->
         via = '_',
         timeout = '_',
         timestamp = '_',
-        info = '_'
+        info = '_',
+        interrupted = '_'
     }.
 
 %% @private

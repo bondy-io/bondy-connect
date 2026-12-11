@@ -6,11 +6,20 @@
 -module(bondy_listener_manager).
 
 -moduledoc """
-Starts, stops, suspends and resumes every configured listener.
+Starts, stops, suspends, resumes and reconfigures every configured listener.
 
-Not a process, just a bare module. `init/0` resolves the
-`bondy_router.listeners` inventory once and stores the result in
-`persistent_term`; every other function reads it. The one event-driven duty
+`init/0` resolves the `bondy_router.listeners` inventory once and stores the
+result in `persistent_term`; every other function reads it.
+
+The module is also a `gen_server`, a child of `bondy_router_sup`, for one
+purpose: `start/1`, `stop/1`, `suspend/1`, `resume/1` and `reconfigure/2` run
+in its process, one at a time. A reconfigure reads Ranch's options, writes
+them and suspends and resumes the listener, and none of those steps may
+interleave with another change or with an operator's suspend. The process
+holds no state. The reads (`listeners/0`, `listener/1`, `connections/0,1`
+and the rest) do not go through it. The boot probes run before the
+supervisor starts and the application stops them after it has terminated,
+so `start_probes/0` and `stop_probes/0` run in the caller. The one event-driven duty
 around listeners — rebuilding dispatch tables when an API Gateway specification
 changes — belongs to the `bondy_http_gateway` gen_server, which already owns
 specification storage and its own debounce.
@@ -40,6 +49,8 @@ carrying the Admin API — is appended to every inventory by `init/0` through
 a configured inventory, so it cannot be redefined, disabled or removed.
 """.
 
+-behaviour(gen_server).
+
 -include_lib("kernel/include/logger.hrl").
 
 -define(KEY, {?MODULE, listeners}).
@@ -47,7 +58,16 @@ a configured inventory, so it cannot be redefined, disabled or removed.
 
 -type phase() :: early | normal | all.
 
+%% A change to a listener's socket options, from `bondy_cert_manager`:
+%% `socket_opts` computes them from the options the listener holds, and
+%% `store` records the value they came from.
+-type change() :: #{
+    socket_opts := fun((list()) -> list()),
+    store := fun(() -> ok)
+}.
+
 -export_type([phase/0]).
+-export_type([change/0]).
 
 -export([await_closed/2]).
 -export([connections/0]).
@@ -56,15 +76,25 @@ a configured inventory, so it cannot be redefined, disabled or removed.
 -export([init/0]).
 -export([listener/1]).
 -export([listeners/0]).
+-export([lookup_name/1]).
 -export([mount_routes/0]).
 -export([names_in_phase/1]).
 -export([probes_only/0]).
+-export([reconfigure/2]).
 -export([resume/1]).
 -export([start/1]).
+-export([start_link/0]).
 -export([start_probes/0]).
 -export([stop/1]).
+-export([stop_probes/0]).
 -export([suspend/1]).
 -export([tls_listeners/0]).
+-export([tls_listeners/1]).
+
+%% GEN_SERVER CALLBACKS
+-export([init/1]).
+-export([handle_call/3]).
+-export([handle_cast/2]).
 
 %% =============================================================================
 %% API
@@ -132,17 +162,30 @@ init() ->
             error(Reason)
     end.
 
--doc "Starts the listeners in `Phase` (`early`, `normal`, or `all`).".
+-doc """
+Starts the manager's process, registered locally. `bondy_router_sup` starts
+it.
+""".
+-spec start_link() -> {ok, pid()} | {error, term()}.
+
+start_link() ->
+    gen_server:start_link({local, ?MODULE}, ?MODULE, [], []).
+
+-doc """
+Starts the listeners in `Phase` (`early`, `normal`, or `all`), in the
+manager's process.
+""".
 -spec start(phase()) -> ok | {error, term()}.
 
 start(Phase) ->
-    fold_until_error(fun start_one/1, in_phase(Phase)).
+    call({start, Phase}).
 
 -doc """
 Binds the `early` listeners with only the liveness (`/ping`) and readiness
 (`/ready`) routes mounted, until `mount_routes/0` is called.
 
-For use before anything those listeners' other routes depend on is running.
+For use before anything those listeners' other routes depend on is running,
+the manager's process included: it runs in the caller.
 `bondy_boot_probes_SUITE` holds a boot inside the `main` open and asserts
 `/ping` 204, `/ready` 503, and `/ws` and `/metrics` 404.
 """.
@@ -150,7 +193,17 @@ For use before anything those listeners' other routes depend on is running.
 
 start_probes() ->
     _ = persistent_term:put(?PROBES_ONLY_KEY, true),
-    start(early).
+    do_start(early).
+
+-doc """
+Stops the `early` listeners, in the caller. `bondy_router_app:stop/1` calls
+it after the supervision tree, the manager's process included, has
+terminated.
+""".
+-spec stop_probes() -> ok.
+
+stop_probes() ->
+    do_stop(early).
 
 -doc """
 Mounts the full route set on the running `early` HTTP listeners bound by
@@ -185,9 +238,7 @@ decision from shutting down the listeners that serve clients.
 -spec stop(phase()) -> ok.
 
 stop(Phase) ->
-    _ = [bondy_listener:stop(L) || L <- in_phase(Phase)],
-    Phase =/= normal andalso persistent_term:erase(?PROBES_ONLY_KEY),
-    ok.
+    call({stop, Phase}).
 
 -doc """
 Stops accepting new connections on the listeners in `Phase`. Established
@@ -203,8 +254,7 @@ therefore suspends `normal` only.
 -spec suspend(phase()) -> ok.
 
 suspend(Phase) ->
-    _ = [bondy_listener:suspend(L) || L <- in_phase(Phase)],
-    ok.
+    call({suspend, Phase}).
 
 -doc """
 Resumes accepting new connections on the listeners in `Phase`, undoing
@@ -221,12 +271,39 @@ Idempotent: resuming a phase that is already accepting is not an error, because
 `bondy_listener_api_SUITE:resume_is_idempotent` covers that, and
 `suspending_normal_refuses_new_connections` covers the round trip against a real
 socket.
+
+A listener whose listening socket cannot reopen stays suspended; every other
+listener in the phase is still resumed, and the answer names each one that
+failed with its reason.
 """.
--spec resume(phase()) -> ok.
+-spec resume(phase()) -> ok | {error, [{atom(), term()}]}.
 
 resume(Phase) ->
-    _ = [bondy_listener:resume(L) || L <- in_phase(Phase)],
-    ok.
+    call({resume, Phase}).
+
+-doc """
+Applies `Change` to the TLS listener `Name`, in the manager's process.
+`bondy_cert_manager:set_client_auth/2` and `rotate_listener/1` call it once
+their checks pass.
+
+A running listener is checked with the new options on a spare port, then
+takes them and reopens its listening socket: open connections are kept, and
+new connections are refused while it reopens. A suspended listener takes
+them and stays suspended. A listener that is not running starts with them.
+
+Answers `{error, {invalid_value, socket_opts, Reason}}` when the listener
+cannot open with the options; nothing changes. Answers
+`{error, {unavailable, Name, Reason}}` when the listener holds the new
+options but its socket could not reopen; it stays suspended until
+`resume/1`.
+""".
+-spec reconfigure(atom(), change()) ->
+    ok
+    | {error,
+        {invalid_value, socket_opts, term()} | {unavailable, atom(), term()}}.
+
+reconfigure(Name, Change) ->
+    call({reconfigure, Name, Change}).
 
 -doc """
 Waits until every connection the listeners in `Phase` hold at the time of the
@@ -294,6 +371,30 @@ Names of the listeners that terminate TLS. Replaces the hardcoded list
 tls_listeners() ->
     [Name || #{name := Name, transport := tls} <- listeners()].
 
+-doc """
+Names of the enabled listeners that terminate TLS: the ones that bind, so the
+ones whose certificate material boot checks.
+""".
+-spec tls_listeners(enabled) -> [atom()].
+
+tls_listeners(enabled) ->
+    [
+        Name
+     || #{name := Name, transport := tls, enabled := true} <- listeners()
+    ].
+
+-doc """
+The name of a listener of this node given as a binary, without creating an
+atom. Any term that is not the name of one answers `error`.
+""".
+-spec lookup_name(term()) -> {ok, atom()} | error.
+
+lookup_name(Arg) ->
+    case [N || #{name := N} <- listeners(), atom_to_binary(N) =:= Arg] of
+        [Name] -> {ok, Name};
+        [] -> error
+    end.
+
 -doc "Names of the listeners serving HTTP.".
 -spec http_listeners() -> [atom()].
 
@@ -301,8 +402,90 @@ http_listeners() ->
     [Name || #{name := Name, protocol := http} <- listeners()].
 
 %% =============================================================================
+%% GEN_SERVER CALLBACKS
+%% =============================================================================
+
+-doc false.
+init([]) ->
+    {ok, undefined}.
+
+-doc false.
+handle_call({start, Phase}, _From, State) ->
+    {reply, do_start(Phase), State};
+handle_call({stop, Phase}, _From, State) ->
+    {reply, do_stop(Phase), State};
+handle_call({suspend, Phase}, _From, State) ->
+    _ = [bondy_listener:suspend(L) || L <- in_phase(Phase)],
+    {reply, ok, State};
+handle_call({resume, Phase}, _From, State) ->
+    Failed = [
+        {Name, Reason}
+     || #{name := Name} = L <- in_phase(Phase),
+        {error, Reason} <- [bondy_listener:resume(L)]
+    ],
+    Reply =
+        case Failed of
+            [] -> ok;
+            [_ | _] -> {error, Failed}
+        end,
+    {reply, Reply, State};
+handle_call({reconfigure, Name, Change}, _From, State) ->
+    {reply, do_reconfigure(Name, Change), State}.
+
+-doc false.
+%% Nothing casts to the manager.
+handle_cast(Msg, State) ->
+    {stop, {unexpected_cast, Msg}, State}.
+
+%% =============================================================================
 %% PRIVATE
 %% =============================================================================
+
+%% @private
+%% `infinity`: a caller that timed out while its change went on would report
+%% an error for a change that happened. The work is Ranch's start, stop,
+%% suspend and resume, and one preflight listen.
+call(Request) ->
+    gen_server:call(?MODULE, Request, infinity).
+
+%% @private
+%% The value is stored when the listener holds the options, whatever the
+%% reopen answered, and when it is not running, where its start reads it
+%% (`bondy_cert_manager:listener_socket_opts/2`); it is not stored when the
+%% options are refused. So the stored value matches the options Ranch holds
+%% (`bondy_listener_api_SUITE:a_rotation_the_listener_cannot_open_changes_nothing`,
+%% `bondy_listener_SUITE:a_change_before_start_applies_at_start`), except
+%% after Ranch restarts the listener with its start-time options once its
+%% supervisor gives up.
+do_reconfigure(Name, #{socket_opts := SocketOptsFun, store := Store}) ->
+    {ok, L} = listener(Name),
+    case bondy_listener:base_opts(L) of
+        not_running ->
+            ok = Store();
+        {ok, TransOpts} ->
+            SocketOpts = SocketOptsFun(maps:get(socket_opts, TransOpts)),
+            case
+                bondy_listener:reconfigure(
+                    L, TransOpts#{socket_opts => SocketOpts}
+                )
+            of
+                {held, Result} ->
+                    ok = Store(),
+                    Result;
+                {error, {invalid_value, socket_opts, _}} = Error ->
+                    Error
+            end
+    end.
+
+%% @private
+do_start(Phase) ->
+    fold_until_error(fun start_one/1, in_phase(Phase)).
+
+%% @private
+do_stop(Phase) ->
+    _ = [bondy_listener:stop(L) || L <- in_phase(Phase)],
+    Phase =/= normal andalso persistent_term:erase(?PROBES_ONLY_KEY),
+    ok.
 
 %% @private
 %% The internal listener appended to every inventory.

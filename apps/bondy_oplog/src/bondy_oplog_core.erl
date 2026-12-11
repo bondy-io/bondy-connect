@@ -517,11 +517,13 @@ read_at_hlc(NS, Bucket, Key, T) when is_integer(T), T >= 0 ->
 
 -doc """
 Freshness predicate. Returns `ok` iff every PRIMARY shard of every
-supplied namespace has had a `bump_ae/3` within `MaxLag` milliseconds of
-"now" (a local commit or a successful AE round, per
-`bondy_oplog_core_registry`). Secondary-index shards are excluded —
-the auth fence reads primary-projection cells; index staleness is
-governed by the `index_get` `max_lag` path.
+supplied namespace was stamped within `MaxLag` milliseconds of "now".
+Only a completed anti-entropy round with a peer stamps a primary shard
+(`bondy_oplog_sync_session`), or a tick of a node with clustering
+disabled. A local commit does not: it shows that this node wrote, not
+that it has seen what its peers wrote. Secondary-index shards are
+excluded — the auth fence reads primary-projection cells; index
+staleness is governed by the `index_get` `max_lag` path.
 
 `MaxLag = infinity` short-circuits to `ok` (fence disabled).
 """.

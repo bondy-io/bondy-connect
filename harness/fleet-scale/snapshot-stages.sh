@@ -108,7 +108,7 @@ for M in $MACHINES; do
     IP=$(fly machines list --app "$APP" --json \
         | jq -r --arg m "$M" '.[]|select(.id==$m)|.private_ip')
     RAW=$(fly ssh console --app "$APP" --machine "$M" \
-            --command "env BONDY_ERL_NODENAME=bondy@$IP /bondy/bin/bondy-connect eval $(printf '%s' "$READ" | tr -d '\n')" \
+            --command "env HOME=/bondy BONDY_ERL_NODENAME=bondy@$IP /bondy/bin/bondy-connect eval $(printf '%s' "$READ" | tr -d '\n')" \
             2>/dev/null | tr -d ' \r\n' | grep -oE '\{\{.*\}$' | tail -1)
     if [ -z "$RAW" ]; then
         printf '%s\t%s\tUNREACHABLE\n' "$PHASE" "$M"

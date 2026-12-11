@@ -30,6 +30,11 @@ authority, node-wide effect, across the tenant boundary.
 
 -export([handle_call/3]).
 
+-ifdef(TEST).
+-export([decode_mtls_opts/1]).
+-export([rotate_all_error/2]).
+-endif.
+
 %% =============================================================================
 %% API
 %% =============================================================================
@@ -52,46 +57,41 @@ handle_call(?BONDY_CERT_RELOAD_CACERTS, #call{} = M, Ctxt) ->
     {reply, R};
 handle_call(?BONDY_CERT_ROTATE_ALL, #call{} = M, Ctxt) ->
     [] = bondy_wamp_api_utils:admin_call_args(M, Ctxt, 0),
-    ok = bondy_cert_manager:rotate_all_listeners(),
-    R = bondy_wamp_message:result(M#call.request_id, #{}, []),
-    {reply, R};
+    case bondy_cert_manager:rotate_all_listeners() of
+        ok ->
+            {reply, bondy_wamp_message:result(M#call.request_id, #{}, [])};
+        {error, Failed} ->
+            {reply, rotate_all_error(M, Failed)}
+    end;
 handle_call(?BONDY_CERT_ROTATE_LISTENER, #call{} = M, Ctxt) ->
-    [Args] = bondy_wamp_api_utils:admin_call_args(M, Ctxt, 1),
-    ListenerRef = binary_to_existing_atom(Args),
-    case bondy_cert_manager:rotate_listener(ListenerRef) of
-        ok ->
-            R = bondy_wamp_message:result(M#call.request_id, #{}, []),
-            {reply, R};
-        {error, Reason} ->
-            E = bondy_wamp_api_utils:maybe_error({error, Reason}, M),
-            {reply, E}
-    end;
+    [Arg] = bondy_wamp_api_utils:admin_call_args(M, Ctxt, 1),
+    with_listener(M, Arg, fun(Name) ->
+        change_reply(M, bondy_cert_manager:rotate_listener(Name))
+    end);
 handle_call(?BONDY_CERT_GET_SERVER_CERT_INFO, #call{} = M, Ctxt) ->
-    [Args] = bondy_wamp_api_utils:admin_call_args(M, Ctxt, 1),
-    ListenerRef = binary_to_existing_atom(Args),
-    E = bondy_wamp_api_utils:maybe_error(
-        bondy_cert_manager:get_server_cert_info(ListenerRef), M
-    ),
-    {reply, E};
+    [Arg] = bondy_wamp_api_utils:admin_call_args(M, Ctxt, 1),
+    with_listener(M, Arg, fun(Name) ->
+        stored_or_disabled(
+            M, Name, bondy_cert_manager:get_server_cert_info(Name)
+        )
+    end);
 handle_call(?BONDY_CERT_SET_CLIENT_AUTH, #call{} = M, Ctxt) ->
-    [ListenerBin, Opts] = bondy_wamp_api_utils:admin_call_args(M, Ctxt, 2),
-    ListenerRef = binary_to_existing_atom(ListenerBin),
-    MtlsOpts = decode_mtls_opts(Opts),
-    case bondy_cert_manager:set_client_auth(ListenerRef, MtlsOpts) of
-        ok ->
-            R = bondy_wamp_message:result(M#call.request_id, #{}, []),
-            {reply, R};
-        {error, Reason} ->
-            E = bondy_wamp_api_utils:maybe_error({error, Reason}, M),
-            {reply, E}
-    end;
+    [Arg, Opts] = bondy_wamp_api_utils:admin_call_args(M, Ctxt, 2),
+    with_listener(M, Arg, fun(Name) ->
+        case decode_mtls_opts(Opts) of
+            {ok, Request} ->
+                change_reply(
+                    M, bondy_cert_manager:set_client_auth(Name, Request)
+                );
+            {error, _} = Error ->
+                bondy_wamp_api_utils:maybe_error(Error, M)
+        end
+    end);
 handle_call(?BONDY_CERT_GET_CLIENT_AUTH, #call{} = M, Ctxt) ->
-    [Args] = bondy_wamp_api_utils:admin_call_args(M, Ctxt, 1),
-    ListenerRef = binary_to_existing_atom(Args),
-    E = bondy_wamp_api_utils:maybe_error(
-        bondy_cert_manager:get_client_auth(ListenerRef), M
-    ),
-    {reply, E};
+    [Arg] = bondy_wamp_api_utils:admin_call_args(M, Ctxt, 1),
+    with_listener(M, Arg, fun(Name) ->
+        stored_or_disabled(M, Name, bondy_cert_manager:get_client_auth(Name))
+    end);
 handle_call(_, #call{} = M, _) ->
     E = bondy_wamp_api_utils:no_such_procedure_error(M),
     {reply, E}.
@@ -101,22 +101,123 @@ handle_call(_, #call{} = M, _) ->
 %% =============================================================================
 
 %% @private
-decode_mtls_opts(Map) when is_map(Map) ->
-    Opts0 =
-        case maps:find(<<"verify">>, Map) of
-            {ok, <<"verify_peer">>} -> #{verify => verify_peer};
-            {ok, <<"verify_none">>} -> #{verify => verify_none};
-            _ -> #{}
+%% A listener left suspended answers `bondy.error.unavailable`, naming it.
+change_reply(#call{} = M, {error, {unavailable, Name, Reason}}) ->
+    bondy_wamp_api_utils:suspended_listeners_error(M, [{Name, Reason}]);
+change_reply(#call{} = M, ok) ->
+    bondy_wamp_message:result(M#call.request_id, #{}, []);
+change_reply(#call{} = M, {error, _} = Error) ->
+    bondy_wamp_api_utils:maybe_error(Error, M).
+
+%% @private
+%% Every failed listener is listed. One left suspended is the failure an
+%% operator must act on, so any decides the type; otherwise every failure is
+%% a refused setting and each listener keeps its previous certificate.
+rotate_all_error(#call{} = M, Failed) ->
+    Names = lists:join(", ", [atom_to_binary(N) || {N, _} <- Failed]),
+    Suspended = [N || {N, {unavailable, _, _}} <- Failed],
+    {Type, Description} =
+        case Suspended of
+            [_ | _] ->
+                {unavailable, <<
+                    "A listener with reason unavailable holds its new "
+                    "certificate but could not reopen its listening "
+                    "socket, so it accepts no new connection: resolve "
+                    "the reason, then call bondy.listener.resume. Every "
+                    "other listener named keeps its previous certificate."
+                >>};
+            [] ->
+                {invalid_value,
+                    ~"Each listener named keeps its previous certificate."}
         end,
-    Opts1 =
-        case maps:find(<<"fail_if_no_peer_cert">>, Map) of
-            {ok, true} -> Opts0#{fail_if_no_peer_cert => true};
-            {ok, false} -> Opts0#{fail_if_no_peer_cert => false};
-            _ -> Opts0
-        end,
-    case maps:find(<<"cacertfile">>, Map) of
-        {ok, Path} when is_binary(Path) ->
-            Opts1#{cacertfile => Path};
-        _ ->
-            Opts1
+    Error = bondy_connect_error:new(Type, #{
+        message => iolist_to_binary([
+            "Listeners whose certificate was not rotated: ", Names, "."
+        ]),
+        description => Description,
+        details => #{
+            listeners => [
+                #{listener => N, reason => rotate_failure(R)}
+             || {N, R} <- Failed
+            ]
+        }
+    }),
+    bondy_wamp_api_utils:error(Error, M).
+
+%% @private
+rotate_failure({invalid_value, _, _, Description}) ->
+    Description;
+rotate_failure({invalid_value, socket_opts, Reason}) ->
+    bondy_connect_error:format_term(Reason);
+rotate_failure({unavailable, _, Reason}) ->
+    iolist_to_binary([
+        "unavailable: ", bondy_connect_error:format_term(Reason)
+    ]).
+
+%% @private
+%% The listener named by `Arg`, looked up without creating an atom.
+with_listener(#call{} = M, Arg, Fun) ->
+    case bondy_listener_manager:lookup_name(Arg) of
+        {ok, Name} ->
+            {reply, Fun(Name)};
+        error ->
+            {reply, bondy_wamp_api_utils:unknown_listener_error(M, Arg)}
     end.
+
+%% @private
+%% Boot loads enabled listeners only, so `not_found` on a disabled one says
+%% why.
+stored_or_disabled(#call{} = M, Name, {error, not_found} = Result) ->
+    case bondy_listener_manager:listener(Name) of
+        {ok, #{enabled := false}} ->
+            Error = bondy_connect_error:new(not_found, #{
+                message => ~"The listener is disabled.",
+                description =>
+                    ~"A disabled listener's certificate material is loaded only when the listener is enabled or a call stores it.",
+                details => #{listener => Name}
+            }),
+            bondy_wamp_api_utils:error(Error, M);
+        {ok, #{enabled := true}} ->
+            bondy_wamp_api_utils:maybe_error(Result, M)
+    end;
+stored_or_disabled(#call{} = M, _, Result) ->
+    bondy_wamp_api_utils:maybe_error(Result, M).
+
+-doc false.
+%% The request replaces the listener's whole mTLS configuration, so every key
+%% must be understood: an unknown key or value is refused, never dropped.
+-spec decode_mtls_opts(term()) ->
+    {ok, bondy_cert_manager:client_auth_request()}
+    | {error, {invalid_value, term(), term(), binary()}}.
+
+decode_mtls_opts(Map) when is_map(Map) ->
+    maps:fold(
+        fun
+            (_, _, {error, _} = Error) ->
+                Error;
+            (K, V, {ok, Acc}) ->
+                case decode_mtls_opt(K, V) of
+                    {ok, Key, Value} -> {ok, Acc#{Key => Value}};
+                    error -> {error, {invalid_value, K, V, unknown_option()}}
+                end
+        end,
+        {ok, #{}},
+        Map
+    );
+decode_mtls_opts(Term) ->
+    {error, {invalid_value, options, Term, ~"The options must be a map."}}.
+
+%% @private
+unknown_option() ->
+    ~"The options take verify (verify_peer or verify_none), fail_if_no_peer_cert (a boolean) and cacertfile (a string).".
+
+%% @private
+decode_mtls_opt(~"verify", ~"verify_peer") ->
+    {ok, verify, verify_peer};
+decode_mtls_opt(~"verify", ~"verify_none") ->
+    {ok, verify, verify_none};
+decode_mtls_opt(~"fail_if_no_peer_cert", V) when is_boolean(V) ->
+    {ok, fail_if_no_peer_cert, V};
+decode_mtls_opt(~"cacertfile", V) when is_binary(V) -> {ok, cacertfile, V};
+decode_mtls_opt(_, _) ->
+    error.

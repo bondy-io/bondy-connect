@@ -16,6 +16,7 @@ import java.net.InetAddress;
 import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.net.URL;
+import java.net.URLEncoder;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
@@ -43,13 +44,16 @@ import java.util.stream.Collectors;
  *    partisan_peer_discovery_list, whose `addresses` are `bondy@<ip>:<port>`
  *    strings (it drops its own entry, so every node lists every node).
  *    `cluster.peer_ip` must be an IP literal (schema validator
- *    `ip_address`), and peer discovery being on requires
- *    `cluster.tls.allow_insecure = on` (bondy_router_app:guard_peer_plane/0).
+ *    `ip_address`), and a node starts only when its peer listener
+ *    authenticates peers (`cluster.peer_auth.*`,
+ *    bondy_router_app:guard_peer_plane/0).
  *  - Admin API (`priv/specs/bondy_admin_api.json`, no security):
  *    `POST /realms/:realm_uri/users` with a JSON body calls
  *    `bondy.user.add(Realm, Body)` and answers with the user;
  *    `GET /realms/:realm_uri/users` calls `bondy.user.list(Realm)` and
- *    answers with every user, unpaginated. The minimal body is
+ *    answers with one page, `{"values": [...], "has_more": bool,
+ *    "cursor": ...}`, where `cursor` is present only when `has_more` is
+ *    true. `_limit` (at most 1000) and `_cursor` select the page. The minimal body is
  *    `{"username": ...}` (bondy_rbac_user's validator: username required,
  *    3..254 bytes, casefolded; every other required field has a default).
  */
@@ -65,6 +69,9 @@ public final class Utils {
    * path deployment/Dockerfile ships it at.
    */
   public static final String INSTALL_DIR = "/bondy";
+
+  /** Users per page on a read: the Admin API's maximum page size. */
+  public static final int USERS_PAGE = 1000;
 
   /** Partisan peer port (the schema default for `cluster.peer_port`). */
   public static final int PEER_PORT = 18086;
@@ -168,7 +175,8 @@ public final class Utils {
     // rejoins within a couple of seconds.
     sb.append("cluster.peer_ip = ").append(nodeIp(currentNode)).append('\n');
     sb.append("cluster.peer_port = ").append(PEER_PORT).append('\n');
-    sb.append("cluster.tls.allow_insecure = on\n");
+    sb.append("cluster.peer_auth.methods = hmac_secret\n");
+    sb.append("cluster.peer_auth.secret = jepsen-test-only-peer-key-00000000\n");
     sb.append("cluster.automatic_leave = off\n");
     sb.append("cluster.peer_discovery.enabled = on\n");
     sb.append("cluster.peer_discovery.type = list\n");
@@ -285,9 +293,14 @@ public final class Utils {
     return client.userAdd(realm, username);
   }
 
-  /** `GET /realms/:realm/users`. The body is the JSON array of users. */
-  public static HttpResult usersRead(Client client, String realm) throws Exception {
-    return client.usersRead(realm);
+  /**
+   * One page of `GET /realms/:realm/users`, of at most {@link #USERS_PAGE}
+   * users. `cursor` is the previous page's `cursor`, or null for the first
+   * page. The body is the page map described at the top of this class.
+   */
+  public static HttpResult usersRead(Client client, String realm, String cursor)
+      throws Exception {
+    return client.usersRead(realm, cursor);
   }
 
   /** `GET /ready` on the admin listener. */
@@ -336,8 +349,12 @@ public final class Utils {
       return request("POST", "/realms/" + realm + "/users", body);
     }
 
-    HttpResult usersRead(String realm) throws Exception {
-      return request("GET", "/realms/" + realm + "/users", null);
+    HttpResult usersRead(String realm, String cursor) throws Exception {
+      String path = "/realms/" + realm + "/users?_limit=" + USERS_PAGE;
+      if (cursor != null) {
+        path += "&_cursor=" + URLEncoder.encode(cursor, StandardCharsets.UTF_8);
+      }
+      return request("GET", path, null);
     }
 
     HttpResult get(String path) throws Exception {

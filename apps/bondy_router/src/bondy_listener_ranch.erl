@@ -29,6 +29,8 @@ a socket file left by a previous run makes `gen_tcp:listen/2` fail with
 -export([suspend/1]).
 -export([resume/1]).
 -export([connections/1]).
+-export([base_opts/1]).
+-export([reconfigure/2]).
 -export([recompile_dispatch/1]).
 
 %% =============================================================================
@@ -114,31 +116,57 @@ stop(#{name := Name} = L) ->
     ok = maybe_unlink_socket(L),
     ok.
 
+%% A listener that is not running, or whose supervisor exits under the call,
+%% has nothing to suspend.
 suspend(#{name := Name}) ->
-    %% `ranch_server:get_listener_sup/1` raises `badarg` for a listener that
-    %% is not running: a disabled one, or one already stopped.
-    _ =
-        try
-            ranch:suspend_listener(Name)
-        catch
-            error:badarg -> ok
-        end,
+    _ = listener_sup_call(fun() -> ranch:suspend_listener(Name) end),
     ok.
 
+%% `ranch:resume_listener/1` answers `{error, _}` when the listen socket
+%% cannot reopen; the caller reports it.
 resume(#{name := Name}) ->
-    _ =
-        try
-            ranch:resume_listener(Name)
-        catch
-            error:badarg -> ok
-        end,
-    ok.
+    case listener_sup_call(fun() -> ranch:resume_listener(Name) end) of
+        ok -> ok;
+        {error, _} = Error -> Error;
+        not_running -> ok;
+        {exited, Reason} -> {error, Reason}
+    end.
 
 connections(#{name := Name}) ->
     try
         ranch:procs(Name, connections)
     catch
         error:badarg -> []
+    end.
+
+%% Ranch's stored options carry the ALPN entries Cowboy prepended and
+%% `with_http_versions/3` appended. `ranch_server:get_transport_options/1`
+%% raises `badarg` when there are none: the listener never started, is
+%% disabled, or was stopped (`ranch_server:cleanup_listener_opts/1`).
+base_opts(#{name := Name}) ->
+    try ranch:get_transport_options(Name) of
+        TransOpts -> {ok, TransOpts}
+    catch
+        error:badarg -> not_running
+    end.
+
+%% Ranch reads `socket_opts` only when the acceptors supervisor opens the
+%% listen socket, which a resume does, so the options reach new connections
+%% through a suspend and a resume. Open connections are kept.
+reconfigure(#{name := Name, transport := tls}, TransOpts) ->
+    maybe
+        ok ?= preflight(TransOpts),
+        ok ?= ranch:set_transport_options(Name, TransOpts),
+        Result = reopen(Name),
+        ?LOG_NOTICE(#{
+            description => "Reconfigured listener",
+            listener => Name,
+            transport_opts => loggable(TransOpts),
+            result => Result
+        }),
+        {held, Result}
+    else
+        {error, Reason} -> {error, {invalid_value, socket_opts, Reason}}
     end.
 
 %% =============================================================================
@@ -174,11 +202,26 @@ start_http(#{name := Name, transport := Transport} = L) ->
     %% than hidden inside an options builder.
     ok = recompile_dispatch(L),
     ok = bondy_http_security_headers:init(Name),
-    ProtoOpts = (protocol_opts(L))#{
+    ProtoOpts0 = protocol_opts(L),
+    ProtoOpts = ProtoOpts0#{
         %% Gates Cowboy's HTTP/2 prior-knowledge and Upgrade paths on a
         %% plaintext socket (`cowboy_http.erl:531', `:985'); harmless on TLS,
         %% where ALPN decides first.
         protocols => Versions,
+        %% A WebSocket on HTTP/2 is an extended CONNECT stream (RFC 8441),
+        %% which Cowboy refuses unless this is set, and it is off by default.
+        %% A listener that offers HTTP/2 and mounts a WebSocket service
+        %% therefore sets it, so that the service works on both versions.
+        %% `bondy_http_admission` refuses such a stream on any other route.
+        %% A value the operator set in the listener's `protocol_opts` is
+        %% kept. `bondy_listener_SUITE:websocket_is_served_over_http2/1`
+        %% covers all of it.
+        enable_connect_protocol => maps:get(
+            enable_connect_protocol,
+            ProtoOpts0,
+            lists:member(http2, Versions) andalso
+                is_map_key(websocket, maps:get(carriers, L))
+        ),
         %% `cowboy_tls' routes EVERY non-`h2' ALPN outcome through this, a
         %% negotiated `http/1.1' included, so this must be the HTTP/1.1 codec
         %% whenever the listener offers 1.1 at all
@@ -194,7 +237,7 @@ start_http(#{name := Name, transport := Transport} = L) ->
     LogMeta = #{
         listener => Name,
         transport => Transport,
-        transport_opts => TransportOpts,
+        transport_opts => loggable(TransportOpts),
         protocol_opts => maps:without([env], ProtoOpts)
     },
     Result =
@@ -221,13 +264,98 @@ start_stream(#{name := Name, transport := Transport} = L) ->
     LogMeta = #{
         listener => Name,
         transport => Transport,
-        transport_opts => TransportOpts,
+        transport_opts => loggable(TransportOpts),
         protocol => Handler
     },
     case log_result(Result, LogMeta) of
         ok -> maybe_protect_socket(L);
         {error, _} = Error -> Error
     end.
+
+%% @private
+%% Opens and closes a listen socket with exactly the code a resume runs:
+%% Ranch's `no_cert` check, defaults and option filtering, then OTP's
+%% validation, file reads included, while the listener is untouched. On port 0,
+%% since the listener holds its own port and the port in the options wins
+%% (`ranch_ssl:do_listen/2`). A bad inet or backlog value raises in
+%% `ssl:listen/2` instead of answering an error: `exit:badarg` for
+%% `{recbuf, foo}`, `{ip, foo}` or `{nodelay, 3}`, `error:function_clause` for
+%% `{backlog, foo}` (probed, OTP 29.1.2).
+preflight(TransOpts) ->
+    SocketOpts = lists:keystore(
+        port, 1, maps:get(socket_opts, TransOpts), {port, 0}
+    ),
+    try ranch_ssl:listen(TransOpts#{socket_opts => SocketOpts}) of
+        {ok, Socket} -> ok = ranch_ssl:close(Socket);
+        {error, _} = Error -> Error
+    catch
+        exit:badarg -> {error, badarg};
+        error:function_clause -> {error, function_clause}
+    end.
+
+%% @private
+%% A running listener is suspended and resumed; a suspended one stays
+%% suspended, and the resume that ends the suspension opens with the stored
+%% options.
+reopen(Name) ->
+    Reopen = fun() ->
+        case ranch:get_status(Name) of
+            running ->
+                maybe
+                    ok ?= ranch:suspend_listener(Name),
+                    ranch:resume_listener(Name)
+                end;
+            suspended ->
+                ok
+        end
+    end,
+    case listener_sup_call(Reopen) of
+        ok -> ok;
+        {error, Reason} -> unavailable(Name, Reason);
+        not_running -> unavailable(Name, not_running);
+        {exited, Reason} -> unavailable(Name, Reason)
+    end.
+
+%% @private
+%% Runs Ranch calls on a listener's supervisor. They read it from
+%% `ranch_server`, which raises `badarg` once Ranch has seen it exit; a call
+%% to a supervisor that has exited, or exits during the call, exits with its
+%% reason (probed, OTP 29.1.2). These run in the manager's process, so an exit
+%% left uncaught would stop a child of `bondy_router_sup`. Not caught: a
+%% timeout of `ranch_server` itself (`set_addr/2` in `suspend_listener/1`), a
+%% node-level fault.
+listener_sup_call(Fun) ->
+    try
+        Fun()
+    catch
+        error:badarg ->
+            not_running;
+        exit:{Reason, {gen_server, call, _}} when
+            Reason =:= noproc;
+            Reason =:= shutdown;
+            Reason =:= normal;
+            Reason =:= killed
+        ->
+            {exited, Reason};
+        exit:{{shutdown, _} = Reason, {gen_server, call, _}} ->
+            {exited, Reason}
+    end.
+
+%% @private
+%% After a passing preflight, a reopen fails for a reason outside the options
+%% (`eaddrinuse`, file descriptors) or because Ranch restarted the listener
+%% concurrently. Restoring the previous options would fail the same way, as
+%% they name the same port, so the listener stays suspended for the operator.
+unavailable(Name, Reason) ->
+    ?LOG_ERROR(#{
+        description =>
+            "The listener holds its new options but could not reopen its "
+            "listening socket, so it is suspended. Resume it with "
+            "bondy.listener.resume.",
+        listener => Name,
+        reason => Reason
+    }),
+    {error, {unavailable, Name, Reason}}.
 
 %% @private
 ranch_transport(tls) -> ranch_ssl;
@@ -257,9 +385,25 @@ transport_opts(#{name := Name, bind := Bind} = L) ->
     %% `listener_transport_opts/2`, which folds it into `socket_opts` before
     %% normalisation, so that the address and `ip_version` are reconciled in one
     %% place. `with_bind/2` below therefore only ever writes the bind TARGET.
-    Opts0 = bondy_config:listener_transport_opts(
+    Configured = bondy_config:listener_transport_opts(
         Name, maps:get(ip, L, undefined)
     ),
+    %% A TLS listener starts with the certificate and client authentication
+    %% `bondy_cert_manager` stores, the values a reconfigure applies, so a
+    %% change made before the listener starts applies when it starts.
+    Opts0 =
+        case L of
+            #{transport := tls} ->
+                key_value:put(
+                    socket_opts,
+                    bondy_cert_manager:listener_socket_opts(
+                        Name, key_value:get(socket_opts, Configured)
+                    ),
+                    Configured
+                );
+            #{transport := T} when T =:= tcp; T =:= uds ->
+                Configured
+        end,
     Opts1 = with_bind(Bind, Opts0),
     MaxConnections = key_value:get(max_connections, Opts1),
     Opts2 = Opts1#{alarms => alarms(MaxConnections)},
@@ -493,6 +637,19 @@ maybe_unlink_socket(#{name := Name, bind := {path, Path}}) ->
     end;
 maybe_unlink_socket(_) ->
     ok.
+
+%% @private
+%% The socket options by name only: a TLS listener's hold its certificate, and
+%% the key as a `sign_fun`, which a log has no use for.
+loggable(TransportOpts) ->
+    SocketOpts = key_value:get(socket_opts, TransportOpts),
+    key_value:put(
+        socket_opts, [option_name(O) || O <- SocketOpts], TransportOpts
+    ).
+
+%% @private
+option_name(Opt) when is_atom(Opt) -> Opt;
+option_name(Opt) when is_tuple(Opt) -> element(1, Opt).
 
 %% @private
 log_result({ok, _}, LogMeta) ->

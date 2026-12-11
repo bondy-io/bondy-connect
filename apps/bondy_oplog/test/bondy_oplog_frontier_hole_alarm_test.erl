@@ -98,6 +98,12 @@ a_standing_hole_raises_once_then_clears() ->
     H3 = sweep([Id], ?T + 1, H2),
     ?assertEqual(#{Id => {0, true}}, H3),
     ?assertEqual(1, alarm_count(Id)),
+    %% The alarm names the origin by its lowercase hexadecimal digits. An
+    %% origin is arbitrary bytes, which a JSON client cannot receive.
+    Hex = binary:encode_hex(O, lowercase),
+    [#{origins := Origins}] = alarm_details(Id),
+    ?assertEqual([Hex], maps:keys(Origins)),
+    ?assertEqual(32, byte_size(Hex)),
     H4 = sweep([Id], 99999, H3),
     ?assertEqual(#{Id => {0, true}}, H4),
     ?assertEqual(1, alarm_count(Id)),
@@ -152,9 +158,17 @@ fresh() ->
     {ok, _} = bondy_oplog_test_projection:start_instance(Id),
     {Id, bondy_oplog_origin:new()}.
 
+%% The `details` of each raised alarm of the instance.
+alarm_details(Id) ->
+    [
+        Details
+     || {{bondy_oplog_frontier_hole, AlarmId}, _Desc, #{details := Details}} <-
+            alarm_handler:get_alarms(),
+        AlarmId =:= Id
+    ].
+
 %% SASL's own `alarm_handler` answers `get_alarms/0` with the raw term the
-%% producer raised, so match on the id alone: this module asserts THAT the
-%% alarm is raised and how many times, never what it carries.
+%% producer raised, so match on the id alone.
 alarm_count(Id) ->
     AlarmId = {bondy_oplog_frontier_hole, Id},
     length([

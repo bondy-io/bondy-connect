@@ -18,11 +18,11 @@
 ## --- node identity / cluster (Fly 6PN DNS discovery, no seed node) ------------
 cluster.overlay.topology                    = fullmesh
 cluster.automatic_leave                     = off
-## M0 runs on Fly's private 6PN mesh with no cluster mTLS provisioned.
-## bondy_router_app:guard_peer_plane refuses to boot a discovering node on an insecure
-## peer plane unless this override is set. Real perf/correctness runs (M6) use
-## the production mTLS from deployment/fly/CLUSTER_MTLS.md instead.
-cluster.tls.allow_insecure                  = on
+## A node starts only when its peer listener authenticates peers. The key is
+## the Fly secret BONDY_CLUSTER_PEER_AUTH_SECRET, the same on every machine:
+##   fly secrets set BONDY_CLUSTER_PEER_AUTH_SECRET=$(openssl rand -hex 32)
+cluster.peer_auth.methods                   = hmac_secret
+cluster.peer_auth.secret                    = ${BONDY_CLUSTER_PEER_AUTH_SECRET}
 cluster.peer_ip                             = ${FLY_PRIVATE_IP}
 cluster.peer_port                           = 18086
 cluster.peer_discovery.enabled              = on

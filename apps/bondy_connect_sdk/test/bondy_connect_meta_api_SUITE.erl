@@ -348,10 +348,13 @@ bondy_procedures_read_a_named_realm(Config) ->
         #{id := RegId, uri := ?EXACT_URI},
         admin_call(~"bondy.registration.get", [Realm, RegId])
     ),
-    ?assertEqual(
-        [session_id(A)],
+    ?assertMatch(
+        #{~"values" := [#{session_id := _}], ~"has_more" := false},
         admin_call(~"bondy.registration.list_callees", [Realm, RegId])
     ),
+    #{~"values" := [#{session_id := ASession}]} =
+        admin_call(~"bondy.registration.list_callees", [Realm, RegId]),
+    ?assertEqual(session_id(A), ASession),
     ?assertEqual(
         1, admin_call(~"bondy.registration.count_callees", [Realm, RegId])
     ),
@@ -359,10 +362,13 @@ bondy_procedures_read_a_named_realm(Config) ->
         #{id := SubId, uri := ?EXACT_URI},
         admin_call(~"bondy.subscription.get", [Realm, SubId])
     ),
-    ?assertEqual(
-        [session_id(B)],
+    ?assertMatch(
+        #{~"values" := [#{session_id := _}], ~"has_more" := false},
         admin_call(~"bondy.subscription.list_subscribers", [Realm, SubId])
     ),
+    #{~"values" := [#{session_id := BSession}]} =
+        admin_call(~"bondy.subscription.list_subscribers", [Realm, SubId]),
+    ?assertEqual(session_id(B), BSession),
     ?assertEqual(
         1, admin_call(~"bondy.subscription.count_subscribers", [Realm, SubId])
     ),

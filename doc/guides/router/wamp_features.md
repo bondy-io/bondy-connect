@@ -64,8 +64,11 @@ the features the client announced with its own table for that role:
 | `publication_trustlevels` | `false` |
 | `event_history` | `false` |
 | `subscription_revocation` | `false` |
-| `acknowledge_event_received` (non-standard) | `false` |
-| `acknowledge_subscriber_received` (non-standard) | `false` |
+
+The broker announces neither `acknowledge_event_received` nor
+`acknowledge_subscriber_received`. Neither is a WAMP feature, and Bondy
+implements neither. A client may still announce one in `HELLO`; its session
+has the feature off (`bondy_broker_SUITE:welcome_announces_no_unimplemented_extension`).
 
 `reflection` is served by the `wamp.reflection.procedure.*`,
 `wamp.reflection.topic.*` and `wamp.reflection.error.*` procedures (`list` and

@@ -262,8 +262,10 @@ materialises(Enc) ->
 Each term the serializers were measured refusing (see
 `bondy_connect_codec:serialize/3`) is refused as unencodable, and each one a
 serializer writes is written. Each row reaches one of `serialize/3`'s catch
-clauses: json's `unsupported_type`, `invalid_byte` and `function_clause`;
-msgpack's and cbor's `{badarg, _}`, and `badarg` for an improper list.
+clauses: json's `unsupported_type` and `function_clause`; msgpack's and cbor's
+`{badarg, _}`, and `badarg` for an improper list. Every serializer writes a
+binary that is not valid UTF-8; json writes it in the WAMP form for binary
+data.
 """.
 serialize_refuses_what_the_serializer_cannot_write(_) ->
     %% {Name, Term, Serializers that refuse it}
@@ -273,7 +275,7 @@ serialize_refuses_what_the_serializer_cannot_write(_) ->
         {'fun', fun() -> ok end, [json, msgpack, cbor]},
         {tuple3, {a, b, c}, [json, msgpack, cbor]},
         {bitstring, <<1:3>>, [json, msgpack, cbor]},
-        {non_utf8, <<255, 254>>, [json]},
+        {non_utf8, <<255, 254>>, []},
         {improper_list, [a | b], [json, msgpack, cbor]},
         {pair_then_scalar, [{a, b}, 1], [json, msgpack, cbor]},
         {improper_pair_head, [{a, b} | 1], [json, msgpack, cbor]},

@@ -12,7 +12,8 @@
 ;; Workloads:
 ;;   - `users`  durable-object convergence: `POST /realms/:r/users` from
 ;;              every node under nemesis, then after the heal a final
-;;              `GET /realms/:r/users` from every worker; `checker/set-full`
+;;              `GET /realms/:r/users` from every worker, following
+;;              `_cursor` page by page; `checker/set-full`
 ;;              asserts every acknowledged add is present in every replica's
 ;;              final read. Users are session-independent, replicated through
 ;;              bondy_db -> bondy_oplog -> anti-entropy across Partisan, so
@@ -70,16 +71,44 @@
   [v]
   (str "u" v))
 
-(defn parse-users
-  "The integers behind the usernames in a `GET /realms/:r/users` body.
-   Users that are not ours (none are expected: the realm is created empty
-   by the security config) are ignored."
-  [body]
-  (->> (json/parse-string body)
+(defn user-ids
+  "The integers behind the usernames in a list of user maps. Users that are
+   not ours (none are expected: the realm is created empty by the security
+   config) are ignored."
+  [users]
+  (->> users
        (keep (fn [user]
                (when-let [[_ digits] (re-matches #"u(\d+)" (get user "username" ""))]
                  (Long/parseLong digits))))
        (into (sorted-set))))
+
+(defn parse-users-page
+  "One `GET /realms/:r/users` page: the user ids on it and the cursor of the
+   next page, nil on the last one. A body that is not a page, or a page that
+   has more but carries no cursor, throws: reading it as empty would report
+   every acknowledged user as lost."
+  [body]
+  (let [page (json/parse-string body)]
+    (when-not (and (map? page) (sequential? (get page "values")))
+      (throw (ex-info "not a page" {:body body})))
+    {:ids    (user-ids (get page "values"))
+     :cursor (when (get page "has_more")
+               (or (get page "cursor")
+                   (throw (ex-info "has_more without a cursor" {:body body}))))}))
+
+(defn read-users
+  "Every user id in the realm, page by page. Returns `{:ids set}`, or
+   `{:error result}` with the first non-2xx HttpResult. The pages are not one
+   snapshot: a user added during the walk may be missing. The workload reads
+   after the heal and the adds have stopped, so this does not apply there."
+  [conn realm]
+  (loop [cursor nil, acc (sorted-set)]
+    (let [r (Utils/usersRead conn realm cursor)]
+      (if (<= 200 (.-status r) 299)
+        (let [{:keys [ids cursor]} (parse-users-page (.-body r))
+              acc (into acc ids)]
+          (if cursor (recur cursor acc) {:ids acc}))
+        {:error r}))))
 
 (defn error-code
   "The `code` of an Admin API error body (`bondy.error.*`), or nil."
@@ -140,11 +169,12 @@
               (assoc :error (str node " " (.-status r) " " (.-body r)))))
 
           :read
-          (let [r (Utils/usersRead conn realm)]
-            (if (<= 200 (.-status r) 299)
-              (assoc op :type :ok, :value (parse-users (.-body r)))
+          (let [{:keys [ids ^io.leapsight.jepsen.bondy.Utils$HttpResult error]}
+                (read-users conn realm)]
+            (if error
               (assoc op :type :fail,
-                        :error (str node " " (.-status r) " " (.-body r))))))
+                        :error (str node " " (.-status error) " " (.-body error)))
+              (assoc op :type :ok, :value ids))))
         (catch BondyNodeDownException _
           (assoc op :type :fail, :error (str :nodedown " " node)))
         (catch BondyTimeoutException _

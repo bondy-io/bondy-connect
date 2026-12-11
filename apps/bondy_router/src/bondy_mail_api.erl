@@ -114,7 +114,19 @@ handle_call(?BONDY_MAIL_RELAY_LIST, #call{} = M, Ctxt) ->
     [RealmUri] = bondy_wamp_api_utils:validate_call_args(M, Ctxt, 1),
     case bondy_mail:is_configured() of
         true ->
-            reply({ok, bondy_mail:relays(RealmUri)}, M);
+            bondy_wamp_api_utils:keyset_reply(
+                M, {?BONDY_MAIL_RELAY_LIST, RealmUri}, fun() ->
+                    {
+                        [
+                            {Name, Info}
+                         || #{name := Name} = Info <- bondy_mail:relays(
+                                RealmUri
+                            )
+                        ],
+                        #{}
+                    }
+                end
+            );
         false ->
             reply({error, not_configured}, M)
     end;

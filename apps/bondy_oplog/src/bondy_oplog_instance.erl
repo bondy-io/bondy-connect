@@ -381,7 +381,9 @@ behind that barrier.
     %% because a catalogue install replaced cells: `installing` from the start
     %% of the install until the session finalizes, `{target, VV}` from then
     %% until the frontier claims `VV`, `refold` after a boot that found the
-    %% mark, `none` otherwise. See `begin_install/3`.
+    %% mark, `none` otherwise. See `begin_install/3`. After the record is
+    %% built in `init/1`, assigned only by `set_refold/2`, which publishes it
+    %% to the registry row.
     refold = none ::
         none | installing | {target, #{binary() => non_neg_integer()}} | refold,
     %% Whether the replay from the current replay anchor has presented every
@@ -527,7 +529,6 @@ behind that barrier.
 -export([abort_install/2]).
 -export([refolded/1]).
 -export([install_target/2]).
--export([owes_install/1]).
 -export([serving/1]).
 -export([durable_frontier/1]).
 -export([finalize_catalogue_bootstrap/4]).
@@ -2129,26 +2130,13 @@ install_target(InstanceId, Target) when is_binary(InstanceId), is_map(Target) ->
     end.
 
 -doc """
-Whether the instance holds the re-fold mark with no session left to clear it:
-it booted with the mark, or a session installed and then ended before
-`install_target/2`. Only a catalogue re-bootstrap clears it, so
-`bondy_oplog_sync_scheduler` dispatches one. `false` when the instance is not
-running.
-""".
--spec owes_install(instance_id()) -> boolean().
-
-owes_install(InstanceId) when is_binary(InstanceId) ->
-    case ?MODULE:whereis(InstanceId) of
-        undefined -> false;
-        Pid -> gen_server:call(Pid, owes_install)
-    end.
-
--doc """
 `{error, {refold_owed, InstanceId}}` while the instance holds the re-fold mark:
 from the start of a catalogue install (`begin_install/3`) until its frontier
-claims the install's target (`install_target/2`), and after a restart that found the mark until a
-later session has done so (`owes_install/1`); also until the replay from the replay anchor
-has presented every event the frontier does not claim (`replay_anchor/1`),
+claims the install's target (`install_target/2`), and after a restart that
+found the mark until a later session has done so
+(`bondy_oplog_registry:owes_install/1`); also until the replay from the replay
+anchor has presented every event the frontier does not claim
+(`replay_anchor/1`),
 since until then a cell may reflect an event the frontier does not claim.
 `ok` otherwise, including when the instance is not running. Gates serving a
 catalogue snapshot or the applied frontier to a peer, which would otherwise
@@ -2605,7 +2593,7 @@ init({InstanceId, Opts}) ->
         {write_concurrency, true},
         {decentralized_counters, true}
     ]),
-    State = #state{
+    State0 = #state{
         instance_id = InstanceId,
         origin = Origin,
         hlc = HLC,
@@ -2656,6 +2644,17 @@ init({InstanceId, Opts}) ->
         %% `async_seal => true`. Memory backends advertise `false` → no-op.
         drive_seal = drive_seal_enabled(MST, Opts)
     },
+    %% The row outlives the previous incarnation (`terminate/2` leaves it) and
+    %% still holds that incarnation's mark. The mark this boot holds is
+    %% written while the row still names the dead pid, before `publish/1`
+    %% makes the row live, so no reader sees a live pid with a wrong mark
+    %% (`bondy_oplog_sync_scheduler_SUITE:a_restart_publishes_its_mark_first`).
+    BootMark =
+        case refold_owed(CachedCheckpoint) of
+            true -> refold;
+            false -> none
+        end,
+    State = set_refold(BootMark, State0),
     ok = publish(State),
     %% Publish the overlay tid via a dedicated setter so a stale tid
     %% from a previous instance (left behind in a registry row that
@@ -2677,7 +2676,7 @@ init({InstanceId, Opts}) ->
     %% from truncation, so the over-claim disarms the repair too. That range
     %% is re-presented to the idempotent fold instead, leaving recovery only
     %% ever BEHIND the old claim (`proofs/isabelle/Frontier_Writers.thy`).
-    {Refold, FrontierProvenance, DurableFrontier} = boot_frontier(
+    {FrontierProvenance, DurableFrontier} = boot_frontier(
         InstanceId, CachedCheckpoint
     ),
     ok = report_frontier_provenance(InstanceId, Origin, FrontierProvenance),
@@ -2730,7 +2729,6 @@ init({InstanceId, Opts}) ->
     State1 = maybe_init_fused(
         State#state{
             frontier_provenance = FrontierProvenance,
-            refold = Refold,
             durable_frontier = DurableFrontier
         },
         Opts
@@ -2851,8 +2849,9 @@ assert_ae_target(Bad) ->
     error({invalid_ae_target, Bad}).
 
 handle_call(Req, From, State0) ->
+    Published0 = published_fingerprint(State0),
     Result = do_handle_call(Req, From, State0),
-    ok = maybe_publish(State0, Result),
+    ok = maybe_publish(Published0, Result),
     maybe_hibernate_after(Req, Result).
 
 %% @private
@@ -2917,15 +2916,16 @@ heap_heavy_aae(_) -> false.
 %% (`published_fingerprint/1`) is compared: state fields no reader sees — the
 %% in-process overlay counters — would otherwise force a registry write on every
 %% append and make the row's per-key lock bucket the writer bottleneck.
-maybe_publish(State0, {reply, _, State1}) ->
-    maybe_publish_diff(State0, State1);
-maybe_publish(State0, {noreply, State1}) ->
-    maybe_publish_diff(State0, State1);
-maybe_publish(_State0, _Result) ->
-    ok.
+%% `Published0` is the fingerprint taken before the clause ran: the root of an
+%% `ets` tree lives in a table the clause changes in place, so a fingerprint
+%% of the old state taken afterwards would read the new root.
+maybe_publish(Published0, {reply, _, State1}) ->
+    maybe_publish_diff(Published0, State1);
+maybe_publish(Published0, {noreply, State1}) ->
+    maybe_publish_diff(Published0, State1).
 
-maybe_publish_diff(State0, State1) ->
-    case published_fingerprint(State0) =:= published_fingerprint(State1) of
+maybe_publish_diff(Published0, State1) ->
+    case Published0 =:= published_fingerprint(State1) of
         true -> ok;
         false -> publish(State1)
     end.
@@ -2934,10 +2934,14 @@ maybe_publish_diff(State0, State1) ->
 %% Tuple of the fields that `publish/1` writes to the registry. Used
 %% by `maybe_publish/2` to skip the ETS write when nothing visible to
 %% lock-free readers has changed. `instance_id` and `origin` are
-%% immutable post-init so they are not included.
+%% immutable post-init so they are not included. The root is one of those
+%% fields, and the tree alone does not show it: the handle of an `ets` tree
+%% does not change when its root does. It is compared with a fingerprint taken
+%% before the clause ran (`handle_call/3`).
 published_fingerprint(#state{} = S) ->
     {
         S#state.mst,
+        bondy_mst:root(S#state.mst),
         S#state.watermark,
         S#state.cached_checkpoint,
         S#state.live_size
@@ -3358,11 +3362,9 @@ do_handle_call(refolded, _From, State) ->
 do_handle_call(
     {install_target, Target}, _From, #state{refold = installing} = State
 ) ->
-    {reply, ok, State#state{refold = {target, Target}}};
+    {reply, ok, set_refold({target, Target}, State)};
 do_handle_call({install_target, _Target}, _From, State) ->
     {reply, ok, State};
-do_handle_call(owes_install, _From, #state{refold = Refold} = State) ->
-    {reply, Refold =:= refold orelse Refold =:= installing, State};
 do_handle_call(serving, _From, State) ->
     {reply, serving_reply(State), State};
 do_handle_call(durable_frontier, _From, State) ->
@@ -4820,22 +4822,34 @@ frontier_checkpoint(FrontierVV, MintedSeq, #state{} = State) ->
         checkpoint_meta(State)}.
 
 %% @private
-%% Writes the re-fold mark, unless it already says `installing`.
+%% Writes the re-fold mark, unless it already says `installing`. A failed
+%% checkpoint write restores the mark it found.
 mark_install(#state{refold = installing} = State) ->
     {reply, ok, State};
-mark_install(#state{instance_id = Id} = State0) ->
+mark_install(#state{instance_id = Id, refold = Found} = State0) ->
     case bondy_oplog_catalogue_cursor:any_open(Id) of
         true ->
             {reply, {error, {serving_snapshot, Id}}, State0};
         false ->
-            case maybe_persist_frontier(State0#state{refold = installing}) of
+            case maybe_persist_frontier(set_refold(installing, State0)) of
                 {ok, State} ->
                     ok = bondy_oplog_catalogue_cursor:discard_instance(Id),
                     {reply, ok, State};
                 {error, _} = Error ->
-                    {reply, Error, State0}
+                    {reply, Error, set_refold(Found, State0)}
             end
     end.
+
+%% @private
+%% The only writer of `#state.refold` after construction. It publishes whether
+%% the mark owes a catalogue install, which the sync scheduler reads from the
+%% registry without calling this process
+%% (`bondy_oplog_registry:owes_install/1`).
+set_refold(Refold, #state{instance_id = Id} = State) ->
+    ok = bondy_oplog_registry:set_owes_install(
+        Id, Refold =:= refold orelse Refold =:= installing
+    ),
+    State#state{refold = Refold}.
 
 %% @private
 serving_reply(#state{refold = none, replayed = true}) -> ok;
@@ -4889,10 +4903,10 @@ boot_frontier(InstanceId, Checkpoint) ->
                     Floor when Floor =:= #{} -> folded;
                     _ -> checkpoint_provenance(Checkpoint)
                 end,
-            {refold, Provenance, VV};
+            {Provenance, VV};
         false ->
             ok = bondy_oplog_registry:merge_frontier(InstanceId, VV),
-            {none, checkpoint_provenance(Checkpoint), VV}
+            {checkpoint_provenance(Checkpoint), VV}
     end.
 
 %% @private
@@ -4941,7 +4955,14 @@ report_frontier_provenance(InstanceId, Origin, receipt_derived) ->
             Info = #{
                 instance_id => InstanceId,
                 origins => N,
-                claimed => Remote
+                %% An origin is arbitrary bytes, so the alarm and the log
+                %% name it by its lowercase hexadecimal digits: text that
+                %% every serializer carries.
+                claimed =>
+                    #{
+                        binary:encode_hex(O, lowercase) => Seq
+                     || O := Seq <- Remote
+                    }
             },
             Desc =
                 <<
@@ -6433,7 +6454,7 @@ checkpoint_moved_frontier(
     #state{refold = {target, Target}, instance_id = Id} = State
 ) ->
     case bondy_oplog_registry:claims(Id, Target) of
-        true -> checkpoint(State#state{refold = none});
+        true -> checkpoint(set_refold(none, State));
         false -> State
     end;
 checkpoint_moved_frontier(#state{refold = Refold} = State) when
@@ -7455,6 +7476,7 @@ publish(#state{} = State) ->
         instance_pid => self(),
         origin => State#state.origin,
         mst => State#state.mst,
+        root => bondy_mst:root(State#state.mst),
         watermark => State#state.watermark,
         snapshot => State#state.cached_checkpoint,
         live_size => State#state.live_size,

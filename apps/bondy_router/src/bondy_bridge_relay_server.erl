@@ -635,7 +635,11 @@ challenge(Realm, Details, State0) ->
     Authroles0 = maps:get(authroles, Details, []),
     SourceIP = State0#state.source_ip,
 
-    case bondy_auth:init(SessionId, Realm, Authid, Authroles0, SourceIP) of
+    Opts = #{listener => State0#state.ranch_ref},
+
+    case
+        bondy_auth:init(SessionId, Realm, Authid, Authroles0, SourceIP, Opts)
+    of
         {ok, AuthCtxt} ->
             %% TODO take it from conf
             ReqMethods = [<<"cryptosign">>],
@@ -813,21 +817,29 @@ handle_in({subscription_deleted, Entry}, SessionId, State0) ->
     ],
     {keep_state, State, Actions};
 handle_in({forward, _, #publish{} = M0, _Opts}, SessionId, State) ->
-    M = bondy_wamp_message:decode_partial(M0),
     RealmUri = session_realm(SessionId, State),
-    ReqId = M#publish.request_id,
-    TopicUri = M#publish.topic_uri,
-    Args = M#publish.args,
-    KWArg = M#publish.kwargs,
-    Opts0 = M#publish.options,
-    Opts = Opts0#{exclude_me => true},
     Ref = session_ref(SessionId, State),
 
     %% We do a re-publish so that bondy_broker disseminates the event using its
-    %% normal optimizations
+    %% normal optimizations. The payload work runs in the job, not in this
+    %% connection process.
     Job = fun() ->
-        Ctxt = bondy_context:local_context(RealmUri, Ref),
-        bondy_broker:publish(ReqId, Opts, TopicUri, Args, KWArg, Ctxt)
+        case bondy_wamp_message:from_external(M0) of
+            {ok, M1} ->
+                M = bondy_wamp_message:decode_partial(M1),
+                Opts0 = M#publish.options,
+                Ctxt = bondy_context:local_context(RealmUri, Ref),
+                bondy_broker:publish(
+                    M#publish.request_id,
+                    Opts0#{exclude_me => true},
+                    M#publish.topic_uri,
+                    M#publish.args,
+                    M#publish.kwargs,
+                    Ctxt
+                );
+            {error, malformed} ->
+                log_malformed(SessionId, M0)
+        end
     end,
 
     %% Keyed by the bridged session ref so republications of one remote
@@ -850,7 +862,12 @@ handle_in({forward, To, Msg, Opts}, SessionId, State) ->
     RealmUri = session_realm(SessionId, State),
 
     Fwd = fun() ->
-        bondy_router:forward(Msg, To, Opts#{realm_uri => RealmUri})
+        case bondy_wamp_message:from_external(Msg) of
+            {ok, M} ->
+                bondy_router:forward(M, To, Opts#{realm_uri => RealmUri});
+            {error, malformed} ->
+                log_malformed(SessionId, Msg)
+        end
     end,
 
     %% Keyed by the source/destination pair so each WAMP flow arriving on
@@ -886,6 +903,18 @@ handle_in(Other, SessionId, State) ->
     {keep_state_and_data, Actions}.
 
 %% @private
+%% A relayed message whose payload fails the WAMP ingress check is dropped;
+%% the connection stays up.
+log_malformed(SessionId, Msg) ->
+    ?LOG_WARNING(#{
+        description =>
+            "Dropped a relayed message whose payload fails the WAMP ingress "
+            "check",
+        session_id => SessionId,
+        message_type => element(1, Msg)
+    }).
+
+%% @private
 handle_out(#goodbye{} = M, RealmUri, _From, State) ->
     Details = M#goodbye.details,
     ReasonUri = M#goodbye.reason_uri,
@@ -895,7 +924,8 @@ handle_out(#goodbye{} = M, RealmUri, _From, State) ->
     {stop, normal};
 handle_out(M, RealmUri, _From, State) ->
     SessionId = session_id(RealmUri, State),
-    ok = send_message({session_message, SessionId, M}, State),
+    Payload = bondy_bridge_relay:session_message_to_external(M),
+    ok = send_message({session_message, SessionId, Payload}, State),
     Actions = [
         {{timeout, ping_timeout}, cancel},
         {{timeout, ping_idle_timeout}, cancel}

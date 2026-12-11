@@ -68,6 +68,12 @@ another subscribe request second might be permissible immediately.
 -include("bondy_uris.hrl").
 
 -define(MATCH_LIMIT, 100).
+%% The local recipients an encoding needs before a publication's payload is
+%% converted once for all of them in the publisher's process. Below it each
+%% subscriber's process converts: a conversion in the publisher's process
+%% measured a lower rate for one publisher on an idle node at 2 to 5
+%% subscribers, and none at 10 (14 schedulers, a 200-key map payload).
+-define(FORM_THRESHOLD, 10).
 -define(EOT, '$end_of_table').
 
 -define(GET_REALM_URI(Map),
@@ -287,28 +293,39 @@ unsubscribe(SubscriberId) when is_integer(SubscriberId) ->
 unsubscribe(Subscriber) when is_pid(Subscriber) ->
     bondy_subscribers_sup:terminate_subscriber(Subscriber).
 
+-doc """
+Removes the subscription `SubsId`.
+
+With a realm URI it is for internal use and removes the subscription whoever
+owns it. With a context it removes the subscription only when the context's
+session owns it, and returns `{error, not_found}` for any other id, including
+the id of another session's subscription.
+
+The owning session needs no grant to remove its subscription. The
+`bondy_rbac` module documentation gives the reason.
+""".
 -spec unsubscribe(id(), bondy_context:t() | uri()) ->
     ok | {error, not_found | any()}.
 
 unsubscribe(SubsId, RealmUri) when is_integer(SubsId), is_binary(RealmUri) ->
-    unsubscribe(SubsId, bondy_context:local_context(RealmUri));
+    remove_subscription(bondy_registry:lookup(subscription, RealmUri, SubsId));
 unsubscribe(SubsId, Ctxt) when is_integer(SubsId) ->
     RealmUri = bondy_context:realm_uri(Ctxt),
+    SessionId = bondy_context:session_id(Ctxt),
+    remove_subscription(
+        bondy_registry:lookup(subscription, RealmUri, SessionId, SubsId)
+    ).
 
-    case bondy_registry:lookup(subscription, RealmUri, SubsId) of
-        {ok, Entry} ->
-            Topic = bondy_registry_entry:uri(Entry),
-            ok = bondy_rbac:authorize(<<"wamp.unsubscribe">>, Topic, Ctxt),
-
-            case bondy_registry:remove(Entry) of
-                ok ->
-                    on_unsubscribe(Entry);
-                {error, _} = Error ->
-                    Error
-            end;
+%% @private
+remove_subscription({ok, Entry}) ->
+    case bondy_registry:remove(Entry) of
+        ok ->
+            on_unsubscribe(Entry);
         {error, _} = Error ->
             Error
-    end.
+    end;
+remove_subscription({error, _} = Error) ->
+    Error.
 
 -doc """
 Handles a wamp message. This function is called by the `bondy_router`
@@ -318,7 +335,8 @@ The message might be handled synchronously (it is performed by the calling
 process i.e. the transport handler) or asynchronously (by sending the
 message to the broker worker pool).
 """.
--spec forward(M :: wamp_message(), Ctxt :: bondy_context:t()) -> ok.
+-spec forward(M :: wamp_message(), Ctxt :: bondy_context:t()) ->
+    ok | {reply, wamp_subscribed()}.
 
 forward(M, Ctxt) ->
     RealmUri = bondy_context:realm_uri(Ctxt),
@@ -400,8 +418,8 @@ forward(#publish{} = M, undefined, FwdOpts) ->
 
     %% @TODO we should accept a 2nd argument with the subscription options to
     %% remove unwanted info in Details
-    MakeEvent = fun(SubsId) ->
-        bondy_wamp_message:event_from(M, SubsId, PubId, Details)
+    MakeEvent = fun(Publish, SubsId) ->
+        bondy_wamp_message:event_from(Publish, SubsId, PubId, Details)
     end,
 
     Fwd = fun
@@ -420,7 +438,9 @@ forward(#publish{} = M, undefined, FwdOpts) ->
     %% local bridge relays and the cluster peer nodes where we found remote
     %% subscribers
     AuthLists = auth_lists(M#publish.options),
-    ok = do_publish(RealmUri, MatchResult, MakeEvent, Fwd, remote, AuthLists),
+    ok = do_publish(
+        RealmUri, MatchResult, M, MakeEvent, Fwd, remote, AuthLists
+    ),
 
     {ok, PubId}.
 
@@ -505,27 +525,43 @@ do_forward(#subscribe{} = M, Ctxt) ->
     Opts = M#subscribe.options,
     ReqId = M#subscribe.request_id,
 
-    case bondy_registry:add(subscription, RealmUri, Topic, Opts, Ref) of
-        {ok, Entry} ->
-            Id = bondy_registry_entry:id(Entry),
-            bondy_router_peer:send(
-                RealmUri, Ref, bondy_wamp_message:subscribed(ReqId, Id)
-            ),
-            on_subscribe(Entry);
-        {error, {already_exists, Entry}} ->
-            Id = bondy_registry_entry:id(Entry),
-            bondy_router_peer:send(
-                RealmUri, Ref, bondy_wamp_message:subscribed(ReqId, Id)
-            );
-        {error, timeout} ->
-            Error = bondy_wamp_error:to_wamp(
-                bondy_connect_error:new(timeout, #{
-                    message =>
-                        ~"Request timed out waiting for subscription response."
-                }),
-                M
-            ),
-            bondy_router_peer:send(RealmUri, Ref, Error)
+    %% WAMP: the subscriber gets SUBSCRIBED before any EVENT of the
+    %% subscription. A publisher can match the subscription as soon as it is
+    %% added, so SUBSCRIBED is never sent as a message after the add: an EVENT
+    %% was then ahead of it.
+    Subscribed = fun(Entry) ->
+        bondy_wamp_message:subscribed(ReqId, bondy_registry_entry:id(Entry))
+    end,
+
+    case bondy_router_peer:is_queued(Ref) of
+        true ->
+            %% An HTTP transport: SUBSCRIBED goes to its output queue before
+            %% the subscription is added
+            %% (`bondy_http_longpoll_SUITE:subscribed_precedes_the_first_event`).
+            Send = fun(Entry) ->
+                bondy_router_peer:send(RealmUri, Ref, Subscribed(Entry))
+            end,
+            case
+                bondy_registry:add(
+                    subscription, RealmUri, Topic, Opts, Ref, Send
+                )
+            of
+                {ok, Entry} ->
+                    on_subscribe(Entry);
+                {error, {already_exists, Entry}} ->
+                    Send(Entry)
+            end;
+        false ->
+            %% SUBSCRIBED is the reply to the request. The subscriber's
+            %% process writes it before it reads its mailbox, where the
+            %% events are.
+            case bondy_registry:add(subscription, RealmUri, Topic, Opts, Ref) of
+                {ok, Entry} ->
+                    ok = on_subscribe(Entry),
+                    {reply, Subscribed(Entry)};
+                {error, {already_exists, Entry}} ->
+                    {reply, Subscribed(Entry)}
+            end
     end;
 do_forward(#unsubscribe{} = M, Ctxt) ->
     RealmUri = bondy_context:realm_uri(Ctxt),
@@ -568,14 +604,8 @@ do_forward(#publish{} = M, Ctxt) ->
 
 %% @private
 not_found_error(M, _Ctxt) ->
-    Msg = iolist_to_binary(
-        [
-            ~"There are no subscriptions matching the id ",
-            $',
-            M#unsubscribe.subscription_id,
-            $'
-        ]
-    ),
+    Id = integer_to_binary(M#unsubscribe.subscription_id),
+    Msg = <<"There are no subscriptions matching the id '", Id/binary, "'">>,
 
     bondy_wamp_error:to_wamp(
         bondy_connect_error:new(no_such_subscription, #{
@@ -625,8 +655,8 @@ do_publish(#publish{} = M, Ctxt) ->
 
     %% @TODO we should accept a 2nd argument with the subscription options to
     %% remove unwanted info in Details
-    MakeEvent = fun(SubsId) ->
-        bondy_wamp_message:event_from(M, SubsId, PubId, Details)
+    MakeEvent = fun(Publish, SubsId) ->
+        bondy_wamp_message:event_from(Publish, SubsId, PubId, Details)
     end,
 
     %% If retained options is provided the message will be retained, this is
@@ -637,7 +667,7 @@ do_publish(#publish{} = M, Ctxt) ->
         RealmUri,
         TopicUri,
         maps:merge(MatchOpts, auth_lists(Opts)),
-        MakeEvent
+        fun(SubsId) -> MakeEvent(M, SubsId) end
     ),
 
     %% We publish to all matching local subscribers and/or forward to
@@ -658,7 +688,7 @@ do_publish(#publish{} = M, Ctxt) ->
 
     T1 = erlang:monotonic_time(microsecond),
     ok = do_publish(
-        RealmUri, Subscriptions, MakeEvent, Fwd, local, auth_lists(Opts)
+        RealmUri, Subscriptions, M, MakeEvent, Fwd, local, auth_lists(Opts)
     ),
     FanoutUs = erlang:monotonic_time(microsecond) - T1,
 
@@ -671,23 +701,30 @@ do_publish(#publish{} = M, Ctxt) ->
     {ok, PubId}.
 
 %% @private
-do_publish(_, ?EOT, _, _, _, _) ->
+%% Two passes over one publication's matches. The first serves remote nodes,
+%% bridge relays and callback subscribers, and lists each local recipient
+%% with its session's encoding, counting the recipients of each encoding
+%% (`fold_matches/3` threads the list and counts across match pages). The
+%% second sends the local EVENTs in match order (`publication_for/4`).
+do_publish(_, ?EOT, _, _, _, _, _) ->
     ok;
 do_publish(
-    RealmUri, {_, _} = MatchResult, MakeEvent, Fwd, Origin, AuthLists
+    RealmUri, {_, _} = MatchResult, M, MakeEvent, Fwd, Origin, AuthLists
 ) when
-    is_function(MakeEvent, 1), is_function(Fwd, 1)
+    is_function(MakeEvent, 2), is_function(Fwd, 1)
 ->
+    HasPayload = bondy_wamp_encoding:has_payload(M),
     %% REVIEW Consider creating a broadcast tree out of the registry's
     %% match results so that instead of sending possibly millions of
     %% messages to millions of peers (processes) we delegate that to peers
     %% — Erlang may penalise a process that fans out messages to many
     %% destinations. Could be implemented at the registry layer.
     Fun = fun
-        (Node, ok) when is_atom(Node) ->
+        (Node, Acc) when is_atom(Node) ->
             %% A remote subscriber located in a peer cluster node.
-            Fwd(Node);
-        (Entry, ok) ->
+            ok = Fwd(Node),
+            Acc;
+        (Entry, {Counts, Local} = Acc) ->
             Subscriber = bondy_registry_entry:ref(Entry),
             EntryId = bondy_registry_entry:id(Entry),
             IsCallback = undefined =/= bondy_ref:callback(Subscriber),
@@ -711,13 +748,14 @@ do_publish(
                             %% @TODO we should pass a 2nd argument with the
                             %% subscription options to remove unwanted info in
                             %% Details
-                            Event = MakeEvent(EntryId),
+                            Event = MakeEvent(M, EntryId),
                             CBArgs = bondy_registry_entry:callback_args(Entry),
                             ok = apply_dynamic_callback(
                                 Event, Subscriber, CBArgs
-                            );
+                            ),
+                            Acc;
                         false ->
-                            ok
+                            Acc
                     end;
                 {true, false} ->
                     case bondy_ref:is_bridge_relay(Subscriber) of
@@ -728,30 +766,45 @@ do_publish(
                             %% the bridge relay will
                             %% need for forward the publication to a remote
                             %% cluster.
-                            Fwd(Subscriber);
+                            ok = Fwd(Subscriber),
+                            Acc;
                         false ->
-                            case is_recipient(AuthLists, Subscriber) of
-                                true ->
-                                    %% @TODO we should pass a 2nd argument with
-                                    %% the subscription options to remove
-                                    %% unwanted info in Details
-                                    Event = MakeEvent(EntryId),
-                                    ok = bondy_router_peer:send(
-                                        RealmUri, Subscriber, Event
-                                    );
+                            case recipient(AuthLists, Subscriber) of
+                                {true, SessionOrId} ->
+                                    Enc =
+                                        case HasPayload of
+                                            true ->
+                                                bondy_session:encoding(
+                                                    SessionOrId
+                                                );
+                                            false ->
+                                                undefined
+                                        end,
+                                    {
+                                        maps:update_with(
+                                            Enc, fun(N) -> N + 1 end, 1, Counts
+                                        ),
+                                        [{Subscriber, EntryId, Enc} | Local]
+                                    };
                                 false ->
-                                    ok
+                                    Acc
                             end
                     end;
                 {false, _} ->
-                    ok
+                    Acc
             end
     end,
-
-    %% We send the event to the local subscribers and we get back a list of
-    %% (local) Bridge Relays and Cluster Peer nodestrings where we found at
-    %% least one subscriber
-    fold_matches(MatchResult, Fun, ok).
+    {Counts, Local} = fold_matches(MatchResult, Fun, {#{}, []}),
+    Send = fun({Subscriber, EntryId, Enc}, Forms0) ->
+        {Source, Forms} = publication_for(Enc, M, Counts, Forms0),
+        %% @TODO we should pass a 2nd argument with the subscription options
+        %% to remove unwanted info in Details
+        Event = MakeEvent(Source, EntryId),
+        ok = bondy_router_peer:send(RealmUri, Subscriber, Event),
+        Forms
+    end,
+    _ = lists:foldl(Send, #{}, lists:reverse(Local)),
+    ok.
 
 %% @private
 %% The match set for a locally-originated publication. Remote reachability
@@ -837,16 +890,24 @@ auth_lists(Opts) ->
     ).
 
 %% @private
-%% A subscriber without a session (an internal callback) has no authid or
-%% authrole, so an eligible list never admits it. A session that has ended
-%% receives nothing.
-is_recipient(AuthLists, _) when map_size(AuthLists) == 0 ->
-    true;
 is_recipient(AuthLists, Subscriber) ->
+    recipient(AuthLists, Subscriber) =/= false.
+
+%% @private
+%% `{true, Session}` when the check read the subscriber's session (auth
+%% lists present), `{true, SessionId}` when it did not (`undefined` for a
+%% subscriber without a session). A subscriber without
+%% a session (an internal callback) has no authid or authrole, so an eligible
+%% list never admits it. A session that has ended receives nothing.
+recipient(AuthLists, Subscriber) when map_size(AuthLists) == 0 ->
+    {true, bondy_ref:session_id(Subscriber)};
+recipient(AuthLists, Subscriber) ->
     case bondy_ref:session_id(Subscriber) of
         undefined ->
-            not (maps:is_key(eligible_authid, AuthLists) orelse
-                maps:is_key(eligible_authrole, AuthLists));
+            IsEligible =
+                not (maps:is_key(eligible_authid, AuthLists) orelse
+                    maps:is_key(eligible_authrole, AuthLists)),
+            IsEligible andalso {true, undefined};
         SessionId ->
             case bondy_session:lookup(SessionId) of
                 {ok, Session} ->
@@ -854,13 +915,49 @@ is_recipient(AuthLists, Subscriber) ->
                     %% them is listed, and excluded when any of them is.
                     Authids = [bondy_session:authid(Session)],
                     Roles = bondy_session:authroles(Session),
-                    listed(eligible_authid, Authids, AuthLists, true) andalso
-                        listed(eligible_authrole, Roles, AuthLists, true) andalso
-                        not listed(exclude_authid, Authids, AuthLists, false) andalso
-                        not listed(exclude_authrole, Roles, AuthLists, false);
+                    Listed = fun(Key, Values, Absent) ->
+                        listed(Key, Values, AuthLists, Absent)
+                    end,
+                    IsListed =
+                        Listed(eligible_authid, Authids, true) andalso
+                            Listed(eligible_authrole, Roles, true) andalso
+                            not Listed(exclude_authid, Authids, false) andalso
+                            not Listed(exclude_authrole, Roles, false),
+                    IsListed andalso {true, Session};
                 {error, not_found} ->
                     false
             end
+    end.
+
+%% @private
+%% The PUBLISH a subscriber with encoding `Enc` gets, from the publication's
+%% map of forms, which it returns updated. For an encoding with at least
+%% ?FORM_THRESHOLD recipients (`Counts`) it is the PUBLISH in the form that
+%% encoding writes cheapest, built once per publication. An unencodable
+%% payload stores the original PUBLISH, so the encode is not repeated here and
+%% each subscriber's transport meets the payload as it would without a form
+%% (WebSocket and RawSocket refuse the EVENT by the one refusal rule).
+%% Otherwise it is the original PUBLISH, and each subscriber's process
+%% converts the payload.
+publication_for(Enc, M, Counts, Forms) ->
+    case Forms of
+        #{Enc := Form} ->
+            {Form, Forms};
+        #{} ->
+            Form =
+                case
+                    Enc =/= undefined andalso
+                        map_get(Enc, Counts) >= ?FORM_THRESHOLD
+                of
+                    true ->
+                        case bondy_wamp_encoding:for_encoding(M, Enc) of
+                            {ok, Converted} -> Converted;
+                            {error, {unencodable, Enc}} -> M
+                        end;
+                    false ->
+                        M
+                end,
+            {Form, Forms#{Enc => Form}}
     end.
 
 %% @private
@@ -1006,7 +1103,14 @@ maybe_send_retained(Entry) ->
 %% @private
 send_retained(Entry) ->
     RealmUri = bondy_registry_entry:realm_uri(Entry),
-    SessionId = bondy_registry_entry:session_id(Entry),
+    %% The `exclude` and `eligible` lists of a retained message hold WAMP
+    %% session ids (`make_match_opts/2`), so the subscriber is matched by its
+    %% WAMP session id. A subscriber without a session is in no list.
+    SessionId =
+        case bondy_registry_entry:session_id(Entry) of
+            undefined -> undefined;
+            Id -> bondy_session_id:to_external(Id)
+        end,
     Ref = bondy_registry_entry:ref(Entry),
     SubsId = bondy_registry_entry:id(Entry),
     Topic = bondy_registry_entry:uri(Entry),
@@ -1024,17 +1128,30 @@ send_retained(Entry) ->
                 AuthLists = auth_lists(bondy_retained_message:match_opts(M)),
                 case is_recipient(AuthLists, Ref) of
                     true ->
-                        Event = bondy_retained_message:to_event(M, SubsId),
-                        try
-                            bondy_router_peer:send(RealmUri, Ref, Event)
-                        catch
-                            %% A gone subscriber: `!` to an `undefined` pid
-                            %% raises `badarg`, and a gone HTTP transport
-                            %% fails its enqueue.
-                            error:badarg ->
-                                ok;
-                            error:{badmatch, {error, transport_not_found}} ->
-                                ok
+                        case bondy_retained_message:to_event(M, SubsId) of
+                            {ok, Event} ->
+                                try
+                                    bondy_router_peer:send(RealmUri, Ref, Event)
+                                catch
+                                    %% A gone subscriber: `!` to an
+                                    %% `undefined` pid raises `badarg`, and a
+                                    %% gone HTTP transport fails its enqueue.
+                                    error:badarg ->
+                                        ok;
+                                    error:{badmatch,
+                                        {error, transport_not_found}} ->
+                                        ok
+                                end;
+                            {error, malformed} ->
+                                ?LOG_WARNING(#{
+                                    description =>
+                                        "Skipped a retained message whose "
+                                        "stored payload fails the WAMP "
+                                        "ingress check",
+                                    realm_uri => RealmUri,
+                                    topic => Topic,
+                                    subscription_id => SubsId
+                                })
                         end;
                     false ->
                         ok

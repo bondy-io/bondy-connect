@@ -13,24 +13,13 @@
 -moduledoc """
 Reference subscription dispatcher for `bondy_oplog_core:subscribe/2`.
 
-Subscriptions are local-only (do not cross nodes). The dispatcher owns
-a `public set` ETS table of `(SubRef, Namespace, Pid, MonitorRef,
-Pattern)` rows. The gen_server only handles subscription churn and
-`DOWN` cleanup; the publish hot path is a pure `ets:select/2` walk
-followed by `erlang:send/2` to matching subscribers — no round-trip,
-no contention with subscribers.
-
-## Table
-
-```erlang
-ets:new(bondy_oplog_core_dispatcher_tab, [
-    set,
-    public,
-    named_table,
-    {keypos, #sub.ref},
-    {read_concurrency, true}
-])
-```
+Subscriptions are local-only (do not cross nodes). They are rows of
+`(SubRef, Namespace, Pid, MonitorRef, Pattern)` in the `public set` ETS
+table `bondy_oplog_core_dispatcher_tab`, keyed on `SubRef` and borrowed
+from `bondy_connect_table_manager`. The gen_server only handles
+subscription churn and `DOWN` cleanup; the publish hot path is a pure
+`ets:select/2` walk followed by `erlang:send/2` to matching subscribers —
+no round-trip, no contention with subscribers.
 
 ## Patterns
 
@@ -78,17 +67,12 @@ best-effort and never blocks the publisher.
 
 ## Restart semantics
 
-The ETS table is owned by this gen_server; if the gen_server dies the
-table dies with it. On supervisor restart, `init/1` creates a fresh
-empty table — **all in-memory subscriptions are silently lost**.
-Subscribers receive no further events and have no way to detect the
-loss; their `SubRef` becomes a dead reference.
-
-There is no recovery protocol. Operators should either set the
-supervisor's `intensity` so the dispatcher effectively never restarts,
-or design subscribers to periodically validate liveness (e.g., a
-heartbeat publish that exercises the subscription). The substrate
-does not police this.
+A restart of this gen_server keeps every subscription: the table belongs
+to `bondy_connect_table_manager`, and `init/1` monitors the subscribers
+it finds there, so a subscriber that died while no dispatcher ran loses
+its subscription. Publishing reads the table in the publisher's process,
+so events reach subscribers while the dispatcher is down too. A `SubRef`
+stays valid across restarts (`bondy_dispatcher_restart_SUITE`).
 """.
 
 -define(TABLE, bondy_oplog_core_dispatcher_tab).
@@ -104,8 +88,8 @@ does not police this.
 -record(state, {
     %% Fresh `make_ref()` per gen_server start. Exposed via
     %% `current_epoch/0` and broadcast on `bondy_oplog_core_events` under
-    %% topic `bondy_oplog_core_dispatcher_started`. Subscribers cache the
-    %% epoch and treat a change as "dispatcher was restarted; re-subscribe".
+    %% topic `bondy_oplog_core_dispatcher_started`. A restart keeps the
+    %% subscriptions, so a subscriber must not re-subscribe on a new epoch.
     epoch :: reference()
 }).
 
@@ -273,8 +257,9 @@ subscription_count(NS) when is_atom(NS) ->
 Return the current epoch reference. A new epoch is allocated on each
 gen_server start and broadcast on
 `bondy_oplog_core_events:notify(bondy_oplog_core_dispatcher_started, Epoch)`.
-Subscribers cache the epoch and treat any change as "dispatcher was
-restarted; re-subscribe".
+A restart keeps every subscription (see Restart semantics), so a new epoch
+asks nothing of a subscriber; a subscriber that re-subscribed on it would
+hold two subscriptions and receive each event twice.
 """.
 -spec current_epoch() -> reference().
 
@@ -323,13 +308,17 @@ matches({exact, T}, Key) ->
 %% =============================================================================
 
 init([]) ->
-    _ = ets:new(?TABLE, [
+    %% Borrowed, so the subscriptions outlive a restart of this process, and
+    %% publishers keep reaching them while it is down
+    %% (`bondy_dispatcher_restart_SUITE`).
+    {ok, ?TABLE} = bondy_connect_table_manager:get_or_create(?TABLE, [
         set,
         public,
         named_table,
         {keypos, #sub.ref},
         {read_concurrency, true}
     ]),
+    ok = monitor_subscribers(),
     Epoch = erlang:make_ref(),
     self() ! {broadcast_started, Epoch},
     {ok, #state{epoch = Epoch}}.
@@ -387,3 +376,21 @@ terminate(_, _) ->
 
 code_change(_, State, _) ->
     {ok, State}.
+
+%% =============================================================================
+%% PRIVATE
+%% =============================================================================
+
+%% @private
+%% Monitors the subscribers a previous incarnation left in the table, whose
+%% monitors died with it. A subscriber that died in between gets an immediate
+%% `noproc` `DOWN`, which drops its rows like any other.
+monitor_subscribers() ->
+    MS = [{#sub{ref = '$1', pid = '$2', _ = '_'}, [], [{{'$1', '$2'}}]}],
+    lists:foreach(
+        fun({Ref, Pid}) ->
+            Mon = erlang:monitor(process, Pid),
+            true = ets:update_element(?TABLE, Ref, {#sub.monitor, Mon})
+        end,
+        ets:select(?TABLE, MS)
+    ).

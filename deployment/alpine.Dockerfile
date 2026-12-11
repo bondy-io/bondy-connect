@@ -59,16 +59,13 @@ FROM alpine:3.24.2 as runner
 # We assume you have DNS. Erlang will take the FQDN and generate
 # a node name == ${BONDY_ERL_NODENAME}@${FQDN}
 ENV BONDY_ERL_NODENAME=bondy@127.0.0.1
-ENV BONDY_ERL_DISTRIBUTED_COOKIE=bondy
-ENV BONDY_LOG_CONSOLE=console
-ENV BONDY_LOG_LEVEL=info
 ENV ERL_CRASH_DUMP=/dev/null
 ENV ERL_DIST_PORT=27780
 
 # We add Bondy executables to PATH
 ENV PATH="/bondy/bin:$PATH"
 # This is required so that relx replaces the vm.args
-# BONDY_ERL_NODENAME and BONDY_ERL_DISTRIBUTED_COOKIE variables
+# BONDY_ERL_NODENAME variable
 ENV RELX_REPLACE_OS_VARS=true
 
 ENV HOME "/bondy"
@@ -101,8 +98,11 @@ ENV HOME "/bondy"
 # `/bondy/run` is created here for the opposite reason: it holds the internal
 # admin listener's Unix domain socket and must stay on the container's own
 # filesystem, so it is deliberately NOT a VOLUME (see the VOLUME line below).
-# It still has to be created and chowned here — `/bondy` itself is root:root
-# 0755, so the `bondy` uid cannot create a child of it at runtime.
+# It is created and chowned here with the others.
+#
+# `/bondy` is the home directory of the `bondy` user and is chowned too: the
+# pre_start_cookie hook writes the Erlang cookie file `/bondy/.erlang.cookie`
+# at the first start of a container.
 #
 # `apk upgrade` picks up Alpine security updates, the CA bundle among them,
 # rather than the versions frozen in the base layer.
@@ -120,7 +120,8 @@ RUN --mount=type=cache,id=apk,sharing=locked,target=/var/cache/apk \
         --home /bondy \
         --shell /bin/bash bondy \
     && mkdir -p /bondy/etc /bondy/data /bondy/log /bondy/tmp /bondy/run \
-    && chown bondy:bondy /bondy/etc /bondy/data /bondy/log /bondy/tmp /bondy/run
+    && chown bondy:bondy \
+        /bondy /bondy/etc /bondy/data /bondy/log /bondy/tmp /bondy/run
 
 WORKDIR /bondy
 USER bondy:bondy
@@ -137,11 +138,13 @@ EXPOSE 18080/tcp
 EXPOSE 18081/tcp
 # WAMP TCP  (Default: 18082)
 EXPOSE 18082/tcp
-# API GATEWAY HTTPS and WSS (Default: 18083)
+# The default listeners are the three above. 18083-18085 are the TLS listener
+# ports of config/dev and config/bridge; bondy.conf has to declare them.
+# API GATEWAY HTTPS and WSS (example TLS listener)
 EXPOSE 18083/tcp
-# ADMIN API HTTPS (Default: 18084)
+# ADMIN API HTTPS (example TLS listener)
 EXPOSE 18084/tcp
-# WAMP TLS (Default: 18085)
+# WAMP TLS (example TLS listener)
 EXPOSE 18085/tcp
 # CLUSTER PEER SERVICE (Default: 18086)
 EXPOSE 18086/tcp

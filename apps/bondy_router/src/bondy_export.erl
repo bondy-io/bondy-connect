@@ -106,14 +106,7 @@ procedures are kept as deprecated aliases.
         required => true,
         allow_null => false,
         allow_undefined => false,
-        validator => fun
-            (X) when is_list(X) ->
-                {ok, X};
-            (X) when is_binary(X) ->
-                {ok, unicode:characters_to_list(X)};
-            (_) ->
-                false
-        end
+        validator => fun filename_text/1
     }
 }).
 
@@ -124,14 +117,7 @@ procedures are kept as deprecated aliases.
         required => true,
         allow_null => false,
         allow_undefined => false,
-        validator => fun
-            (X) when is_list(X) ->
-                {ok, X};
-            (X) when is_binary(X) ->
-                {ok, unicode:characters_to_list(X)};
-            (_) ->
-                false
-        end
+        validator => fun filename_text/1
     },
     <<"dry_run">> => #{
         alias => dry_run,
@@ -150,14 +136,7 @@ procedures are kept as deprecated aliases.
         required => false,
         allow_null => false,
         allow_undefined => false,
-        validator => fun
-            (X) when is_list(X) ->
-                {ok, X};
-            (X) when is_binary(X) ->
-                {ok, unicode:characters_to_list(X)};
-            (_) ->
-                false
-        end
+        validator => fun filename_text/1
     }
 }).
 
@@ -395,6 +374,34 @@ with_report({ok, Info}, #{skipped := Skipped} = Report) ->
 with_report({error, _} = Error, _) ->
     Error.
 
+%% @private
+%% The path as a list of code points, or `false` for anything that is not
+%% Unicode text (`bondy_export_SUITE:a_path_that_is_not_text_is_refused`).
+%% `filename:join/1` keeps code points, so every later
+%% `unicode:characters_to_binary/1` of the path (the replies, `read_head/1`,
+%% the WAMP topics) answers a binary.
+filename_text(X) when is_binary(X) ->
+    case unicode:characters_to_list(X) of
+        L when is_list(L) -> {ok, L};
+        {error, _, _} -> false;
+        {incomplete, _, _} -> false
+    end;
+filename_text(X) when is_list(X) ->
+    case is_codes(X) andalso unicode:characters_to_binary(X) of
+        false -> false;
+        B when is_binary(B) -> {ok, X};
+        {error, _, _} -> false
+    end;
+filename_text(X) when not (is_binary(X) orelse is_list(X)) ->
+    false.
+
+%% @private
+%% A proper list of integers; `characters_to_binary/1` raises on any other.
+is_codes([H | T]) when is_integer(H) -> is_codes(T);
+is_codes([]) -> true;
+is_codes([H | _]) when not is_integer(H) -> false;
+is_codes(Tail) when not is_list(Tail) -> false.
+
 %% =============================================================================
 %% PRIVATE: EXPORT
 %% =============================================================================
@@ -589,9 +596,6 @@ do_import_aux(Log, Counters) ->
         import_chunk(
             {head, disk_log:chunk(Log, start)}, undefined, Log, Counters
         )
-    catch
-        throw:{invalid_header, _} = Reason ->
-            {error, Reason}
     after
         _ = disk_log:close(Log)
     end.
@@ -611,9 +615,9 @@ import_chunk({head, eof}, undefined, Log, _) ->
     _ = disk_log:close(Log),
     {error, empty_file};
 import_chunk({head, {Cont, [H | T]}}, undefined, Log, Counters) ->
-    import_chunk({Cont, T}, import_mode(H), Log, Counters);
+    import_head(H, {Cont, T}, Log, Counters);
 import_chunk({head, {Cont, [H | T], BadBytes}}, undefined, Log, Counters) ->
-    import_chunk({Cont, T, BadBytes}, import_mode(H), Log, Counters);
+    import_head(H, {Cont, T, BadBytes}, Log, Counters);
 import_chunk({Cont, Terms, BadBytes}, Mode, Log, Counters) ->
     #{read_count := Read, bad_bytes := Bad} = Counters,
     ?LOG_WARNING(#{
@@ -668,17 +672,28 @@ commit(#{dry_run := false}, Write) ->
     Write().
 
 %% @private
-%% Determines the import mode from the file header: the current bondy_db export
-%% format, or the legacy plum_db backup format (with its version, for the
-%% < 1.2.0 prefix renames).
+%% Imports the rest of the log, `Next`, in the mode the header `H` gives. The
+%% log is closed by the caller's `after`.
+import_head(H, Next, Log, Counters) ->
+    case import_mode(H) of
+        invalid -> {error, {invalid_header, H}};
+        new -> import_chunk(Next, new, Log, Counters);
+        {legacy, _} = Mode -> import_chunk(Next, Mode, Log, Counters)
+    end.
+
+%% @private
+%% Classifies the first term of a log: the current bondy_db export format, the
+%% legacy plum_db backup format (with its version, for the < 1.2.0 prefix
+%% renames), or `invalid`. The one rule for what an export header is, for
+%% import and for status. The last clause takes any term: it is file content.
 import_mode(#{format := ?EXPORT_FORMAT, vsn := Vsn}) when Vsn >= ?EXPORT_VSN ->
     new;
 import_mode(#{format := ?LEGACY_FORMAT, vsn := Vsn}) ->
     %% Old plum_db-format backup: translate each record on the fly (see the
     %% moduledoc and `legacy_translate/4`).
     {legacy, Vsn};
-import_mode(H) ->
-    throw({invalid_header, H}).
+import_mode(_) ->
+    invalid.
 
 %% @private
 %% New (bondy_db) format: each entry is a logical `{entry, Table, Band, Key,
@@ -1125,8 +1140,20 @@ read_head(Filename) ->
             do_read_head(Log, Acc);
         {repaired, Log, {recovered, Rec}, {badbytes, Bad}} ->
             do_read_head(Log, Acc#{recovered => Rec, bad_bytes => Bad});
-        {error, no_such_log} ->
+        %% A missing file, or a path under a regular file
+        %% (`bondy_export_SUITE:a_missing_file_status_is_not_found`).
+        {error, {file_error, _, Reason}} when
+            Reason =:= enoent; Reason =:= enotdir
+        ->
             {error, not_found};
+        %% A file that is not a disk log is not an export (`bondy_export_SUITE:
+        %% a_file_that_is_not_an_export_has_status_invalid_format`).
+        {error, {not_a_log_file, _}} ->
+            {ok, Acc#{status => invalid_format}};
+        {error, {file_error, _, eisdir}} ->
+            {error,
+                {invalid_value, filename, maps:get(filename, Acc),
+                    ~"The path names a directory."}};
         {error, _} = Error ->
             Error
     end.
@@ -1136,11 +1163,9 @@ do_read_head(Log, Acc0) ->
     try
         case disk_log:chunk(Log, start) of
             {_Cont, [H | _]} ->
-                ok = validate_head(H),
-                {ok, maps:merge(Acc0#{status => ok, bad_bytes => 0}, H)};
+                head_status(H, 0, Acc0);
             {_Cont, [H | _], BadBytes} ->
-                ok = validate_head(H),
-                {ok, maps:merge(Acc0#{status => ok, bad_bytes => BadBytes}, H)};
+                head_status(H, BadBytes, Acc0);
             eof ->
                 {ok, Acc0#{status => invalid_format}};
             {error, {corrupt_log_file, _}} ->
@@ -1150,20 +1175,22 @@ do_read_head(Log, Acc0) ->
             {error, _} = Error ->
                 Error
         end
-    catch
-        throw:{invalid_header, _} = Reason ->
-            {error, Reason}
     after
         _ = disk_log:close(Log)
     end.
 
 %% @private
-validate_head(#{format := ?EXPORT_FORMAT}) ->
-    ok;
-validate_head(#{format := ?LEGACY_FORMAT}) ->
-    ok;
-validate_head(H) ->
-    throw({invalid_header, H}).
+%% A header import refuses gives `invalid_format`, so status `ok` means import
+%% would accept the header; records after it may still fail
+%% (`bondy_export_SUITE:
+%% a_file_that_is_not_an_export_has_status_invalid_format`).
+head_status(H, BadBytes, Acc0) ->
+    Acc = Acc0#{bad_bytes => BadBytes},
+    case import_mode(H) of
+        invalid -> {ok, Acc#{status => invalid_format}};
+        new -> {ok, maps:merge(Acc#{status => ok}, H)};
+        {legacy, _} -> {ok, maps:merge(Acc#{status => ok}, H)}
+    end.
 
 %% =============================================================================
 %% PRIVATE: EVENTS

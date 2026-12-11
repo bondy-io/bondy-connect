@@ -238,8 +238,9 @@ provide the reverse or cross-cutting lookups Bondy needs:
 - **The permutation index** (membership). Rather than a secondary index, each
   membership fact is written in *both* key orderings — a forward band and a
   reverse band — so "groups of a user" and "members of a group" are each a
-  bounded realm-local range scan. (See the bondy_db series'
-  [app-developer's tour](../../bondy_db/doc_extras/architecture/07_app_developers_tour.md).)
+  bounded realm-local range scan. (See
+  [Groups and group memberships](../../bondy_db/doc_extras/architecture/bondy_router_tables.md#groups-and-group-memberships)
+  in the bondy_db architecture docs.)
 - **Declared secondary indexes.** The grant tables declare a `by_resource`
   index (the equality reverse lookup "who has a grant on resource R"); the
   routing tables declare a `by_session` index (so closing a session is a bounded
@@ -297,4 +298,5 @@ The full inventory, grouped by domain. `DB` is `main` (durable) unless noted;
 - The `bondy_db` architecture series (`apps/bondy_db/doc_extras/architecture`)
   — the substrate beneath this mapping: the CRDT model, the per-shard stack,
   anti-entropy and the applied-frontier convergence oracle, compaction, and the
-  app-developer's tour that works these same tables from the substrate side.
+  *Bondy Router tables* reference, which lists these same tables from the
+  substrate side.
