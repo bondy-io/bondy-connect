@@ -40,6 +40,7 @@ all() ->
         explicit_default_relay_is_used,
         unknown_default_relay_is_reported,
         invalid_relay_is_dropped_and_others_survive,
+        rate_limit_outside_the_bucket_bounds_disables_the_relay,
         unusable_transport_disables_the_relay,
         unresolvable_secret_disables_the_relay,
         env_secret_is_resolved,
@@ -205,6 +206,37 @@ invalid_relay_is_dropped_and_others_survive(_Config) ->
     ?assertEqual([~"good"], bondy_mail:relay_names()),
     ?assertMatch({ok, _}, bondy_mail_config:relay(~"good")),
     ?assertEqual({error, no_such_relay}, bondy_mail_config:relay(~"bad")).
+
+-doc """
+A relay whose rate limit the token bucket cannot hold is disabled at startup.
+
+Otherwise every send through it would raise. `fast` is over 10^6 messages a
+second. `slow` is one message every 1000 seconds with a burst whose refill time
+is over 2^62 nanoseconds. `edge` sits just inside both bounds and is kept.
+""".
+rate_limit_outside_the_bucket_bounds_disables_the_relay(_Config) ->
+    ok = start([
+        #{name => ~"good", host => ~"good.example.com", rate_limit_rate => 0.5},
+        #{
+            name => ~"fast",
+            host => ~"a.example.com",
+            rate_limit_rate => 1_000_001
+        },
+        #{
+            name => ~"slow",
+            host => ~"b.example.com",
+            rate_limit_rate => 0.001,
+            rate_limit_burst => 4_611_687
+        },
+        #{
+            name => ~"edge",
+            host => ~"c.example.com",
+            rate_limit_rate => 1_000_000,
+            rate_limit_burst => 1
+        }
+    ]),
+
+    ?assertEqual([~"edge", ~"good"], bondy_mail:relay_names()).
 
 -doc """
 A relay whose transport module cannot deliver is refused at startup.

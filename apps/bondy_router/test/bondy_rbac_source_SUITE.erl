@@ -15,7 +15,8 @@ all() ->
         no_sources,
         multiple_methods,
         match_first_covers_realm_wide_sources,
-        match_first_prefers_the_most_specific
+        match_first_prefers_the_most_specific,
+        a_users_own_source_beats_a_narrower_realm_wide_one
     ].
 
 init_per_suite(Config) ->
@@ -166,6 +167,38 @@ match_first_prefers_the_most_specific(_) ->
         bondy_rbac_source:authmethod(Chosen),
         "match_first must agree with the head of match/3"
     ).
+
+%% The two ranks disagree here: the source of the user has the wider mask
+%% (`/8`), and the realm-wide source the narrower one (`/24`). The source of
+%% the user wins, as the `match/3` and `match_first/3` docs state. An order
+%% by mask alone picks the realm-wide source.
+a_users_own_source_beats_a_narrower_realm_wide_one(_) ->
+    Uri = <<"com.example.source.match_first.rank">>,
+    ok = new_realm(Uri),
+    ok = add_user(Uri, <<"usr1">>),
+    {ok, _} = bondy_rbac_source:add(Uri, #{
+        <<"usernames">> => <<"all">>,
+        <<"authmethod">> => ?TRUST_AUTH,
+        <<"cidr">> => <<"127.0.0.0/24">>,
+        <<"meta">> => #{}
+    }),
+    {ok, _} = bondy_rbac_source:add(Uri, #{
+        <<"usernames">> => [<<"usr1">>],
+        <<"authmethod">> => ?PASSWORD_AUTH,
+        <<"cidr">> => <<"127.0.0.0/8">>,
+        <<"meta">> => #{}
+    }),
+    ?assertEqual(
+        [?PASSWORD_AUTH, ?TRUST_AUTH],
+        [
+            bondy_rbac_source:authmethod(S)
+         || S <- bondy_rbac_source:match(Uri, <<"usr1">>, {127, 0, 0, 1})
+        ]
+    ),
+    {ok, Chosen} = bondy_rbac_source:match_first(
+        Uri, <<"usr1">>, {127, 0, 0, 1}
+    ),
+    ?assertEqual(?PASSWORD_AUTH, bondy_rbac_source:authmethod(Chosen)).
 
 new_realm(Uri) ->
     _ = bondy_realm:create(#{

@@ -54,6 +54,7 @@ register_stub(InstanceId) ->
         instance_pid => self(),
         origin => origin(),
         mst => undefined,
+        root => undefined,
         watermark => undefined,
         snapshot => undefined,
         crdt_module => undefined,

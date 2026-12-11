@@ -252,17 +252,17 @@
 %%             freshness with any peer must not authenticate against a possibly-
 %%             stale security view. A node restarting into an established cluster
 %%             refuses only until its first sync round (typically sub-second).
-%%   proceed - treat the unreachable peers as vacuously fresh and keep
-%%             authenticating. Most available, but during a partition a stale
-%%             minority node would accept a token revoked elsewhere until it
-%%             heals. Not recommended for a security fence.
-%%   quorum  - certify freshness (and so authenticate) only while connected to a
-%%             majority of the expected cluster membership; a minority partition
-%%             refuses even if it can still sync internally. Secure AND available
-%%             for the majority side. Requires a Partisan cluster.
+%%   proceed - also authenticate while the node is connected to no peer. Most
+%%             available, but a node cut off by a partition accepts a token
+%%             revoked elsewhere until the partition heals. When the node
+%%             reaches a peer again it refuses until its first completed round.
+%%   quorum  - authenticate only while the view is confirmed and the node is
+%%             connected to a strict majority of the expected cluster
+%%             membership; a minority partition refuses even if it can still
+%%             sync internally. Requires a Partisan cluster.
 %% @end
 %% -----------------------------------------------------------------------------
-{mapping, "db.oplog.aae.fence.on_isolation", "bondy_oplog.aae_fence_on_isolation", [
+{mapping, "db.oplog.aae.fence.on_isolation", "bondy_router.auth_fence_on_isolation", [
   {datatype, {enum, [refuse, proceed, quorum]}},
   {default, refuse}
 ]}.
@@ -1162,42 +1162,6 @@ end}.
 ]}.
 
 
-{mapping, "serializers.json.float_format",
-  "bondy_router.json.float_format", [
-  {datatype, string},
-  {default, "[{decimals, 16}]"}
-]}.
-
-
-{translation, "bondy_router.json.float_format",
-  fun(Conf) ->
-
-    case cuttlefish:conf_get("serializers.json.float_format", Conf) of
-      undefined ->
-        [];
-
-      String when is_list(String) ->
-        case erl_scan:string(String ++ ".") of
-          {ok, Tokens, _} ->
-            {ok, Term} = erl_parse:parse_term(Tokens),
-            Term;
-
-          {error, _} ->
-            cuttlefish:invalid(
-              "value should be a list of options "
-              "according to erlang:float_to_binary/2"
-            )
-        end;
-
-        _ ->
-          cuttlefish:invalid(
-            "value should be a list of options "
-            "according to erlang:float_to_binary/2"
-          )
-    end
-  end}.
-
-
 %% =============================================================================
 %% ROUTER
 %% =============================================================================
@@ -1405,10 +1369,10 @@ end}.
 %% collectively, so keep limits generous unless clients are per-IP.
 %%
 %% All keys target the ONE env key `bondy_router.security.rate_limit`, whose
-%% translation below builds the nested MAP `bondy_rate_limit` reads. The map
-%% shape is load-bearing: the previous per-key targets generated nested
-%% proplists, which that reader rejects — so enabling the feature from this
-%% file was a no-op (measured by generation probe, 2026-08-26).
+%% translation below builds the nested MAP `bondy_rate_limit` reads: that
+%% reader refuses nested proplists. The defaults below are the only default
+%% budgets; the code holds none
+%% (`bondy_conf_schema_SUITE:the_node_switch_renders_every_class_at_its_default`).
 %% @end
 %% -----------------------------------------------------------------------------
 {mapping, "security.rate_limit.enabled",
@@ -1420,46 +1384,56 @@ end}.
 %% Pre-auth handshake (HELLO) per source IP.
 {mapping, "security.rate_limit.handshake.rate",
 "bondy_router.security.rate_limit", [
-  {default, 10}, {datatype, integer}
+  {default, 10}, {datatype, integer},
+  {validators, ["rate_limit_rate"]}
 ]}.
 {mapping, "security.rate_limit.handshake.capacity",
 "bondy_router.security.rate_limit", [
-  {default, 50}, {datatype, integer}
+  {default, 50}, {datatype, integer},
+  {validators, ["rate_limit_capacity"]}
 ]}.
 
-%% Credential-verification attempts per source IP: WAMP AUTHENTICATE and the
-%% OAuth2 HTTP endpoints share this budget — a per-IP credential-guessing
-%% allowance regardless of which door the attempt uses.
+%% Authentication attempts per source IP. WAMP AUTHENTICATE, the OAuth2
+%% endpoints and the OIDC login, callback and logout endpoints share this
+%% budget. The verify endpoints draw from `http` instead: a proxy calls them
+%% once per request it serves. A CORS preflight (`OPTIONS`) draws from `http`
+%% on every route.
 {mapping, "security.rate_limit.auth.rate",
 "bondy_router.security.rate_limit", [
-  {default, 5}, {datatype, integer}
+  {default, 5}, {datatype, integer},
+  {validators, ["rate_limit_rate"]}
 ]}.
 {mapping, "security.rate_limit.auth.capacity",
 "bondy_router.security.rate_limit", [
-  {default, 20}, {datatype, integer}
+  {default, 20}, {datatype, integer},
+  {validators, ["rate_limit_capacity"]}
 ]}.
 
 %% New connections per source IP (pre-auth, at the transport handler).
 {mapping, "security.rate_limit.connection.rate",
 "bondy_router.security.rate_limit", [
-  {default, 20}, {datatype, integer}
+  {default, 20}, {datatype, integer},
+  {validators, ["rate_limit_rate"]}
 ]}.
 {mapping, "security.rate_limit.connection.capacity",
 "bondy_router.security.rate_limit", [
-  {default, 100}, {datatype, integer}
+  {default, 100}, {datatype, integer},
+  {validators, ["rate_limit_capacity"]}
 ]}.
 
-%% HTTP requests per source IP: API Gateway and admin API resources (the
-%% cowboy_rest `rate_limited` hook) and the MCP endpoints. Requests, not
-%% connections — an HTTP client reuses connections, so this class is
-%% deliberately separate from (and defaults higher than) `connection`.
+%% HTTP requests per source IP: API Gateway and Admin API routes, the verify
+%% endpoints and the MCP endpoints. Requests, not connections — an HTTP client
+%% reuses connections, so this class is deliberately separate from (and
+%% defaults higher than) `connection`.
 {mapping, "security.rate_limit.http.rate",
 "bondy_router.security.rate_limit", [
-  {default, 100}, {datatype, integer}
+  {default, 100}, {datatype, integer},
+  {validators, ["rate_limit_rate"]}
 ]}.
 {mapping, "security.rate_limit.http.capacity",
 "bondy_router.security.rate_limit", [
-  {default, 500}, {datatype, integer}
+  {default, 500}, {datatype, integer},
+  {validators, ["rate_limit_capacity"]}
 ]}.
 
 %% Per-session CALL/PUBLISH/SUBSCRIBE/REGISTER message rate (opt-in; hot path).
@@ -1469,11 +1443,13 @@ end}.
 ]}.
 {mapping, "security.rate_limit.message.rate",
 "bondy_router.security.rate_limit", [
-  {default, 1000}, {datatype, integer}
+  {default, 1000}, {datatype, integer},
+  {validators, ["rate_limit_rate"]}
 ]}.
 {mapping, "security.rate_limit.message.capacity",
 "bondy_router.security.rate_limit", [
-  {default, 2000}, {datatype, integer}
+  {default, 2000}, {datatype, integer},
+  {validators, ["rate_limit_capacity"]}
 ]}.
 
 {translation, "bondy_router.security.rate_limit",
@@ -2397,6 +2373,23 @@ end}.
   {datatype, {flag, on, off}}
 ]}.
 
+%% @doc Whether the authentication freshness fence applies to authentications
+%% that arrive on this listener. With `on' they are subject to the node's
+%% policy (`db.oplog.aae.fence.on_isolation', `db.oplog.aae.fence.max_lag').
+%% With `off' they are always accepted and the policy is not consulted. A
+%% listener has no policy or bound of its own.
+%%
+%% Absent means `on', except on a listener whose services include `admin_api':
+%% there an authentication into the master realm is not fenced and every other
+%% one is. This keeps an operator able to reach a node whose fence is closed.
+%%
+%% Where the fence does not apply, a node that cannot confirm its view of users
+%% and grants with a peer still authenticates, against a view that may miss a
+%% credential or permission change made on another node.
+{mapping, "listeners.$name.auth_fence", "bondy_router.listeners", [
+  {datatype, {flag, on, off}}
+]}.
+
 %% @doc `early' starts the listener before any `normal' one and while the
 %% node still reports `initialising', so liveness and readiness probes answer
 %% before clients are accepted. Absent means `normal'.
@@ -2513,9 +2506,12 @@ end}.
 ]}.
 
 %% @doc The period of time without a session after which the connection is
-%% dropped. Applies to a protocol = bridge_relay listener, which authenticates
-%% the peer router before it may relay anything; other protocols ignore it.
-%% Absent, bondy_bridge_relay_server:init/1 uses 5000 ms.
+%% dropped. For a WAMP client the time starts when a RawSocket connection is
+%% ready (after TLS and the PROXY header), a WebSocket is upgraded, or an HTTP SSE or long-poll transport is
+%% opened; the client gets ABORT wamp.error.timeout before the connection
+%% closes, or, before a RawSocket handshake, only the close. Absent, 30s. A
+%% protocol = bridge_relay listener drops the peer router; absent, 5s.
+%% `infinity' sets no limit.
 {mapping, "listeners.$name.auth_timeout", "bondy_router.listeners", [
   {datatype, [{atom, infinity}, {duration, ms}]}
 ]}.
@@ -2653,10 +2649,11 @@ end}.
   {datatype, integer}
 ]}.
 
-%% @doc HTTP/2 only: maximum number of concurrent streams (requests) a single
-%% client connection may have open. Unbounded concurrent streams let one
-%% connection exhaust the node. Raise it only for trusted, heavily
-%% multiplexing clients.
+%% @doc HTTP/2 only: maximum number of concurrent streams a single client
+%% connection may have open. A request is a stream, and so is a WebSocket,
+%% so this is also the number of WAMP sessions one connection can carry.
+%% Unbounded concurrent streams let one connection exhaust the node. Raise it
+%% only for trusted, heavily multiplexing clients.
 {mapping, "listeners.$name.http.max_concurrent_streams",
 "bondy_router.listeners", [
   {datatype, integer}
@@ -2690,6 +2687,19 @@ end}.
 
 %% @doc Maximum number of empty lines accepted before the request line.
 {mapping, "listeners.$name.http.max_empty_lines", "bondy_router.listeners", [
+  {datatype, integer}
+]}.
+
+%% @doc HTTP/2 only: maximum size of a request's header list, in bytes.
+%% The size of a field is its name length plus its value length plus 32
+%% (RFC 9113 §6.5.2). Bondy Connect advertises the value to the client in
+%% SETTINGS_MAX_HEADER_LIST_SIZE. Cowboy resets a stream whose header list
+%% exceeds it with ENHANCE_YOUR_CALM, so the client gets no HTTP response.
+%% Unset means 32768. Raise it for clients that send large bearer tokens or
+%% cookies over HTTP/2. HTTP/1.1 requests are bounded by
+%% max_header_value_length and its per-header siblings instead.
+{mapping, "listeners.$name.http.max_header_list_size",
+"bondy_router.listeners", [
   {datatype, integer}
 ]}.
 
@@ -2757,6 +2767,12 @@ end}.
 %% that negotiates `http/1.1' or sends no ALPN is served HTTP/1.1 whenever
 %% 1.1 is listed. On a plaintext listener listing 2 enables the HTTP/2
 %% prior-knowledge and Upgrade paths.
+%%
+%% A listener that lists 2 and has a WebSocket service serves WebSocket on
+%% HTTP/2 too. One HTTP/2 connection then carries up to
+%% `listeners.$name.http.max_concurrent_streams' WebSockets, each a session
+%% of its own, so `listeners.$name.max_connections' limits connections and
+%% not sessions.
 {mapping, "listeners.$name.http.versions", "bondy_router.listeners", [
   {datatype, string}
 ]}.
@@ -2959,8 +2975,7 @@ end}.
 ]}.
 
 %% --------------------------------------------------------------------------
-%% Server-sent events carrier. Overrides the global `wamp.sse.*' block for this
-%% listener only.
+%% Server-sent events carrier of this listener.
 %% --------------------------------------------------------------------------
 
 %% @doc Whether SSE keepalive comments are sent.
@@ -2984,8 +2999,7 @@ end}.
 ]}.
 
 %% --------------------------------------------------------------------------
-%% Long-poll carrier. Overrides the global `wamp.longpoll.*' block for this
-%% listener only.
+%% Long-poll carrier of this listener.
 %% --------------------------------------------------------------------------
 
 %% @doc How long a longpoll receive request blocks waiting for messages
@@ -3087,10 +3101,11 @@ end}.
 %% Composed AND
 %% with the node scope (`security.rate_limit.*`) and, where the request
 %% addresses one, the realm's own budgets — a listener budget can only
-%% NARROW what the node admits. A class block's PRESENCE enables it
-%% (per-listener keys are default-free by rule); `enabled = off` inside
-%% the block parks it without deleting the numbers. `rate` is tokens per
-%% SECOND; `capacity` the burst size.
+%% NARROW what the node admits. A class block's PRESENCE enables it, and a
+%% block in force sets both `rate` and `capacity` (per-listener keys are
+%% default-free by rule); `enabled = off` inside the block parks it, with or
+%% without the numbers. `rate` is tokens per SECOND; `capacity` the burst
+%% size.
 %% --------------------------------------------------------------------------
 
 %% @doc Whether this listener's `connection` budget is in force. The block's
@@ -3194,7 +3209,11 @@ end}.
 %% these, for both the boot-time validation and live certificate rotation.
 %% --------------------------------------------------------------------------
 
-%% @doc Path to the server certificate. Required when transport is tls.
+%% @doc Path to the server certificate. Required when transport is tls. The
+%% file holds the certificate first, then its intermediates: Bondy sends
+%% clients the chain this file holds. Bondy reads it and the key file at
+%% start and on bondy.cert_manager.rotate_listener only; call that after
+%% replacing them.
 {mapping, "listeners.$name.tls.certfile", "bondy_router.listeners", [
   {datatype, file}
 ]}.
@@ -3210,22 +3229,22 @@ end}.
 ]}.
 
 %% @doc A comma separated list of TLS protocol versions to support. At the
-%% moment Bondy supports versions 1.2 and 1.3.
+%% moment Bondy supports versions 1.2 and 1.3; new deployments should use 1.3.
+%% Bondy does not serve TLS 1.2 RSA key-exchange suites (TLS_RSA_WITH_*).
 {mapping, "listeners.$name.tls.versions", "bondy_router.listeners", [
   {datatype, string}
 ]}.
 
-%% @doc TLS peer verification mode. Set to verify_peer to request client
-%% certificates (mTLS). On its own verify_peer only REQUESTS one: a client
-%% presenting none still connects. Set fail_if_no_peer_cert to `on' as well to
-%% require it.
+%% @doc TLS peer verification mode. Set to verify_peer to require client
+%% certificates (mTLS), checked against tls.cacertfile. A client presenting
+%% none is refused unless fail_if_no_peer_cert is `off'.
 {mapping, "listeners.$name.tls.verify", "bondy_router.listeners", [
   {datatype, {enum, [verify_peer, verify_none]}}
 ]}.
 
-%% @doc Whether a client that presents no certificate is rejected. Only
-%% meaningful together with tls.verify = verify_peer, which without this
-%% accepts such a client.
+%% @doc Whether a client that presents no certificate is rejected. Defaults to
+%% `on' with tls.verify = verify_peer and `off' with verify_none; `on' with
+%% verify_none is refused.
 {mapping, "listeners.$name.tls.fail_if_no_peer_cert",
 "bondy_router.listeners", [
   {datatype, {flag, on, off}}
@@ -3259,6 +3278,7 @@ end}.
         {["path"], [path]},
         {["services"], [services]},
         {["enabled"], [enabled]},
+        {["auth_fence"], [auth_fence]},
         {["start_phase"], [start_phase]},
         {["ip"], [ip]},
         {["ip_version"], [transport_opts, socket_opts, ip_version]},
@@ -3306,6 +3326,8 @@ end}.
             [protocol_opts, max_cookie_header_value_length]},
         {["http", "max_cookies"], [protocol_opts, max_cookies]},
         {["http", "max_empty_lines"], [protocol_opts, max_empty_lines]},
+        {["http", "max_header_list_size"],
+            [protocol_opts, max_header_list_size]},
         {["http", "max_header_name_length"],
             [protocol_opts, max_header_name_length]},
         {["http", "max_header_value_length"],
@@ -3725,6 +3747,12 @@ end}.
         %% not derived from a difference between the two options.
         (["linger", "timeout"] = Tail, V, Name) ->
             Min(FullKey(Name, Tail), V, -1);
+        %% SETTINGS carries the value as 32 bits. cow_http2 builds that field
+        %% with `<<Value:32>>', which truncates a larger value without error,
+        %% so the advertised limit would differ from the enforced one. Zero
+        %% refuses every request.
+        (["http", "max_header_list_size"] = Tail, V, Name) ->
+            Range(FullKey(Name, Tail), V, 1, 16#ffffffff);
         (["websocket", "deflate", "level"] = Tail, V, Name) ->
             Range(FullKey(Name, Tail), V, 0, 9);
         (["websocket", "deflate", "mem_level"] = Tail, V, Name) ->
@@ -3733,6 +3761,12 @@ end}.
             Range(FullKey(Name, Tail), V, 8, 15);
         (["websocket", "deflate", "client_max_window_bits"] = Tail, V, Name) ->
             Range(FullKey(Name, Tail), V, 8, 15);
+        %% The `rate_limit_rate' and `rate_limit_capacity' bounds, the ones the
+        %% token bucket accepts (see those validators).
+        (["rate_limit", _Class, "rate"] = Tail, V, Name) ->
+            Range(FullKey(Name, Tail), V, 1, 1000000);
+        (["rate_limit", _Class, "capacity"] = Tail, V, Name) ->
+            Range(FullKey(Name, Tail), V, 1, 4611686018);
         (Tail, V, Name) ->
             case lists:member(Tail, PosIntegerPaths) of
                 true -> Min(FullKey(Name, Tail), V, 1);
@@ -3777,6 +3811,30 @@ end}.
         end,
         #{},
         Conf
+    ),
+
+    %% Listener keys have no defaults, so a rate-limit class block in force
+    %% states both numbers; `bondy_rate_limit' holds none to fill in
+    %% (`bondy_conf_schema_SUITE:a_listener_budget_states_its_numbers').
+    ok = maps:foreach(
+        fun(Name, Spec) ->
+            maps:foreach(
+                fun
+                    (_Class, #{enabled := false}) ->
+                        ok;
+                    (_Class, #{rate := _, capacity := _}) ->
+                        ok;
+                    (Class, #{}) ->
+                        cuttlefish:invalid(
+                            "listeners." ++ Name ++ ".rate_limit." ++
+                                atom_to_list(Class) ++
+                                " must set both rate and capacity"
+                        )
+                end,
+                maps:get(rate_limit, Spec, #{})
+            )
+        end,
+        Specs
     ),
 
     %% Sorted by name so the rendered inventory is stable across renders of the
@@ -3874,7 +3932,9 @@ end}.
   {default, on}
 ]}.
 
-%% How will Bondy store the retained messages.
+%% Has no effect. Bondy stores retained messages in a durable table whatever
+%% this says (bondy_namespace_catalog, `retained_messages'), so they survive a
+%% restart. Kept so that a bondy.conf that sets it still starts.
 {mapping, "wamp.message_retention.storage_type",
 "bondy_router.wamp_message_retention.storage_type", [
   {default, ram},
@@ -4080,14 +4140,20 @@ end}.
 
 %% @doc Defines whether this node runs as a member of a cluster. When off the
 %% node is standalone: the cluster peer service is not started, so the node
-%% listens on no cluster port.
+%% listens on no cluster port. When on, the node refuses to start unless its
+%% peer listener authenticates peers: set `cluster.peer_auth.methods`, or
+%% mutual TLS with `cluster.tls.*`.
 {mapping, "cluster.enabled", "bondy_cluster.enabled", [
   {default, on},
   {datatype, flag}
 ]}.
 
-%% @doc Defines whether a Bondy node should perform a cluster leave operation
-%% automatically when it is being shutdown.
+%% @doc Defines whether a Bondy node leaves the cluster when it shuts down
+%% gracefully. A node that leaves while another member is up writes the file
+%% left_cluster in platform_data_dir, and refuses to start with that data
+%% while cluster.enabled is on: empty platform_data_dir to bring it back. Turn
+%% this on only for a node you are decommissioning, never for a node that
+%% restarts with its data directory.
 {mapping, "cluster.automatic_leave",
 "bondy_router.automatic_leave", [
   {default, off},
@@ -4101,6 +4167,9 @@ end}.
 %% - 192.168.50.174:18086, 192.168.50.180:18086
 %% - [192.168.50.174:18086, 192.168.50.180:18086]
 %%
+%% Write an IPv6 address with its port, as [address]:port, for example
+%% [fd00::1]:18086.
+%%
 %% If this option is provided Partisan will ignore 'cluster.peer_port' but notice that the value for peer port is still required for some discovery strategies used by partisan_peer_discovery_agent e.g. dns discovery which
 {mapping, "cluster.listen_addresses",
 "partisan.listen_addrs", [
@@ -4109,48 +4178,81 @@ end}.
 
 
 {translation,
-
   "partisan.listen_addrs",
-  fun(Conf0) ->
-      Conf = cuttlefish_variable:filter_by_prefix(
-        "cluster.listen_addresses", Conf0
+  fun(Conf) ->
+    %% The brackets around the whole value are list brackets when what they
+    %% enclose has balanced brackets of its own: `[[::1]:18086]` is a list and
+    %% `[::1]:18086, [::2]:18086` is not.
+    Balanced = fun(Str) ->
+      Depth = lists:foldl(
+        fun
+          (_, unbalanced) -> unbalanced;
+          ($[, D) -> D + 1;
+          ($], 0) -> unbalanced;
+          ($], D) -> D - 1;
+          (_, D) -> D
+        end,
+        0,
+        Str
       ),
-
-      Parse = fun(Val, ForceList) ->
-         case string:split(Val, ",") of
-            [Val] when ForceList == true ->
-              [list_to_binary(Val)];
-            [Val] when ForceList == false ->
-              list_to_binary(Val);
-            L when is_list(L) ->
-              [list_to_binary(E) || E <- L]
-          end
-      end,
-
-      lists:foldl(
-          fun
-            ({["cluster", "listen_addresses"], Value0}, Acc) ->
-              %% Remove empty spaces
-              Value1 = unicode:characters_to_list(
-                string:replace(Value0, " ", "", all)
-              ),
-              %% parse list
-              case string:trim(Value1, both, "[]") of
-                Value1 ->
-                  %% No list, but maybe list without [ ]
-                  [Parse(Value1, false) | Acc];
-                Trimmed ->
-                  %% A list
-                  [Parse(Trimmed, true) | Acc]
-              end;
-
-            ({["cluster", "listen_addresses"], Value}, Acc) ->
-              [list_to_binary(Value) | Acc]
-
-          end,
-          [],
-          Conf
+      Depth =:= 0
+    end,
+    Unwrap = fun(Str) ->
+      case Str of
+        [$[ | Rest] when Rest =/= [] ->
+          Inner = lists:droplast(Rest),
+          case lists:last(Rest) =:= $] andalso Balanced(Inner) of
+            true -> Inner;
+            false -> Str
+          end;
+        _ ->
+          Str
+      end
+    end,
+    Invalid = fun(Addr) ->
+      cuttlefish:invalid(
+        "cluster.listen_addresses has the invalid address '" ++ Addr ++
+          "'; write an IPv6 address as [address]:port"
       )
+    end,
+    %% An IPv4 address goes to Partisan as text, as it always did. Partisan
+    %% splits text at the first colon, so an IPv6 address goes as a tuple.
+    Parse = fun
+      ([$[ | Rest] = Addr) ->
+        case string:split(Rest, "]:") of
+          [IP, Port] ->
+            %% Two opening braces in a row must appear in this file only
+            %% around a release variable: the release build reads the file as
+            %% a template and takes them for a tag.
+            %% `bondy_conf_schema_SUITE:schema_braces_are_release_variables/1`
+            %% checks every schema file.
+            case inet:parse_ipv6strict_address(IP) of
+              {ok, Tuple} ->
+                case string:to_integer(Port) of
+                  {N, []} when N > 0 andalso N < 65536 -> {Tuple, N};
+                  _ -> Invalid(Addr)
+                end;
+              _ ->
+                Invalid(Addr)
+            end;
+          _ ->
+            Invalid(Addr)
+        end;
+      (Addr) ->
+        case length(string:split(Addr, ":", all)) of
+          N when N =< 2 andalso Addr =/= [] -> list_to_binary(Addr);
+          _ -> Invalid(Addr)
+        end
+    end,
+    case cuttlefish:conf_get("cluster.listen_addresses", Conf, undefined) of
+      undefined ->
+        [];
+      Value0 ->
+        Value = Unwrap(
+          unicode:characters_to_list(string:replace(Value0, " ", "", all))
+        ),
+        [Parse(Addr) || Addr <- string:split(Value, ",", all)]
+    end
   end
 }.
 
@@ -4449,9 +4551,10 @@ end}.
 %% cluster.peer_discovery.config.keyA = valueA
 %% cluster.peer_discovery.config.keyB = valueB
 %%
-%% Example: Using arrays
-%% cluster.peer_discovery.config.keyA._ = value1
-%% cluster.peer_discovery.config.keyA._ = value2
+%% Example: Using arrays. Each item has a name of its own; two lines with
+%% the same name are one key, and only the last of them is read.
+%% cluster.peer_discovery.config.keyA.1 = value1
+%% cluster.peer_discovery.config.keyA.2 = value2
 %%
 %% Refer to each strategy documentation
 {mapping,
@@ -4540,20 +4643,249 @@ end}.
   {datatype, {duration, ms}}
 ]}.
 
-%% @doc C-1 safety gate. The Partisan peer plane is plaintext + unauthenticated
-%% by default (`cluster.tls.enabled = off`, and `verify_none` even when TLS is
-%% on) — an on-path attacker can read/modify replicated credentials and realm
-%% signing keys, and a rogue peer can inject security state. When auto-clustering
-%% is configured (`cluster.peer_discovery.enabled = on`) but the peer plane is
-%% insecure, Bondy REFUSES to start. Set this to `on` to acknowledge the risk and
-%% downgrade the refusal to a startup warning (e.g. a properly network-isolated
-%% cluster). The secure fix is `cluster.tls.enabled = on` with
-%% `cluster.tls.{server,client}.verify = verify_peer` and a private cluster CA.
-{mapping, "cluster.tls.allow_insecure",
-"bondy_router.cluster.tls.allow_insecure", [
-  {default, "off"},
-  {datatype, flag}
+%% @doc The peer authentication methods this node accepts, strongest first,
+%% as a comma-separated list. A peer proves it holds the key of a method
+%% before the node reads any other frame from it.
+%%
+%% Methods:
+%% - hmac_secret: one shared key, `cluster.peer_auth.secret`.
+%% - gossip_keyring: shared keys that rotate, `cluster.peer_auth.keyring`.
+%% - cryptosign: an Ed25519 key per node, `cluster.peer_auth.cryptosign.*`.
+%% - anonymous: no authentication. A list that contains it admits every peer.
+%%
+%% Set the same methods and keys on every node of the cluster.
+%%
+%% Peer authentication does not encrypt or sign the traffic that follows it.
+%% Someone on the network path between two nodes can read that traffic and
+%% add frames to it. Use it alone only on a private network; elsewhere, also
+%% set `cluster.tls.enabled = on`.
+%%
+%% Bondy REFUSES to start a node with `cluster.enabled = on` whose peer
+%% listener admits peers that have not authenticated, whatever address the
+%% listener binds, loopback included.
+%%
+%% The listener admits only authenticated peers when this list is set and
+%% does not contain `anonymous`, or when `cluster.tls.enabled = on` with
+%% `cluster.tls.{server,client}.verify = verify_peer` and a private cluster
+%% CA. A node with `cluster.enabled = off` starts no peer listener and is not
+%% gated.
+{mapping, "cluster.peer_auth.methods",
+"partisan.peer_auth_methods", [
+  {datatype, string},
+  {commented, "hmac_secret"}
 ]}.
+
+{translation, "partisan.peer_auth_methods",
+  fun(Conf) ->
+    Method = fun
+      ("hmac_secret") -> hmac_secret;
+      ("gossip_keyring") -> gossip_keyring;
+      ("cryptosign") -> cryptosign;
+      ("anonymous") -> anonymous;
+      (Other) -> cuttlefish:invalid("invalid peer authentication method " ++ Other)
+    end,
+    case cuttlefish:conf_get("cluster.peer_auth.methods", Conf, undefined) of
+      undefined ->
+        cuttlefish:unset();
+      Value ->
+        [Method(string:trim(M)) || M <- string:split(Value, ",", all)]
+    end
+  end
+}.
+
+%% @doc The shared key of the `hmac_secret` method: at least 16 bytes, with no
+%% whitespace. Use 32 random bytes in hexadecimal, for example the output of
+%% `openssl rand -hex 32`.
+{mapping, "cluster.peer_auth.secret",
+"partisan.peer_auth_secret", [
+  {datatype, string},
+  {commented, "<64 hexadecimal characters>"}
+]}.
+
+{translation, "partisan.peer_auth_secret",
+  fun(Conf) ->
+    IsKey = fun(K) ->
+      length(K) >= 16 andalso lists:all(fun(C) -> C > 32 andalso C < 127 end, K)
+    end,
+    Methods = cuttlefish:conf_get("cluster.peer_auth.methods", Conf, undefined),
+    case cuttlefish:conf_get("cluster.peer_auth.secret", Conf, undefined) of
+      undefined ->
+        cuttlefish:unset();
+      _ when Methods =:= undefined ->
+        cuttlefish:invalid(
+          "cluster.peer_auth.secret is set and cluster.peer_auth.methods is not"
+        );
+      Value ->
+        case IsKey(Value) of
+          true ->
+            list_to_binary(Value);
+          false ->
+            cuttlefish:invalid(
+              "cluster.peer_auth.secret must be at least 16 printable ASCII"
+              " characters with no whitespace"
+            )
+        end
+    end
+  end
+}.
+
+%% @doc The shared keys of the `gossip_keyring` method, as a comma-separated
+%% list. Each key is at least 16 bytes, with no whitespace and no comma. The
+%% node signs with the first key and accepts a proof made with any key.
+%%
+%% To rotate: add the new key at the end on every node, then move it to the
+%% front on every node, then remove the old key on every node.
+{mapping, "cluster.peer_auth.keyring",
+"partisan.peer_auth_keyring", [
+  {datatype, string},
+  {commented, "<key>, <key>"}
+]}.
+
+{translation, "partisan.peer_auth_keyring",
+  fun(Conf) ->
+    IsKey = fun(K) ->
+      length(K) >= 16 andalso lists:all(fun(C) -> C > 32 andalso C < 127 end, K)
+    end,
+    Methods = cuttlefish:conf_get("cluster.peer_auth.methods", Conf, undefined),
+    case cuttlefish:conf_get("cluster.peer_auth.keyring", Conf, undefined) of
+      undefined ->
+        cuttlefish:unset();
+      _ when Methods =:= undefined ->
+        cuttlefish:invalid(
+          "cluster.peer_auth.keyring is set and cluster.peer_auth.methods is not"
+        );
+      Value ->
+        Keys = [string:trim(K) || K <- string:split(Value, ",", all)],
+        case lists:all(IsKey, Keys) of
+          true ->
+            [list_to_binary(K) || K <- Keys];
+          false ->
+            cuttlefish:invalid(
+              "each key of cluster.peer_auth.keyring must be at least 16"
+              " printable ASCII characters with no whitespace"
+            )
+        end
+    end
+  end
+}.
+
+%% @doc The private Ed25519 key of this node for the `cryptosign` method, as
+%% 64 hexadecimal characters. Each node has its own key, and the other nodes
+%% list its public key under `cluster.peer_auth.cryptosign.trusted_peers`.
+{mapping, "cluster.peer_auth.cryptosign.private_key",
+"partisan.peer_auth_cryptosign", [
+  {datatype, string},
+  {commented, "<64 hexadecimal characters>"}
+]}.
+
+%% @doc The name of a node whose public key follows in `public_key`, for
+%% example `bondy@node2.internal`. `$id` is any label, such as `1`, `2`.
+{mapping, "cluster.peer_auth.cryptosign.trusted_peers.$id.node",
+"partisan.peer_auth_cryptosign", [
+  {datatype, string}
+]}.
+
+%% @doc The public Ed25519 key of the node named in `node`, as 64
+%% hexadecimal characters. Under `cryptosign` a node admits only the peers it
+%% lists, each with the key it lists.
+{mapping, "cluster.peer_auth.cryptosign.trusted_peers.$id.public_key",
+"partisan.peer_auth_cryptosign", [
+  {datatype, string}
+]}.
+
+{translation, "partisan.peer_auth_cryptosign",
+  fun(Conf) ->
+    Prefix = ["cluster", "peer_auth", "cryptosign"],
+    IsKey = fun(K) ->
+      length(K) =:= 64 andalso
+        lists:all(
+          fun(C) ->
+            (C >= $0 andalso C =< $9) orelse (C >= $a andalso C =< $f)
+              orelse (C >= $A andalso C =< $F)
+          end,
+          K
+        )
+    end,
+    Methods = cuttlefish:conf_get("cluster.peer_auth.methods", Conf, undefined),
+    Listed =
+      Methods =/= undefined andalso
+        lists:member(
+          "cryptosign",
+          [string:trim(M) || M <- string:split(Methods, ",", all)]
+        ),
+    Private = cuttlefish:conf_get(Prefix ++ ["private_key"], Conf, undefined),
+    Ids = lists:usort([
+      Id
+     || {[_, _, _, "trusted_peers", Id, _], _} <-
+          cuttlefish_variable:filter_by_prefix(
+            Prefix ++ ["trusted_peers"], Conf
+          )
+    ]),
+    Peer = fun(Id) ->
+      Get = fun(F) ->
+        cuttlefish:conf_get(Prefix ++ ["trusted_peers", Id, F], Conf, undefined)
+      end,
+      case {Get("node"), Get("public_key")} of
+        {undefined, _} ->
+          cuttlefish:invalid(
+            "cluster.peer_auth.cryptosign.trusted_peers." ++ Id ++
+              " has no node"
+          );
+        {_, undefined} ->
+          cuttlefish:invalid(
+            "cluster.peer_auth.cryptosign.trusted_peers." ++ Id ++
+              " has no public_key"
+          );
+        {Node, Public} ->
+          case IsKey(Public) of
+            true ->
+              {list_to_binary(Node), list_to_binary(Public)};
+            false ->
+              cuttlefish:invalid(
+                "cluster.peer_auth.cryptosign.trusted_peers." ++ Id ++
+                  ".public_key must be 64 hexadecimal characters"
+              )
+          end
+      end
+    end,
+    case {Listed, Private, Ids} of
+      {false, undefined, []} ->
+        cuttlefish:unset();
+      {false, _, _} ->
+        cuttlefish:invalid(
+          "cluster.peer_auth.cryptosign.* is set and cluster.peer_auth.methods"
+          " does not list cryptosign"
+        );
+      {true, undefined, _} ->
+        cuttlefish:invalid(
+          "cluster.peer_auth.methods lists cryptosign and"
+          " cluster.peer_auth.cryptosign.private_key is not set"
+        );
+      {true, _, []} ->
+        cuttlefish:invalid(
+          "cluster.peer_auth.methods lists cryptosign and"
+          " cluster.peer_auth.cryptosign.trusted_peers is empty"
+        );
+      {true, _, _} ->
+        Peers = [Peer(Id) || Id <- Ids],
+        Unique = maps:from_list(Peers),
+        case {IsKey(Private), maps:size(Unique) =:= length(Peers)} of
+          {false, _} ->
+            cuttlefish:invalid(
+              "cluster.peer_auth.cryptosign.private_key must be 64"
+              " hexadecimal characters"
+            );
+          {true, false} ->
+            cuttlefish:invalid(
+              "cluster.peer_auth.cryptosign.trusted_peers names a node"
+              " more than once"
+            );
+          {true, true} ->
+            #{private_key => list_to_binary(Private), trusted_peers => Unique}
+        end
+    end
+  end
+}.
 
 %% @doc If the `off' value is provided, it does nothing and the configuration
 %% will use any value provided by cluster.tls.server.cacertfile.
@@ -4793,6 +5125,24 @@ end}.
   "pos_integer",
   "greater than 1",
   fun(Size) -> Size >= 1 end
+}.
+
+%% The bounds `bondy_regulator_rate_limit:check/1` puts on a token bucket, in
+%% tokens per second. The bucket takes at most 10^6 tokens per second. At 1 token
+%% per second, the slowest integer rate, each token is 10^9 ns of refill, and
+%% capacity times that must not exceed 2^62 ns, so capacity is at most
+%% 4611686018 at any integer rate
+%% (`bondy_rate_limit_test:schema_bounds_are_the_bucket_bounds`).
+{validator,
+  "rate_limit_rate",
+  "an integer from 1 to 1000000",
+  fun(N) -> N >= 1 andalso N =< 1000000 end
+}.
+
+{validator,
+  "rate_limit_capacity",
+  "an integer from 1 to 4611686018",
+  fun(N) -> N >= 1 andalso N =< 4611686018 end
 }.
 
 {validator,

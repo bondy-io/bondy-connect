@@ -13,14 +13,31 @@ Handles the packing/unpacking and encoding/decoding of WAMP messages.
 -export([unpack/1]).
 -export([encode/2]).
 -export([encode/3]).
+-export([try_encode/2]).
+-export([has_payload/1]).
+-export([for_encoding/2]).
 -export([decode/2]).
 -export([decode/3]).
 -export([opts/2]).
 -export([format_datetime/1]).
+-export([is_key_value_list/1]).
 -export([is_encoding/1]).
 
 -export([message_name/1]).
 -export([decode_message_name/2]).
+
+%% The message types that carry a payload.
+-type payload_message() ::
+    wamp_call()
+    | wamp_error()
+    | wamp_event()
+    | wamp_invocation()
+    | wamp_publish()
+    | wamp_result()
+    | wamp_yield().
+
+%% The encodings a session negotiates (the batched ones are refused).
+-type session_encoding() :: json | cbor | msgpack | erl | bert.
 
 %% =============================================================================
 %% API
@@ -83,17 +100,18 @@ encode(Message0, Enc) when is_tuple(Message0) ->
     case bondy_wamp_message:partial(Message0) of
         undefined ->
             encode(pack(Message0), Enc);
-        {Enc, Tail} ->
-            Head = pack(Message0),
-            case Enc of
-                json -> bondy_wamp_json:encode_with_tail(Head, Tail);
-                cbor -> bondy_wamp_cbor:encode_with_tail(Head, Tail)
-            end;
-        {OtherEnc, _Tail} when Enc =/= OtherEnc ->
-            %% Here we are forced to decode (what we avoided before) and
-            %% encode in a different format.
-            Message = bondy_wamp_message:decode_partial(Message0),
-            encode(pack(Message), Enc)
+        {json, Tail} when Enc =:= json ->
+            bondy_wamp_json:encode_with_tail(
+                pack(Message0), Tail, [{wamp_binary, true} | opts(Enc, encode)]
+            );
+        {cbor, Tail, Count} when Enc =:= cbor ->
+            bondy_wamp_cbor:encode_with_tail(
+                pack(Message0), Tail, Count, opts(Enc, encode)
+            );
+        {json, _} when Enc =/= json ->
+            encode_decoded(Message0, Enc);
+        {cbor, _, _} when Enc =/= cbor ->
+            encode_decoded(Message0, Enc)
     end;
 encode(Message, erl = Enc) when is_list(Message) ->
     encode(Message, Enc, opts(Enc, encode));
@@ -108,6 +126,152 @@ encode(Message, bert = Enc) when is_list(Message) ->
 encode(Message, Format) when is_list(Message) ->
     error({unsupported_encoding, Format}).
 
+-doc """
+Encode a WAMP record with `encode/2`, or refuse it with
+`{error, {unencodable, Enc}}` when it holds a term `Enc` cannot write.
+
+The function recognises such a term by the exception the serializer raises
+for it:
+
+- json raises `{unsupported_type, _}` or `function_clause` in module
+  `json`. A binary that is not valid UTF-8 is not such a term: json writes it
+  in the WAMP form for binary data (`bondy_wamp_json`);
+- msgpack and cbor raise `{badarg, _}`;
+- msgpack and cbor raise `badarg` from `erlang:length/1` for an improper
+  list.
+
+Any other exception propagates: the `badarg` raised for a term that is not a
+WAMP record, the bare `badarg` raised when a hand-built partial does not
+decode, and the bare `badarg` `erl` raises for an improper list, which no
+decoder builds. `bondy_wamp_encoding_SUITE` measures both sides on OTP 29.
+""".
+-spec try_encode(wamp_message(), encoding()) ->
+    {ok, iodata()} | {error, {unencodable, encoding()}}.
+
+try_encode(Message, Enc) ->
+    classified(fun() -> encode(Message, Enc) end, Enc).
+
+-doc """
+Returns `true` if `Message` carries a payload: a partial, or decoded
+arguments for which `pack/1` writes at least one element (`[]` and an empty
+map count as none). Takes constant time.
+
+A partial always holds a payload: ingress keeps none for a frame without
+arguments, and `bondy_wamp_message:from_external/1` drops an empty one.
+""".
+-spec has_payload(payload_message()) -> boolean().
+
+has_payload(Message) ->
+    case bondy_wamp_message:partial(Message) of
+        undefined ->
+            {Args, KWArgs} = decoded_args(Message),
+            pack_optionals(Args, KWArgs, #{}) =/= [];
+        _ ->
+            true
+    end.
+
+-doc """
+Returns `Message` with its payload in the form `Enc` writes cheapest, for a
+message sent to many peers that use `Enc`:
+
+- json, cbor: a partial in `Enc` (the argument when it already is one; the
+  payload encoded once otherwise, decoded first when it is a partial in the
+  other encoding);
+- msgpack, erl, bert: the payload decoded.
+
+A message without a payload (`has_payload/1`) is returned unchanged.
+Encoding the EVENT built from the result gives the bytes of encoding the
+EVENT built from the decoded message, except when `Message` already holds a
+partial in `Enc`: its bytes are kept as they arrived.
+
+For json and cbor, returns `{error, {unencodable, Enc}}` when the payload
+holds a term `Enc` cannot write, by the rule of `try_encode/2`. Other
+exceptions propagate, as from `try_encode/2`.
+""".
+-spec for_encoding(payload_message(), session_encoding()) ->
+    {ok, payload_message()} | {error, {unencodable, json | cbor}}.
+
+for_encoding(Message, Enc) ->
+    case has_payload(Message) of
+        true -> payload_for(bondy_wamp_message:partial(Message), Message, Enc);
+        false -> {ok, Message}
+    end.
+
+%% @private
+payload_for({json, _}, Message, json) ->
+    {ok, Message};
+payload_for({cbor, _, _}, Message, cbor) ->
+    {ok, Message};
+payload_for(_, Message, Enc) when Enc =:= json; Enc =:= cbor ->
+    Decoded = bondy_wamp_message:decode_partial(Message),
+    {Args, KWArgs} = decoded_args(Decoded),
+    Items = pack_optionals(Args, KWArgs, #{}),
+    case classified(fun() -> tail(Items, Enc) end, Enc) of
+        {ok, Partial} ->
+            {ok, bondy_wamp_message:set_partial(Decoded, Partial)};
+        {error, _} = Error ->
+            Error
+    end;
+payload_for(undefined, Message, Enc) when
+    Enc =:= msgpack; Enc =:= erl; Enc =:= bert
+->
+    {ok, Message};
+payload_for(_, Message, Enc) when
+    Enc =:= msgpack; Enc =:= erl; Enc =:= bert
+->
+    {ok, bondy_wamp_message:decode_partial(Message)}.
+
+%% @private
+%% The tail in the shape ingress keeps for the same bytes: for JSON, the
+%% encoded list without its opening `[`; for CBOR, the items without the
+%% array header, with their count.
+tail(Items, json) ->
+    <<"[", Tail/binary>> = iolist_to_binary(
+        encode(Items, json, opts(json, encode))
+    ),
+    {json, Tail};
+tail(Items, cbor) ->
+    Count = length(Items),
+    Header = 16#80 + Count,
+    <<Header, Tail/binary>> = iolist_to_binary(
+        encode(Items, cbor, opts(cbor, encode))
+    ),
+    {cbor, Tail, Count}.
+
+%% @private
+decoded_args(#call{args = A, kwargs = K}) -> {A, K};
+decoded_args(#error{args = A, kwargs = K}) -> {A, K};
+decoded_args(#event{args = A, kwargs = K}) -> {A, K};
+decoded_args(#invocation{args = A, kwargs = K}) -> {A, K};
+decoded_args(#publish{args = A, kwargs = K}) -> {A, K};
+decoded_args(#result{args = A, kwargs = K}) -> {A, K};
+decoded_args(#yield{args = A, kwargs = K}) -> {A, K}.
+
+%% @private
+%% The rule of `try_encode/2`, applied to the encode `Encode` runs.
+classified(Encode, Enc) ->
+    try Encode() of
+        IOData ->
+            {ok, IOData}
+    catch
+        error:{unsupported_type, _} ->
+            {error, {unencodable, Enc}};
+        error:function_clause:Stacktrace ->
+            [{Mod, _, _, _} | _] = Stacktrace,
+            case Mod =:= json of
+                true -> {error, {unencodable, Enc}};
+                false -> erlang:raise(error, function_clause, Stacktrace)
+            end;
+        error:{badarg, _} ->
+            {error, {unencodable, Enc}};
+        error:badarg:Stacktrace ->
+            [{Mod, Name, _, _} | _] = Stacktrace,
+            case {Mod, Name} =:= {erlang, length} of
+                true -> {error, {unencodable, Enc}};
+                false -> erlang:raise(error, badarg, Stacktrace)
+            end
+    end.
+
 -spec encode(wamp_message() | list(), encoding(), Opts :: list()) ->
     iodata() | no_return().
 
@@ -118,13 +282,30 @@ encode(Message, erl, Opts) when is_list(Message) ->
 encode(Message, bert, _) when is_list(Message) ->
     bert:encode(Message);
 encode(Message, json, Opts) when is_list(Message) ->
-    bondy_wamp_json:encode(Message, Opts);
+    bondy_wamp_json:encode(Message, [{wamp_binary, true} | Opts]);
 encode(Message, cbor, Opts) when is_list(Message) ->
     bondy_wamp_cbor:encode(Message, Opts);
 encode(Message, msgpack, _) when is_list(Message) ->
     bondy_msgpack:encode(Message, fun msgpack_encode/2);
 encode(Message, Format, _) when is_list(Message) ->
     error({unsupported_encoding, Format}).
+
+-doc """
+Returns `true` if `Term` is a key-value list.
+
+A key-value list is a proper, non-empty list in which every element is a pair.
+The key of each pair is a binary, an atom, an integer or a float. The
+serializers write a key-value list as a map. A list that only starts with such
+a pair is not a key-value list, and the serializers write it as a list.
+""".
+-spec is_key_value_list(term()) -> boolean().
+
+is_key_value_list([{K, _}]) when ?IS_KEY_VALUE_KEY(K) ->
+    true;
+is_key_value_list([{K, _} | Rest]) when ?IS_KEY_VALUE_KEY(K) ->
+    is_key_value_list(Rest);
+is_key_value_list(_) ->
+    false.
 
 -doc """
 Formats a `calendar:datetime()` as the RFC 3339 UTC string a WAMP peer
@@ -495,7 +676,7 @@ unpack([?YIELD, ReqId, Options, Args, KWArgs]) when
 unpack({Head, {json, _} = Partial}) ->
     M = unpack(Head),
     bondy_wamp_message:set_partial(M, Partial);
-unpack({Head, {cbor, _} = Partial}) ->
+unpack({Head, {cbor, _, _} = Partial}) ->
     M = unpack(Head),
     bondy_wamp_message:set_partial(M, Partial);
 unpack(M) ->
@@ -689,7 +870,9 @@ request_info([?INVOCATION, ReqId | _]) ->
     #{request_type => ?INVOCATION, request_id => ReqId};
 request_info([?YIELD, ReqId | _]) ->
     #{request_type => ?YIELD, request_id => ReqId};
-request_info({Head, {_Enc, Tail}}) when is_binary(Tail) ->
+request_info({Head, {json, Tail}}) when is_binary(Tail) ->
+    request_info(Head);
+request_info({Head, {cbor, Tail, _}}) when is_binary(Tail) ->
     request_info(Head).
 
 %% =============================================================================
@@ -697,12 +880,21 @@ request_info({Head, {_Enc, Tail}}) when is_binary(Tail) ->
 %% =============================================================================
 
 %% @private
+%% A partial message to a peer of another encoding: the payload is decoded
+%% (what partial decoding avoided) and the whole message encoded in `Enc`.
+encode_decoded(Message0, Enc) ->
+    encode(pack(bondy_wamp_message:decode_partial(Message0)), Enc).
+
+%% @private
 msgpack_encode({{Y, M, D}, {H, Mi, S}}, _Encode) when
     ?IS_DATETIME(Y, M, D, H, Mi, S)
 ->
     bondy_msgpack:encode_string(format_datetime({{Y, M, D}, {H, Mi, S}}));
 msgpack_encode([{K, _} | _] = Value, Encode) when ?IS_KEY_VALUE_KEY(K) ->
-    bondy_msgpack:encode_key_value_list(Value, Encode);
+    case is_key_value_list(Value) of
+        true -> bondy_msgpack:encode_key_value_list(Value, Encode);
+        false -> bondy_msgpack:encode_value(Value, Encode)
+    end;
 msgpack_encode(Value, Encode) ->
     bondy_msgpack:encode_value(Value, Encode).
 
@@ -778,7 +970,7 @@ message_name(?YIELD) -> yield.
 %% @private
 -spec json_decode(binary(), [bondy_wamp_json:decode_opt()]) ->
     term()
-    | {Head :: list(), {encoding(), Tail :: binary()}}
+    | {Head :: list(), {json, Tail :: binary()}}
     | no_return().
 
 json_decode(Term, Opts) ->
@@ -808,15 +1000,17 @@ maybe_partial_json_decode(Bin, Opts) when is_binary(Bin) ->
     bondy_wamp_json:decode(Bin, Opts).
 
 %% @private
-partial(Enc, {Head, Tail}) ->
-    {Head, {Enc, Tail}};
+partial(json, {Head, Tail}) ->
+    {Head, {json, Tail}};
+partial(cbor, {Head, Tail, Count}) ->
+    {Head, {cbor, Tail, Count}};
 partial(_, Message) when is_list(Message) ->
     Message.
 
 %% @private
 -spec cbor_decode(binary(), [bondy_wamp_json:decode_opt()]) ->
     term()
-    | {Head :: list(), {encoding(), Tail :: binary()}}
+    | {Head :: list(), {cbor, Tail :: binary(), Count :: 1..2}}
     | no_return().
 
 cbor_decode(Term, Opts) ->

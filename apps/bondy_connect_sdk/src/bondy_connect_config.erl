@@ -241,16 +241,21 @@ validate_ping(Spec) ->
 %% consumed by `bondy_connect_load:new/1'. Recognised keys:
 %% `max_concurrency', the per-connection in-flight cap (non-neg int; `0' =
 %% unlimited), and `rate', a `bondy_regulator_rate_limit' token-bucket spec
-%% (a map the regulator validates when the bucket is built). Both are
-%% optional; an absent `handler' means unlimited concurrency and no rate
-%% limit. Unknown keys are rejected so typos surface early.
+%% (`rate' in tokens per second, `capacity' the burst). `rate' is checked with
+%% the defaults the connection will merge into it
+%% (`bondy_connect_load:check_rate/1'), so a spec the bucket cannot hold is
+%% refused here, not in the connection process
+%% (`bondy_connect_resilience_SUITE:config_handler_rate_is_checked_when_configured').
+%% Both are optional; an absent `handler' means unlimited concurrency and no
+%% rate limit. Unknown keys are rejected so typos surface early.
 validate_handler(#{handler := H}) when is_map(H) ->
     _ = maps:foreach(
         fun
             (max_concurrency, V) ->
                 is_non_neg_int(V) orelse bad(handler, max_concurrency, V);
             (rate, V) ->
-                is_map(V) orelse bad(handler, rate, V);
+                is_map(V) andalso bondy_connect_load:check_rate(V) =:= ok orelse
+                    bad(handler, rate, V);
             (K, _V) ->
                 throw({unknown_option, handler, K})
         end,

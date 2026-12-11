@@ -322,6 +322,7 @@ another register request second might be permissible immediately.
 -export([is_feature_implemented/1]).
 -export([register/3]).
 -export([register/4]).
+-export([reserved_namespace/1]).
 -export([unregister/2]).
 
 -ifdef(TEST).
@@ -538,12 +539,9 @@ register(Procedure, Opts0, RealmUri, Ref) ->
             Error
     end.
 
--spec unregister(RegId :: id(), bondy_context:t() | uri()) ->
+-spec unregister(RegId :: id(), RealmUri :: uri()) ->
     ok | {error, not_found}.
 
-unregister(RegId, Ctxt) when is_map(Ctxt) ->
-    RealmUri = bondy_context:realm_uri(Ctxt),
-    unregister(RegId, RealmUri);
 unregister(RegId, RealmUri) when is_binary(RealmUri) ->
     case bondy_registry:lookup(registration, RealmUri, RegId) of
         {error, not_found} = Error ->
@@ -632,7 +630,7 @@ defines no ERROR for a CANCEL. The failure is logged and the call continues
 (`bondy_connect_cancel_SUITE:a_refused_cancel_leaves_the_call_running`).
 """.
 -spec forward(M :: wamp_message(), Ctxt :: map()) ->
-    ok | {stop, wamp_abort()}.
+    ok | {reply, wamp_registered()} | {stop, wamp_abort()}.
 
 forward(M, Ctxt) ->
     try
@@ -724,15 +722,23 @@ forward(#cancel{} = M, _Addressed, #{from := Caller} = Opts) ->
 
             case interruptible(Callee) of
                 true ->
-                    InvocationId =
-                        bondy_rpc_promise:invocation_id(Promise),
-                    Interrupt = bondy_wamp_message:interrupt(
-                        InvocationId, maps:with([mode], M#cancel.options)
-                    ),
-                    {To, SendOpts} = bondy_router_peer:prepare_send(
-                        Callee, #{from => Caller}
-                    ),
-                    bondy_router_peer:send(RealmUri, To, Interrupt, SendOpts);
+                    case first_interrupt(Mode, Promise) of
+                        true ->
+                            InvocationId =
+                                bondy_rpc_promise:invocation_id(Promise),
+                            Interrupt = bondy_wamp_message:interrupt(
+                                InvocationId,
+                                maps:with([mode], M#cancel.options)
+                            ),
+                            {To, SendOpts} = bondy_router_peer:prepare_send(
+                                Callee, #{from => Caller}
+                            ),
+                            bondy_router_peer:send(
+                                RealmUri, To, Interrupt, SendOpts
+                            );
+                        false ->
+                            ok
+                    end;
                 false when Mode == kill ->
                     %% `skip`: the caller's node is waiting for this node to
                     %% settle the call, so the ERROR goes back the way a
@@ -1340,9 +1346,7 @@ do_forward(#yield{} = M, Ctxt0) ->
                 error ->
                     no_matching_promise(M)
             end
-    end,
-
-    ok;
+    end;
 do_forward(#error{request_type = ?INVOCATION} = M, Ctxt0) ->
     %% We match the ERROR with the original INVOCATION
     %% using the request_id, and with that match the CALL request_id
@@ -1599,13 +1603,18 @@ handle_cancel_local(#cancel{} = M, Ctxt0, kill, CancelOpts) ->
 
         case interruptible(Callee) of
             true ->
-                Via = bondy_rpc_promise:via(Promise),
-                SendOpts0 = #{from => Caller, via => Via},
-                {To, SendOpts} = bondy_router_peer:prepare_send(
-                    Callee, SendOpts0
-                ),
-                R = bondy_wamp_message:interrupt(InvocationId, Opts),
-                ok = bondy_router_peer:send(RealmUri, To, R, SendOpts);
+                case first_interrupt(kill, Promise) of
+                    true ->
+                        Via = bondy_rpc_promise:via(Promise),
+                        SendOpts0 = #{from => Caller, via => Via},
+                        {To, SendOpts} = bondy_router_peer:prepare_send(
+                            Callee, SendOpts0
+                        ),
+                        R = bondy_wamp_message:interrupt(InvocationId, Opts),
+                        ok = bondy_router_peer:send(RealmUri, To, R, SendOpts);
+                    false ->
+                        ok
+                end;
             false ->
                 _ = bondy_rpc_promise:take(bondy_rpc_promise:key(Promise)),
                 Error = maps:get(error, CancelOpts),
@@ -1642,7 +1651,9 @@ handle_cancel_local(#cancel{} = M, Ctxt0, killnowait, CancelOpts) ->
         ok = reply_cancel(RealmUri, Caller, Error),
 
         %% But Callee might be remote
-        case interruptible(Callee) of
+        case
+            interruptible(Callee) andalso first_interrupt(killnowait, Promise)
+        of
             true ->
                 Interrupt = bondy_wamp_message:interrupt(InvocationId, Opts),
                 Via = bondy_rpc_promise:via(Promise),
@@ -1696,6 +1707,19 @@ find_canceled(Key, Mode) when Mode == killnowait; Mode == skip ->
     bondy_rpc_promise:take(Key).
 
 %% @private
+%% Returns `true` when this CANCEL sends the INTERRUPT for the invocation of
+%% `Promise`. An invocation gets at most one INTERRUPT, whatever the number and
+%% modes of the CANCELs. A `kill` CANCEL leaves the promise in the table and
+%% claims the INTERRUPT there. A `killnowait` CANCEL has taken the promise,
+%% which records any earlier claim. Tests: `bondy_dealer_SUITE`, cases
+%% `a_repeated_kill_cancel_interrupts_the_callee_once` and
+%% `a_killnowait_after_a_kill_does_not_interrupt_again`.
+first_interrupt(kill, Promise) ->
+    bondy_rpc_promise:claim_interrupt(Promise);
+first_interrupt(killnowait, Promise) ->
+    not bondy_rpc_promise:is_interrupted(Promise).
+
+%% @private
 cancel_mode(<<"kill">>) -> kill;
 cancel_mode(<<"killnowait">>) -> killnowait;
 cancel_mode(<<"skip">>) -> skip;
@@ -1720,12 +1744,33 @@ handle_register(#register{procedure_uri = Uri} = M, Ctxt) ->
     RealmUri = bondy_context:realm_uri(Ctxt),
     Ref = bondy_context:ref(Ctxt),
 
-    case bondy_registry:add(registration, RealmUri, Uri, Opts, Ref) of
+    %% WAMP: the callee gets REGISTERED before any INVOCATION of the
+    %% registration. A caller can match the registration as soon as it is
+    %% added, so REGISTERED is never sent as a message after the add: an
+    %% INVOCATION was then ahead of it. To an HTTP transport it goes to the
+    %% output queue before the add. To any other peer it is the reply to the
+    %% request: the callee's process writes it before it reads its mailbox,
+    %% where the invocations are.
+    Registered = fun(Entry) ->
+        bondy_wamp_message:registered(ReqId, bondy_registry_entry:id(Entry))
+    end,
+    Queued = bondy_router_peer:is_queued(Ref),
+    Announce =
+        case Queued of
+            true ->
+                fun(Entry) ->
+                    bondy_router_peer:send(RealmUri, Ref, Registered(Entry))
+                end;
+            false ->
+                fun(_) -> ok end
+        end,
+
+    case bondy_registry:add(registration, RealmUri, Uri, Opts, Ref, Announce) of
+        {ok, Entry} when Queued ->
+            on_register(Entry);
         {ok, Entry} ->
             ok = on_register(Entry),
-            Id = bondy_registry_entry:id(Entry),
-            Reply = bondy_wamp_message:registered(ReqId, Id),
-            bondy_router_peer:send(RealmUri, Ref, Reply);
+            {reply, Registered(Entry)};
         {error, {already_exists, Entry}} ->
             EntrySessionId = bondy_registry_entry:session_id(Entry),
             Who =
@@ -1771,8 +1816,8 @@ handle_register(#register{procedure_uri = Uri} = M, Ctxt) ->
 %% @private
 -doc """
 Unregisters an RPC endpoint.
-If the registration does not exist, it fails with a `no_such_registration` or
-`{not_authorized, binary()}` error.
+If the calling session owns no registration with that id, it fails with a
+`no_such_registration` error.
 """.
 -spec handle_unregister(wamp_unregister(), bondy_context:t()) ->
     ok | no_return().
@@ -1780,32 +1825,20 @@ If the registration does not exist, it fails with a `no_such_registration` or
 handle_unregister(#unregister{} = M, Ctxt) ->
     RegId = M#unregister.registration_id,
     RealmUri = bondy_context:realm_uri(Ctxt),
+    SessionId = bondy_context:session_id(Ctxt),
 
-    %% TODO Shouldn't we restrict this operation to the peer who registered it?
-    %% and/or a Bondy Admin for revoke registration?
-    case bondy_registry:lookup(registration, RealmUri, RegId) of
+    %% The lookup by session id finds only the caller's own registration. The
+    %% owner needs no grant to remove it; `bondy_rbac` gives the reason.
+    case bondy_registry:lookup(registration, RealmUri, SessionId, RegId) of
         {error, not_found} ->
             throw(not_found);
         {ok, Entry} ->
-            Uri = bondy_registry_entry:uri(Entry),
-            ok = bondy_rbac:authorize(<<"wamp.unregister">>, Uri, Ctxt),
-            unregister(Uri, M, Ctxt)
+            ok = bondy_registry:remove(Entry),
+            ok = on_unregister(Entry),
+
+            Reply = bondy_wamp_message:unregistered(M#unregister.request_id),
+            bondy_router_peer:send(RealmUri, bondy_context:ref(Ctxt), Reply)
     end.
-
-%% @private
-unregister(Uri, M, Ctxt) ->
-    ok = maybe_reserved_ns(Uri),
-    RealmUri = bondy_context:realm_uri(Ctxt),
-
-    ok = bondy_rbac:authorize(<<"wamp.unregister">>, Uri, Ctxt),
-
-    ok = bondy_registry:remove(
-        registration, M#unregister.registration_id, Ctxt, fun on_unregister/1
-    ),
-
-    Reply = bondy_wamp_message:unregistered(M#unregister.request_id),
-
-    bondy_router_peer:send(RealmUri, bondy_context:ref(Ctxt), Reply).
 
 %% @private
 -spec reply_error(wamp_error(), bondy_context:t()) -> ok.
@@ -2274,11 +2307,13 @@ promise_deadline(CallOpts) ->
 %% promise expiry (capped by any CALL.Options._deadline).
 %%
 %% A progressive YIELD for a promise that was not marked receive_progress
-%% is a protocol violation: the callee's session is closed and the YIELD
-%% dropped (the session cleanup flushes the promise, fast-failing the
-%% caller with no_eligible_callee). A callee without a local session (an
-%% internal target, which cannot be closed) is demoted to a final result
-%% instead.
+%% is a protocol violation: the YIELD is dropped and the callee's session
+%% ends with ABORT, which this function returns as `{stop, Abort}` because it
+%% runs in the callee's own process. The session cleanup then flushes the
+%% promise, so the caller gets an ERROR
+%% (`bondy_wamp_protocol_SUITE:an_unrequested_progressive_yield_is_an_abort`).
+%% A callee without a local session (an internal target, which has no session
+%% to end) is demoted to a final result instead.
 handle_progressive_yield(M0, Key, RealmUri, Callee) ->
     case bondy_rpc_promise:find(Key) of
         {ok, Promise} ->
@@ -2313,8 +2348,11 @@ handle_progressive_violation(M0, Key, RealmUri, Callee) ->
         end,
 
     case Session of
-        {ok, S} ->
-            bondy_session_manager:close(S, ?WAMP_PROTOCOL_VIOLATION);
+        {ok, _} ->
+            {stop,
+                protocol_violation_abort(
+                    ~"A progressive YIELD answers a call that did not ask for progressive results."
+                )};
         {error, not_found} ->
             %% No closable session — demote to the final result so the
             %% caller is still answered.
@@ -2934,15 +2972,10 @@ maybe_disclose_caller(Acc, Ctxt, EOpts, Opts) ->
 maybe_disclose_session(Acc, Ctxt, #{'_disclose_session_info' := true}, _) ->
     Session = bondy_context:session(Ctxt),
     Info = bondy_session:to_external(Session),
-    Acc#{'_session_info' => Info};
-maybe_disclose_session(Acc, Ctxt, #{'x_disclose_session_info' := true}, _) ->
-    %% To be deprecated
-    Session = bondy_context:session(Ctxt),
-    Info = bondy_session:to_external(Session),
     Acc#{
-        'x_session_info' => Info#{
-            'x_authroles' => bondy_session:authroles(Session),
-            'x_meta' => key_value:get([authextra, meta], Info, #{})
+        '_session_info' => Info#{
+            '_authroles' => bondy_session:authroles(Session),
+            '_meta' => key_value:get([authextra, meta], Info, #{})
         }
     };
 maybe_disclose_session(Acc, _, _, _) ->
@@ -3523,7 +3556,8 @@ interrupt_local_callee(Promise, RefSessionId) ->
     CalleeSessionId = bondy_ref:session_id(Callee),
 
     Interruptible =
-        CalleeSessionId =/= RefSessionId andalso interruptible(Callee),
+        CalleeSessionId =/= RefSessionId andalso interruptible(Callee) andalso
+            first_interrupt(killnowait, Promise),
 
     case Interruptible of
         true ->
@@ -3630,14 +3664,10 @@ badarg_error(CallId, Type) ->
 
 %% @private
 not_found_error(M, _Ctxt) ->
-    Msg = iolist_to_binary(
-        [
-            "There are no registered procedures matching the id ",
-            $',
-            M#unregister.registration_id,
-            $'
-        ]
-    ),
+    Id = integer_to_binary(M#unregister.registration_id),
+    Msg =
+        <<"There are no registered procedures matching the id '", Id/binary,
+            "'">>,
     bondy_wamp_error:to_wamp(
         bondy_connect_error:new(no_such_registration, #{
             message => Msg,
@@ -3650,11 +3680,40 @@ not_found_error(M, _Ctxt) ->
     ).
 
 %% @private
-maybe_reserved_ns(<<"com.leapsight.bondy", _/binary>>) ->
-    throw({not_authorized, ?RESERVED_NS(<<"com.leapsight.bondy">>)});
-maybe_reserved_ns(<<"bondy", _/binary>>) ->
-    throw({not_authorized, ?RESERVED_NS(<<"bondy">>)});
-maybe_reserved_ns(<<"wamp", _/binary>>) ->
-    throw({not_authorized, ?RESERVED_NS(<<"wamp">>)});
-maybe_reserved_ns(_) ->
-    ok.
+maybe_reserved_ns(Uri) ->
+    case reserved_namespace(Uri) of
+        undefined ->
+            ok;
+        NS ->
+            throw({not_authorized, ?RESERVED_NS(NS)})
+    end.
+
+-doc """
+Returns the reserved namespace `Uri` is in, or `undefined`.
+
+A namespace is reserved by URI component: `wamp` and `wamp.x` are in the
+namespace `wamp`, and `wampire.x` is in none. The dealer hands a call in one of
+these namespaces to Bondy's own handler (`do_forward/2`), so it refuses a
+REGISTER there (`bondy_dealer_SUITE:a_register_in_a_reserved_namespace_is_refused`,
+`a_uri_that_only_starts_like_a_reserved_namespace_is_free`).
+""".
+-spec reserved_namespace(uri()) -> binary() | undefined.
+
+reserved_namespace(<<"wamp">>) ->
+    ~"wamp";
+reserved_namespace(<<"wamp.", _/binary>>) ->
+    ~"wamp";
+reserved_namespace(<<"bondy">>) ->
+    ~"bondy";
+reserved_namespace(<<"bondy.", _/binary>>) ->
+    ~"bondy";
+reserved_namespace(<<"com.bondy">>) ->
+    ~"com.bondy";
+reserved_namespace(<<"com.bondy.", _/binary>>) ->
+    ~"com.bondy";
+reserved_namespace(<<"com.leapsight.bondy">>) ->
+    ~"com.leapsight.bondy";
+reserved_namespace(<<"com.leapsight.bondy.", _/binary>>) ->
+    ~"com.leapsight.bondy";
+reserved_namespace(<<_/binary>>) ->
+    undefined.

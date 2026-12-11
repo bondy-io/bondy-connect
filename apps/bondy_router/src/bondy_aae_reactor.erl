@@ -12,7 +12,10 @@ remote (anti-entropy) changes require a node-local side-effect, and acts on the
 `{bondy_oplog_core_merge_event, ...}` tag published by the merge-side hook
 (`bondy_oplog_core:publish_merge/5`). Local writes are handled inline at their
 own write/delete chokepoints, so the `{bondy_oplog_core_event, ...}` (local) tag
-is ignored here.
+is ignored here, except for the `bondy_realm` table: every change to a realm,
+local or remote, drops it from the node's view of rate-limit budgets, because a
+local write reaches the realm table through more than one path (the realm API,
+an import).
 
 ## Reactions
 
@@ -21,6 +24,7 @@ is ignored here.
 | `security_users`        | delete        | close this node's sessions for the user (`bondy.user.deleted`) |
 | `security_users`        | credential change | close this node's sessions for the user (`bondy.user.credentials_changed`) |
 | `bondy_realm`           | delete        | close this node's sessions for the realm, drop its registry entries and stop its OIDC provider workers (`bondy_realm:teardown/1`) |
+| `bondy_realm`           | any change, local or remote; snapshot install | drop the realm, or every realm for an install, from this node's view of rate-limit budgets (`bondy_rate_limit:forget_realm_budgets/0,1`) |
 | `security_user_grants`  | grant/revoke  | invalidate this node's cached RBAC contexts for the realm (§9.5) + conflict alarm |
 | `security_group_grants` | grant/revoke  | invalidate this node's cached RBAC contexts for the realm (§9.5) + conflict alarm |
 | `security_group_members`| add/remove    | invalidate this node's cached RBAC contexts for the realm (§9.5) |
@@ -67,20 +71,23 @@ update) likewise needs no session-close.
 ## Authentication fence alarm
 
 Every 10 seconds the reactor checks the authentication freshness fence
-(`bondy_auth:security_fence/0`). It raises `bondy_auth_fence_closed` when no
-anti-entropy round has refreshed the security tables for longer than
-`db.oplog.aae.fence.alarm`, and clears it once the fence admits again. The check
-reads the fence's per-shard timestamps on every tick and keeps no state of its
-own, apart from its start time: the fence starts closed at every boot, so the
-alarm is not raised until the reactor has been up for the threshold.
-`db.oplog.aae.fence.alarm = 0` disables the alarm and clears it.
+(`bondy_auth:fenced_listeners_refuse/0`). It raises `bondy_auth_fence_closed`
+when the fence has refused on some listener for longer than
+`db.oplog.aae.fence.alarm`, and clears it once every listener admits again.
+The reactor keeps the time at which it first saw the
+fence refuse. That time starts as the reactor's own start time: the fence
+starts closed at every boot, so the alarm is not raised until the reactor has
+been up for the threshold. The resolution is the check interval.
+`db.oplog.aae.fence.alarm = 0` disables the alarm and clears it. A node with
+the fence off on every enabled listener refuses nothing and raises nothing.
 
 ## Subscription lifecycle
 
-Each subscription is (re)established once the namespace catalogue has provisioned
-the corresponding table (retried until then). Like the api_gateway reactor it
-does not currently re-subscribe across a `bondy_oplog_core_dispatcher` restart —
-the dispatcher is configured to effectively never restart.
+Each subscription is established once the namespace catalogue has provisioned
+the corresponding table (retried until then), and outlives a restart of
+`bondy_oplog_core_dispatcher`. Changes made before the subscription reach no
+reaction, so attaching runs the table's snapshot-install reaction too: the
+RIB is rebuilt, and every realm is dropped from the view of rate-limit budgets.
 """.
 
 -behaviour(gen_server).
@@ -108,7 +115,9 @@ the dispatcher is configured to effectively never restart.
 
 -record(state, {
     subs = [] :: [#sub{}],
-    started_at :: integer()
+    %% Monotonic milliseconds at which the fence was first seen to refuse
+    %% since it last admitted; `undefined` while it admits.
+    fence_closed_since :: integer() | undefined
 }).
 
 %% API
@@ -172,7 +181,7 @@ init([]) ->
     ok = schedule_auth_fence_check(),
     State = #state{
         subs = reacted_tables(),
-        started_at = erlang:monotonic_time(millisecond)
+        fence_closed_since = erlang:monotonic_time(millisecond)
     },
     {ok, State, {continue, subscribe}}.
 
@@ -180,8 +189,7 @@ handle_continue(subscribe, State) ->
     {noreply, subscribe(State)}.
 
 handle_call(check_auth_fence, _From, State) ->
-    ok = check_auth_fence(State),
-    {reply, ok, State};
+    {reply, ok, check_auth_fence(State)};
 handle_call(_Request, _From, State) ->
     {reply, {error, unknown}, State}.
 
@@ -191,9 +199,8 @@ handle_cast(_Msg, State) ->
 handle_info(retry_subscribe, State) ->
     {noreply, subscribe(State)};
 handle_info(check_auth_fence, State) ->
-    ok = check_auth_fence(State),
     ok = schedule_auth_fence_check(),
-    {noreply, State};
+    {noreply, check_auth_fence(State)};
 handle_info(
     {bondy_oplog_core_merge_event, NS, Key, _Hlc, Op, Old}, State
 ) ->
@@ -202,6 +209,7 @@ handle_info(
     %% `Key` — the reaction runs there, not inline, so one node's anti-entropy
     %% side-effects no longer serialise through this process. `Old` is the
     %% pre-merge cell value (`undefined` when the cell did not exist).
+    ok = forget_realm_budgets(NS, Key, State),
     ok = route(NS, Key, Op, Old, State),
     {noreply, State};
 handle_info({bondy_oplog_core_bootstrap_event, NS, _Bucket}, State) ->
@@ -215,8 +223,10 @@ handle_info({bondy_oplog_core_bootstrap_event, NS, _Bucket}, State) ->
     %% that installs notifies it).
     ok = bootstrap_rebuild(NS, State),
     {noreply, State};
-handle_info({bondy_oplog_core_event, _NS, _Key, _Hlc, _Op}, State) ->
-    %% Local write — its side-effects fire inline at the write chokepoint.
+handle_info({bondy_oplog_core_event, NS, Key, _Hlc, _Op}, State) ->
+    %% Local write — its side-effects fire inline at the write chokepoint,
+    %% except the realm table's (see the moduledoc).
+    ok = forget_realm_budgets(NS, Key, State),
     {noreply, State};
 handle_info(_Info, State) ->
     {noreply, State}.
@@ -241,31 +251,35 @@ schedule_auth_fence_check() ->
     ok.
 
 %% @private
-check_auth_fence(#state{started_at = StartedAt}) ->
-    case
-        application:get_env(
-            bondy_router, auth_fence_alarm_ms, ?AUTH_FENCE_ALARM_MS
-        )
-    of
-        0 ->
-            clear_auth_fence_alarm();
-        AlarmMs ->
-            Up = erlang:monotonic_time(millisecond) - StartedAt,
-            check_auth_fence(
-                bondy_auth:security_fence(), Up >= AlarmMs, AlarmMs
-            )
-    end.
-
-%% @private
-check_auth_fence(ok, _, _) ->
-    clear_auth_fence_alarm();
-check_auth_fence({error, temporarily_unavailable}, false, _) ->
-    ok;
-check_auth_fence({error, temporarily_unavailable}, true, AlarmMs) ->
-    case bondy_auth:fence_freshness(AlarmMs) of
-        {stale, Namespaces} -> raise_auth_fence_alarm(Namespaces, AlarmMs);
-        ok -> ok;
-        disabled -> clear_auth_fence_alarm()
+check_auth_fence(#state{fence_closed_since = Since0} = State) ->
+    AlarmMs = application:get_env(
+        bondy_router, auth_fence_alarm_ms, ?AUTH_FENCE_ALARM_MS
+    ),
+    case bondy_auth:fenced_listeners_refuse() of
+        true ->
+            Now = erlang:monotonic_time(millisecond),
+            Since =
+                case Since0 of
+                    undefined -> Now;
+                    Since0 when is_integer(Since0) -> Since0
+                end,
+            %% Empty when the fence refuses on a fresh view, which `quorum`
+            %% does without a majority.
+            Namespaces =
+                case bondy_auth:fence_freshness() of
+                    {stale, Stale} -> Stale;
+                    ok -> [];
+                    disabled -> []
+                end,
+            case AlarmMs > 0 andalso Now - Since >= AlarmMs of
+                true -> raise_auth_fence_alarm(Namespaces, AlarmMs);
+                false when AlarmMs =:= 0 -> clear_auth_fence_alarm();
+                false -> ok
+            end,
+            State#state{fence_closed_since = Since};
+        false ->
+            ok = clear_auth_fence_alarm(),
+            State#state{fence_closed_since = undefined}
     end.
 
 %% @private
@@ -274,10 +288,11 @@ raise_auth_fence_alarm(Namespaces, AlarmMs) ->
         {
             bondy_auth_fence_closed,
             <<
-                "This node has refused every new authentication for longer "
-                "than db.oplog.aae.fence.alarm: no anti-entropy round has "
-                "refreshed its users and grants within that time. See "
-                "db.oplog.aae.fence.on_isolation."
+                "The authentication freshness fence of this node has refused "
+                "new authentication on its fenced listeners for longer than "
+                "db.oplog.aae.fence.alarm. See "
+                "db.oplog.aae.fence.on_isolation and "
+                "listeners.<name>.auth_fence."
             >>
         },
         #{details => #{namespaces => Namespaces, threshold_ms => AlarmMs}}
@@ -422,7 +437,12 @@ route(NS, Key, Op, Old, #state{subs = Subs}) ->
 %% LIVE re-bootstrap. There is nothing for them to invalidate here, so they are
 %% a deliberate no-op rather than an oversight.
 %%
-%% `realm` is NEITHER, and is the one gap here. `bondy_realm:teardown/1` drops
+%% `realm` drops every realm from the view of rate-limit budgets: the install
+%% wrote the realms without per-cell events, and dropping is right on a
+%% partially installed table, because a dropped realm is read again from the
+%% projection on its next check.
+%%
+%% Realm teardown is the one gap here. `bondy_realm:teardown/1` drops
 %% node-local state (sessions, registry entries) that no bootstrap rebuilds and
 %% no other node can reach, so a live node bootstrapped past a realm delete
 %% keeps that realm's entries until it restarts.
@@ -447,14 +467,17 @@ bootstrap_rebuild(NS, #state{subs = Subs}) ->
 Rebuild whatever the reaction for `Kind` DERIVES from `Table`, after a
 catalogue-snapshot install replaced that table's projection wholesale.
 
-Only `rib` derives state. The invalidation kinds have nothing to invalidate at
-this point, and `realm` has a known gap — see `bootstrap_rebuild/2`'s note.
-MUST be total.
+Only `rib` derives state, and `realm` drops the view of rate-limit budgets.
+The other invalidation kinds have nothing to invalidate at this point, and
+realm teardown has a known gap — see `bootstrap_rebuild/2`'s note. MUST be
+total.
 """.
 -spec bootstrap_reaction(Kind :: atom(), Table :: atom()) -> ok.
 
 bootstrap_reaction(rib, Table) ->
     bondy_registry_rib:rebuild(Table);
+bootstrap_reaction(realm, _Table) ->
+    bondy_rate_limit:forget_realm_budgets();
 bootstrap_reaction(_Kind, _Table) ->
     ok.
 
@@ -553,15 +576,16 @@ authorized_keys_changed(New, Old) ->
 
 %% @private
 %% React to a remote bondy_realm change. A `clear` (delete) runs this node's
-%% half of the realm teardown; a `set` (create / update) is a no-op here. The
-%% delete arrives as bondy_db's short-form `clear` atom (the explicit
-%% `{clear, Hlc}` form is accepted too).
+%% half of the realm teardown; a `set` (create / update) needs nothing here, as
+%% the reactor has already dropped the realm from the view of rate-limit budgets
+%% (`forget_realm_budgets/3`). The ops arrive as bondy_db's short forms
+%% (`{set, Value}` / `clear`); the explicit HLC-carrying forms are accepted too.
 %%
-%% Unlike every other reaction here this is not an invalidation: sessions are
-%% node-local and full registry entries are never replicated, so the state
-%% `bondy_realm:teardown/1` drops is state no other node can reach. That is
-%% also why it is the one reaction a catalogue-snapshot bootstrap would need to
-%% cover — see `bootstrap_reaction/2`.
+%% Unlike every other reaction here the teardown is not an invalidation:
+%% sessions are node-local and full registry entries are never replicated, so
+%% the state `bondy_realm:teardown/1` drops is state no other node can reach.
+%% That is also why it is the one reaction a catalogue-snapshot bootstrap would
+%% need to cover — see `bootstrap_reaction/2`.
 react_realm(Key, clear) ->
     react_realm(Key, {clear, undefined});
 react_realm(Key, {clear, _Hlc}) ->
@@ -572,8 +596,26 @@ react_realm(Key, {clear, _Hlc}) ->
         realm_uri => RealmUri
     }),
     bondy_realm:teardown(RealmUri);
-react_realm(_Key, _Op) ->
+react_realm(_Key, {set, _Value}) ->
+    ok;
+react_realm(_Key, {set, _Hlc, _Value}) ->
     ok.
+
+%% @private
+%% Any change to a realm, a local write or a merge, drops it from the view of
+%% rate-limit budgets (see the moduledoc). It runs here, not in the worker
+%% pool, which drops reactions when no worker can take them
+%% (`bondy_rate_limit_SUITE:a_merge_reaches_the_realm_budgets_without_a_reactor_worker`).
+%% An event for a namespace not (yet) bound is ignored, as in `route/5`.
+forget_realm_budgets(NS, Key, #state{subs = Subs}) ->
+    case lists:keyfind(NS, #sub.ns, Subs) of
+        #sub{kind = realm} ->
+            bondy_rate_limit:forget_realm_budgets(unfold_realm_key(Key));
+        #sub{} ->
+            ok;
+        false ->
+            ok
+    end.
 
 %% @private
 %% React to a remote grant change (security_user_grants / security_group_grants).

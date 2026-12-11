@@ -77,10 +77,14 @@ handle_call(?BONDY_REALM_GET, M, Ctxt) ->
     {reply, R};
 handle_call(?BONDY_REALM_LIST, M, Ctxt) ->
     [] = bondy_wamp_api_utils:validate_admin_call_args(M, Ctxt, 0, 0),
-
-    Ext = [bondy_realm:to_external(X) || X <- bondy_realm:list()],
-    R = bondy_wamp_message:result(M#call.request_id, #{}, [Ext]),
-    {reply, R};
+    bondy_wamp_api_utils:page_reply(
+        M,
+        bondy_realm:page_fingerprint(),
+        bondy_wamp_api_utils:map_pager(
+            fun bondy_realm:to_external/1,
+            fun(Limit, Cursor) -> bondy_realm:page(Limit, Cursor) end
+        )
+    );
 handle_call(?BONDY_REALM_UPDATE, M, Ctxt) ->
     [Uri, Data] = bondy_wamp_api_utils:validate_admin_call_args(M, Ctxt, 2),
 
@@ -114,10 +118,9 @@ handle_call(?BONDY_REALM_SECURITY_IS_ENABLED, M, Ctxt) ->
     {reply, R};
 handle_call(?BONDY_REALM_GRANTS, #call{} = M, Ctxt) ->
     [Uri] = bondy_wamp_api_utils:validate_admin_call_args(M, Ctxt, 1),
-
-    Ext = [bondy_rbac:externalize_grant(X) || X <- bondy_realm:grants(Uri)],
-    R = bondy_wamp_message:result(M#call.request_id, #{}, [Ext]),
-    {reply, R};
+    bondy_rbac_api:grants_reply(
+        M, {?BONDY_REALM_GRANTS, Uri}, fun() -> bondy_realm:grants(Uri) end
+    );
 handle_call(_, M, _) ->
     E = bondy_wamp_api_utils:no_such_procedure_error(M),
     {reply, E}.

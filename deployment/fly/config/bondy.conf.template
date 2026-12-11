@@ -70,12 +70,13 @@ cluster.peer_discovery.timeout = 5s
 cluster.peer_discovery.type = dns
 cluster.peer_ip = ${FLY_PRIVATE_IP}
 cluster.peer_port = 18086
-## A node that auto-clusters refuses to boot when its Partisan peer plane is
-## plaintext, unless the operator acknowledges it here. This deployment runs the
-## peer plane over Fly's private 6PN network with no cluster mTLS provisioned,
-## so the acknowledgement is required. Deployments off a trusted network should
-## instead set cluster.tls.enabled = on with verify_peer and a private CA.
-cluster.tls.allow_insecure = on
+## A node starts only when its peer listener authenticates peers. The key is
+## the Fly secret BONDY_CLUSTER_PEER_AUTH_SECRET, the same on every machine:
+##   fly secrets set BONDY_CLUSTER_PEER_AUTH_SECRET=$(openssl rand -hex 32)
+## Peer authentication does not encrypt the peer plane. Off Fly's private
+## network also set cluster.tls.enabled = on.
+cluster.peer_auth.methods = hmac_secret
+cluster.peer_auth.secret = ${BONDY_CLUSTER_PEER_AUTH_SECRET}
 log.handlers.default.level = info
 log.level = info
 platform_data_dir=${BONDY_DATA_DIR}

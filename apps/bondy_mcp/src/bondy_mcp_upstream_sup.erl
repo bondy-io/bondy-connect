@@ -83,13 +83,13 @@ validate_one(#{name := Name} = U) ->
     Prefix = required(prefix, U),
     _ = required(realm, U),
     _ = required(service, U),
-    case Prefix of
-        <<"wamp.", _/binary>> ->
-            error({invalid_upstream_config, {reserved_prefix, Name, Prefix}});
-        <<"bondy.", _/binary>> ->
-            error({invalid_upstream_config, {reserved_prefix, Name, Prefix}});
-        _ ->
-            ok
+    %% A tool is registered as `<prefix>.<tool>`, so it is in a reserved
+    %% namespace exactly when the prefix is.
+    case bondy_dealer:reserved_namespace(Prefix) of
+        undefined ->
+            ok;
+        NS when is_binary(NS) ->
+            error({invalid_upstream_config, {reserved_prefix, Name, Prefix}})
     end.
 
 %% @private

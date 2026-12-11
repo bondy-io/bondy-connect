@@ -154,6 +154,7 @@ globally (for now). Entries are immutable.
 -export([to_external/2]).
 -export([type/1]).
 -export([uri/1]).
+-export([wildcard_degree/1]).
 
 %% =============================================================================
 %% API

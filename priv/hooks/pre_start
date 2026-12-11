@@ -17,7 +17,6 @@ export BONDY_RELEASE_DIR=./releases/{{release_version}}/
 # We export this variables so that users can use them in bondy.conf file.
 # They will be used by replace-ev-vars below.
 export BONDY_ERL_NODENAME="${BONDY_ERL_NODENAME:-bondy}"
-export BONDY_ERL_DISTRIBUTED_COOKIE="${BONDY_ERL_DISTRIBUTED_COOKIE:-bondy}"
 # This dir cannot be defined by the user, this is a limitation we have as
 # rebar.conf needs to know already the location
 export BONDY_ETC_DIR={{platform_etc_dir}}
@@ -43,7 +42,6 @@ fi
 echo "${GREEN}===> Exporting the following environment variables:"
 echo "${NC}===> BONDY_RELEASE_DIR=${BONDY_RELEASE_DIR}"
 echo "${NC}===> BONDY_ERL_NODENAME=${BONDY_ERL_NODENAME}"
-echo "${NC}===> BONDY_ERL_DISTRIBUTED_COOKIE=${BONDY_ERL_DISTRIBUTED_COOKIE}"
 echo "${NC}===> BONDY_ETC_DIR=${BONDY_ETC_DIR}"
 echo "${NC}===> BONDY_DATA_DIR=${BONDY_DATA_DIR}"
 echo "${NC}===> BONDY_LOG_DIR=${BONDY_LOG_DIR}"

@@ -13,12 +13,20 @@ module AuthFenceTypes {
 /// A confirmation stamps the node's view with the current time:
 ///   - a sync, a successful pull from a peer (`bondy_oplog_sync_session`),
 ///     which merges the peer's view into the node's;
-///   - an isolated scheduler round, one with no peer
-///     (`maybe_bump_ae_isolated/1`). A node with clustering off always
-///     confirms; a clustered one follows `db.oplog.aae.fence.on_isolation`:
-///     `Refuse` never confirms, `Proceed` always does;
 ///   - with `cfg.commitBumps`, an applier commit of local writes
 ///     (`bump_ae_targets/1` in `bondy_oplog_applier:commit_now/1`).
+///
+/// The storage layer stamps nothing else. The isolation policy
+/// (`db.oplog.aae.fence.on_isolation`) is applied where the fence is read:
+/// a node with clustering off always passes; a clustered node passes while
+/// its view is confirmed within `MaxLag`, and under `Proceed` also while it
+/// reaches no peer. `Refuse` adds nothing to the confirmed view.
+///
+/// The model covers the node's fence, which every fenced listener reads with
+/// the node's `MaxLag` and policy. A listener with
+/// `listeners.<name>.auth_fence = off` never consults the fence, and one that
+/// serves the Admin API does not consult it for the master realm, so
+/// `fenceSafe` says nothing about those authentications.
 ///
 /// `fenceSafe`: once a revocation made at `Revoker` is older than `MaxLag`, a
 /// node whose fence passes has seen it.
@@ -46,7 +54,7 @@ module AuthFence {
   pure def merge(v: View, peer: View, now: int): View =
     { confirmedAt: now, sawRevocation: v.sawRevocation or peer.sawRevocation }
 
-  pure def passes(v: View, now: int): bool = now - v.confirmedAt <= MaxLag
+  pure def fresh(v: View, now: int): bool = now - v.confirmedAt <= MaxLag
 
   // ===========================================================================
   // State machine
@@ -103,10 +111,14 @@ module AuthFence {
     setView(n, merge(views.get(n), views.get(m), now)),
   }
 
-  action isolated(n: str): bool = all {
-    not(linked) or Nodes == Set(n),
-    not(cfg.clustered) or cfg.policy == Proceed,
-    setView(n, confirm(views.get(n), now)),
+  /// `n` reaches no peer.
+  def alone(n: str): bool = not(linked) or Nodes == Set(n)
+
+  /// The fence as `n` reads it.
+  def passes(n: str): bool = or {
+    not(cfg.clustered),
+    fresh(views.get(n), now),
+    cfg.policy == Proceed and alone(n),
   }
 
   action localCommit(n: str): bool = all {
@@ -119,7 +131,7 @@ module AuthFence {
     nondet m = Nodes.oneOf()
     any {
       tick, revoke, partition, heal,
-      sync(n, m), isolated(n), localCommit(n),
+      sync(n, m), localCommit(n),
     }
   }
 
@@ -131,6 +143,6 @@ module AuthFence {
     | NotRevoked => true
     | RevokedAt(t) =>
         now - t > MaxLag implies
-          Nodes.forall(n => passes(views.get(n), now) implies views.get(n).sawRevocation)
+          Nodes.forall(n => passes(n) implies views.get(n).sawRevocation)
   }
 }

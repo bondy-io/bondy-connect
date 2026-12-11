@@ -252,14 +252,14 @@ A realm sees the relays it may use and no others.
 """.
 relay_list_hides_unpermitted_relays(Config) ->
     Result = call_ok(?BONDY_MAIL_RELAY_LIST, [], Config),
-    [Relays] = Result#result.args,
+    [#{<<"values">> := Relays}] = Result#result.args,
     Names = lists:sort([maps:get(name, R) || R <- Relays]),
 
     %% `elsewhere` is scoped to a realm this session is not in.
     ?assertEqual([~"branded", ~"default"], Names),
 
     Other = handle_ok(?BONDY_MAIL_RELAY_LIST, [], ?config(other_ctxt, Config)),
-    [OtherRelays] = Other#result.args,
+    [#{<<"values">> := OtherRelays}] = Other#result.args,
     ?assert(
         lists:member(~"elsewhere", [maps:get(name, R) || R <- OtherRelays])
     ).
@@ -270,7 +270,7 @@ infrastructure and a realm administrator is not its operator.
 """.
 relay_list_never_exposes_relay_internals(Config) ->
     Result = call_ok(?BONDY_MAIL_RELAY_LIST, [], Config),
-    [Relays] = Result#result.args,
+    [#{<<"values">> := Relays}] = Result#result.args,
 
     [
         ?assertEqual(

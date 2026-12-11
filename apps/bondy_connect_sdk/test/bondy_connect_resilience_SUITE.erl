@@ -26,6 +26,18 @@ Resilience tests.
   `{error, #{kind := client, reason := disconnected}}` when the link drops;
   and the initial connect to a dead endpoint fails fast by default (no
   blocking on retries).
+- **A request the SDK cannot send** (live): an argument, keyword argument or
+  option the session's serializer cannot write, an option of the wrong type,
+  or arguments that are not a list. The connection process serves every
+  request on the connection, so such a request must be refused to its sender
+  alone: the connection keeps its pid and a call already in flight on it
+  completes. Covered for CALL, PUBLISH, a progressive-call chunk, a callee
+  reply and a callee's progressive result, on JSON, msgpack and CBOR, the
+  serializers the SDK offers (`bondy_connect_framing:serializer()`). The
+  CALL, PUBLISH and callee reply cases run on every one; the others on JSON.
+  All run over TCP; the other transports reach the same
+  `bondy_connect_codec:serialize/3`, which `bondy_connect_codec_SUITE` covers
+  on its own.
 """.
 
 -include_lib("common_test/include/ct.hrl").
@@ -39,6 +51,9 @@ Resilience tests.
 -define(HOST, "127.0.0.1").
 -define(PORT, 18082).
 -define(DEAD_PORT, 18099).
+%% The refusal of a message serializer `S` cannot write, as `call/*` and
+%% `publish_ack/*` tag it; `publish/*` and `send_input/4` return it untagged.
+-define(REFUSED(S), {error, #{kind => client, reason => {unencodable, S}}}).
 
 all() ->
     [
@@ -47,6 +62,7 @@ all() ->
         config_merge_user_over_defaults,
         config_rejects_bad_option,
         config_handler_options,
+        config_handler_rate_is_checked_when_configured,
 
         %% live
         ping_keepalive_survives_idle,
@@ -66,7 +82,29 @@ all() ->
         initial_connect_retries_when_enabled,
         reconnect_budget_exhaustion_gives_up,
         pre_session_drops_back_off_and_give_up,
-        shutdown_goodbye_reconnects_after_delay
+        shutdown_goodbye_reconnects_after_delay,
+
+        %% a request the SDK cannot send
+        an_unencodable_argument_is_refused,
+        an_unencodable_keyword_argument_is_refused,
+        an_unencodable_publication_is_refused,
+        an_option_of_the_wrong_type_is_refused,
+        an_unencodable_extension_option_is_refused,
+        arguments_that_are_not_a_list_are_refused,
+        an_unencodable_stream_chunk_is_refused,
+        an_unencodable_callee_reply_is_an_internal_error,
+        an_unencodable_progressive_result_ends_the_invocation,
+        an_oversized_callee_reply_is_an_internal_error,
+        a_refused_registration_or_subscription_is_not_declared,
+        a_uri_that_is_not_utf8_raises_in_the_caller,
+        a_registration_the_router_refuses_is_not_declared,
+        a_registration_in_flight_at_a_disconnect_is_not_declared,
+        a_registration_that_times_out_is_not_declared,
+        a_late_confirmation_is_undone,
+        a_refused_async_call_is_delivered_as_a_call_error,
+        a_callee_reply_that_cannot_be_built_is_an_internal_error,
+        an_invalid_handler_return_is_not_logged,
+        a_stream_operation_before_the_session_is_not_established
     ].
 
 init_per_suite(Config) ->
@@ -156,6 +194,39 @@ config_handler_options(_) ->
             realm => ?REALM, handler => #{bogus => 1}
         })
     ).
+
+%% A `handler.rate` the token bucket cannot hold is refused when the client is
+%% configured, with `{invalid_option, handler, rate, Value}`, instead of raising
+%% `badarg` later in the connection process. The check builds the bucket as the
+%% connection does, so it accepts exactly what the connection can use: a
+%% `rate` without `capacity` takes the default burst. Covers a zero rate, a zero
+%% capacity, a rate over the bucket's bound and a value that is not a map.
+config_handler_rate_is_checked_when_configured(_) ->
+    [
+        ?assertEqual(
+            {error, {invalid_option, handler, rate, Rate}},
+            bondy_connect_config:validate(#{
+                realm => ?REALM, handler => #{rate => Rate}
+            }),
+            Rate
+        )
+     || Rate <- [
+            #{rate => 0},
+            #{capacity => 0},
+            #{rate => 1_000_000_001, capacity => 1},
+            fast
+        ]
+    ],
+    [
+        ?assertMatch(
+            {ok, #{handler := #{rate := Rate}}},
+            bondy_connect_config:validate(#{
+                realm => ?REALM, handler => #{rate => Rate}
+            }),
+            Rate
+        )
+     || Rate <- [#{rate => 20, capacity => 100}, #{capacity => 5}, #{}]
+    ].
 
 %% =============================================================================
 %% LIVE
@@ -806,6 +877,672 @@ reconnect_restarts_request_ids(_) ->
     end.
 
 %% =============================================================================
+%% A REQUEST THE SDK CANNOT SEND (live)
+%% =============================================================================
+
+an_unencodable_argument_is_refused(_) ->
+    [
+        refused_alone(S, fun(Conn, Proc) ->
+            ?assertEqual(
+                ?REFUSED(S), bondy_connect_client:call(Conn, Proc, [self()])
+            )
+        end)
+     || S <- [json, msgpack, cbor]
+    ].
+
+an_unencodable_keyword_argument_is_refused(_) ->
+    [
+        refused_alone(S, fun(Conn, Proc) ->
+            ?assertEqual(
+                ?REFUSED(S),
+                bondy_connect_client:call(Conn, Proc, [], #{~"k" => make_ref()})
+            )
+        end)
+     || S <- [json, msgpack, cbor]
+    ].
+
+-doc """
+Both forms of PUBLISH: the check runs before anything is sent, so the
+fire-and-forget form can return the refusal too.
+""".
+an_unencodable_publication_is_refused(_) ->
+    Topic = ~"com.example.resilience.unencodable",
+    [
+        begin
+            refused_alone(S, fun(Conn, _) ->
+                ?assertEqual(
+                    ?REFUSED(S),
+                    bondy_connect_client:publish_ack(Conn, Topic, [self()])
+                )
+            end),
+            refused_alone(S, fun(Conn, _) ->
+                ?assertEqual(
+                    {error, {unencodable, S}},
+                    bondy_connect_client:publish(Conn, Topic, [self()])
+                )
+            end)
+        end
+     || S <- [json, msgpack, cbor]
+    ].
+
+-doc """
+The message is built in the caller's process, so the constructor's exception
+reaches the caller and nothing reaches the connection.
+""".
+an_option_of_the_wrong_type_is_refused(_) ->
+    refused_alone(json, fun(Conn, Proc) ->
+        ?assertError(
+            {validation_failed, _},
+            bondy_connect_client:call(
+                Conn, Proc, [], #{}, #{disclose_me => ~"yes"}
+            )
+        )
+    end).
+
+-doc """
+An extension option has no declared type, so its value reaches the encoder
+unchecked.
+""".
+an_unencodable_extension_option_is_refused(_) ->
+    refused_alone(json, fun(Conn, Proc) ->
+        ?assertEqual(
+            ?REFUSED(json),
+            bondy_connect_client:call(
+                Conn, Proc, [], #{}, #{'_routing_max_candidates' => self()}
+            )
+        )
+    end).
+
+-doc """
+The message constructor refuses arguments that are not a list, in the process
+of the caller. The stream functions check their own arguments. A CALL sent
+with such arguments would make the router end the session.
+""".
+arguments_that_are_not_a_list_are_refused(_) ->
+    refused_alone(json, fun(Conn, Proc) ->
+        ?assertError(
+            function_clause, bondy_connect_client:call(Conn, Proc, not_a_list)
+        ),
+        ?assertError(
+            function_clause,
+            bondy_connect_client:publish(Conn, ~"com.example.t", not_a_list)
+        )
+    end).
+
+an_unencodable_stream_chunk_is_refused(_) ->
+    Proc = ~"com.example.resilience.stream",
+    Callee = connect(#{}),
+    {ok, _} = bondy_connect_client:register(Callee, Proc, fun(
+        [First], _, #{input := Input}
+    ) ->
+        {ok, #{args => [drain(Input, First)]}}
+    end),
+    refused_alone(json, fun(Conn, _) ->
+        {ok, Token} = bondy_connect_client:call_stream(
+            Conn, Proc, [1], #{}, #{}
+        ),
+        ?assertEqual(
+            {error, {unencodable, json}},
+            bondy_connect_client:send_input(Conn, Token, [self()], #{})
+        )
+    end),
+    ok = bondy_connect_client:disconnect(Callee).
+
+-doc """
+A callee's reply is sent by its connection, so a reply the serializer cannot
+write is answered as an invalid handler return is: the caller gets the SDK's
+internal error, and the callee's connection keeps its pid and serves the next
+call.
+""".
+an_unencodable_callee_reply_is_an_internal_error(_) ->
+    [
+        begin
+            N = integer_to_binary(erlang:unique_integer([positive])),
+            Proc = <<"com.example.resilience.bad_reply.", N/binary>>,
+            Callee = connect(#{serializers => [S]}),
+            CalleePid = conn_pid(Callee),
+            Ref = erlang:monitor(process, CalleePid),
+            {ok, _} = bondy_connect_client:register(Callee, Proc, fun
+                ([~"bad"], _, _) -> {ok, #{args => [self()]}};
+                ([~"good"], _, _) -> {ok, #{args => [~"good"]}}
+            end),
+            Caller = connect(#{}),
+            ?assertMatch(
+                {S, {error, #{uri := ?BONDY_CONNECT_INTERNAL_ERROR}}},
+                {S, bondy_connect_client:call(Caller, Proc, [~"bad"])}
+            ),
+            ?assertMatch(
+                {S, {ok, #{args := [~"good"]}}},
+                {S, bondy_connect_client:call(Caller, Proc, [~"good"])}
+            ),
+            receive
+                {'DOWN', Ref, process, CalleePid, Reason} ->
+                    ct:fail({S, callee_connection_down, Reason})
+            after 0 ->
+                ok
+            end,
+            ok = bondy_connect_client:disconnect(Caller),
+            ok = bondy_connect_client:disconnect(Callee)
+        end
+     || S <- [json, msgpack, cbor]
+    ].
+
+-doc """
+A progressive result the serializer cannot write ends the invocation: the
+caller gets the results sent before it and then the SDK's internal error, the
+worker is killed, and the callee's connection keeps its pid. Dropping the
+result alone would hand the caller an incomplete stream that looks complete.
+""".
+an_unencodable_progressive_result_ends_the_invocation(_) ->
+    Proc = ~"com.example.resilience.bad_progress",
+    Test = self(),
+    Callee = connect(#{}),
+    CalleePid = conn_pid(Callee),
+    Ref = erlang:monitor(process, CalleePid),
+    {ok, _} = bondy_connect_client:register(Callee, Proc, fun(
+        _, _, #{progress := Progress}
+    ) ->
+        Test ! {worker, self()},
+        ok = Progress([~"first"], #{}),
+        ok = Progress([self()], #{}),
+        timer:sleep(2000),
+        Test ! callee_continued,
+        {ok, #{args => [~"final"]}}
+    end),
+    Caller = connect(#{}),
+    {ok, Token} = bondy_connect_client:call_async(
+        Caller, Proc, [], #{}, #{receive_progress => true}
+    ),
+    Worker =
+        receive
+            {worker, W} -> W
+        after 5000 -> ct:fail(handler_not_running)
+        end,
+    MRef = erlang:monitor(process, Worker),
+    ?assertMatch({progress, #{args := [~"first"]}}, next_reply(Token)),
+    ?assertMatch(
+        {error, #{uri := ?BONDY_CONNECT_INTERNAL_ERROR}}, next_reply(Token)
+    ),
+    receive
+        {'DOWN', MRef, process, Worker, _} -> ok;
+        callee_continued -> ct:fail(invocation_not_ended)
+    after 5000 ->
+        ct:fail(worker_not_killed)
+    end,
+    receive
+        {bondy_connect_client, Token, Extra} -> ct:fail({extra_reply, Extra})
+    after 1000 -> ok
+    end,
+    receive
+        {'DOWN', Ref, process, CalleePid, Reason} ->
+            ct:fail({callee_connection_down, Reason})
+    after 0 ->
+        ok
+    end,
+    ok = bondy_connect_client:disconnect(Caller),
+    ok = bondy_connect_client:disconnect(Callee).
+
+-doc """
+A callee reply or progressive result larger than a raw socket frame (2^24
+bytes) is refused by the transport as `message_too_large`, and is handled as
+an unencodable one is: a final reply is answered with the SDK's internal
+error, and a progressive result ends the invocation with it. The callee's
+connection keeps its pid. The case covers the size refusal over TCP with
+json, not a dead link.
+""".
+an_oversized_callee_reply_is_an_internal_error(_) ->
+    Proc = ~"com.example.resilience.oversized_reply",
+    Oversized = binary:copy(~"x", 1 bsl 24),
+    Callee = connect(#{}),
+    CalleePid = conn_pid(Callee),
+    Ref = erlang:monitor(process, CalleePid),
+    {ok, _} = bondy_connect_client:register(Callee, Proc, fun
+        ([~"final"], _, _) ->
+            {ok, #{args => [Oversized]}};
+        ([~"progress"], _, #{progress := Progress}) ->
+            ok = Progress([Oversized], #{}),
+            timer:sleep(2000),
+            {ok, #{args => [~"final"]}}
+    end),
+    Caller = connect(#{}),
+    ?assertMatch(
+        {error, #{uri := ?BONDY_CONNECT_INTERNAL_ERROR}},
+        bondy_connect_client:call(Caller, Proc, [~"final"])
+    ),
+    {ok, Token} = bondy_connect_client:call_async(
+        Caller, Proc, [~"progress"], #{}, #{receive_progress => true}
+    ),
+    ?assertMatch(
+        {error, #{uri := ?BONDY_CONNECT_INTERNAL_ERROR}}, next_reply(Token)
+    ),
+    receive
+        {'DOWN', Ref, process, CalleePid, Reason} ->
+            ct:fail({callee_connection_down, Reason})
+    after 0 ->
+        ok
+    end,
+    ok = bondy_connect_client:disconnect(Caller),
+    ok = bondy_connect_client:disconnect(Callee).
+
+-doc """
+A reply the YIELD or ERROR constructor would refuse, here an error URI that is
+not a URI, arguments that are not a list and keyword arguments that are not a
+map, is an invalid handler return. The caller gets the SDK's internal error and
+the callee's connection keeps its pid and serves the next call.
+""".
+a_callee_reply_that_cannot_be_built_is_an_internal_error(_) ->
+    Proc = ~"com.example.resilience.unbuildable_reply",
+    Callee = connect(#{}),
+    CalleePid = conn_pid(Callee),
+    Ref = erlang:monitor(process, CalleePid),
+    {ok, _} = bondy_connect_client:register(Callee, Proc, fun
+        ([~"bad_uri"], _, _) -> {error, #{uri => ~"bad uri!"}};
+        ([~"bad_args"], _, _) -> {ok, #{args => not_a_list}};
+        ([~"bad_kwargs"], _, _) -> {ok, #{args => [], kwargs => [a]}};
+        ([~"bad_error_args"], _, _) -> {error, #{uri => ~"a.b", args => x}};
+        ([~"good"], _, _) -> {ok, #{args => [~"good"]}}
+    end),
+    Caller = connect(#{}),
+    [
+        ?assertMatch(
+            {error, #{uri := ?BONDY_CONNECT_INTERNAL_ERROR}},
+            bondy_connect_client:call(Caller, Proc, [Bad]),
+            Bad
+        )
+     || Bad <- [~"bad_uri", ~"bad_args", ~"bad_kwargs", ~"bad_error_args"]
+    ],
+    ?assertMatch(
+        {ok, #{args := [~"good"]}},
+        bondy_connect_client:call(Caller, Proc, [~"good"])
+    ),
+    receive
+        {'DOWN', Ref, process, CalleePid, Reason} ->
+            ct:fail({callee_connection_down, Reason})
+    after 0 ->
+        ok
+    end,
+    ok = bondy_connect_client:disconnect(Caller),
+    ok = bondy_connect_client:disconnect(Callee).
+
+-doc """
+A handler return that is not a valid reply is reported with a warning that
+does not carry the return, since the return holds the reply's payload. The
+case covers arguments that are not a list; the log of a handler that raises
+is not covered.
+""".
+an_invalid_handler_return_is_not_logged(_) ->
+    Proc = ~"com.example.resilience.invalid_return_log",
+    Secret = ~"SECRET-PAYLOAD-0123456789",
+    Callee = connect(#{}),
+    {ok, _} = bondy_connect_client:register(
+        Callee, Proc, fun(_, _, _) -> {ok, #{args => Secret}} end
+    ),
+    Caller = connect(#{}),
+    ok = logger:add_handler(?FUNCTION_NAME, ?MODULE, #{
+        level => warning, config => #{pid => self()}
+    }),
+    try
+        ?assertMatch(
+            {error, #{uri := ?BONDY_CONNECT_INTERNAL_ERROR}},
+            bondy_connect_client:call(Caller, Proc, [])
+        ),
+        receive
+            {invalid_return_logged, Report} ->
+                ?assertEqual(
+                    nomatch,
+                    binary:match(
+                        iolist_to_binary(io_lib:format("~0p", [Report])), Secret
+                    )
+                )
+        after 5000 -> ct:fail(no_warning)
+        end
+    after
+        ok = logger:remove_handler(?FUNCTION_NAME),
+        ok = bondy_connect_client:disconnect(Caller),
+        ok = bondy_connect_client:disconnect(Callee)
+    end.
+
+%% logger handler callback: forwards the invalid handler return warning, and
+%% nothing else, to the test process.
+log(
+    #{
+        msg :=
+            {report,
+                #{
+                    description :=
+                        "Callee handler returned an unexpected value."
+                } = Report}
+    },
+    #{config := #{pid := Pid}}
+) ->
+    Pid ! {invalid_return_logged, Report},
+    ok;
+log(_Event, _Config) ->
+    ok.
+
+-doc """
+Before the session is established, the progressive-call operations return
+`not_established`, as `call/*` does. The mock server completes the raw socket
+handshake and never sends WELCOME, which holds the connection in
+`establishing`. The other states before `established` are not covered.
+""".
+a_stream_operation_before_the_session_is_not_established(_) ->
+    {ok, LSock} = gen_tcp:listen(0, [
+        binary, {ip, {127, 0, 0, 1}}, {active, false}, {reuseaddr, true}
+    ]),
+    {ok, Port} = inet:port(LSock),
+    Server = spawn(fun() ->
+        receive
+            go -> ok
+        end,
+        {ok, Sock} = gen_tcp:accept(LSock, 10000),
+        {ok, Handshake} = gen_tcp:recv(Sock, 4, 5000),
+        ok = gen_tcp:send(Sock, Handshake),
+        receive
+            stop -> ok
+        end
+    end),
+    ok = gen_tcp:controlling_process(LSock, Server),
+    Server ! go,
+    {ok, Pid} = bondy_connect_manager:connect(undefined, #{
+        transport => tcp,
+        endpoint => {?HOST, Port},
+        realm => ?REALM,
+        auth => #{method => ?WAMP_ANON_AUTH},
+        serializers => [json],
+        ping => #{enabled => false},
+        reconnect => #{enabled => false}
+    }),
+    try
+        ok = wait_until(
+            fun() -> bondy_connect_connection:status(Pid) =:= establishing end,
+            100,
+            20
+        ),
+        Uri = ~"com.example.resilience.before_established",
+        NotEstablished = {error, not_established},
+        Tagged = {error, #{kind => client, reason => not_established}},
+        ?assertEqual(
+            Tagged, bondy_connect_connection:call(Pid, Uri, [], #{}, #{})
+        ),
+        ?assertEqual(
+            Tagged,
+            bondy_connect_connection:call_stream(Pid, Uri, [], #{}, #{})
+        ),
+        ?assertEqual(
+            NotEstablished,
+            bondy_connect_connection:send_input(Pid, make_ref(), [], #{})
+        ),
+        ?assertEqual(
+            NotEstablished,
+            bondy_connect_connection:finish_input(Pid, make_ref(), [], #{})
+        )
+    after
+        _ = bondy_connect_manager:disconnect(Pid),
+        Server ! stop
+    end.
+
+-doc """
+A REGISTER and a SUBSCRIBE sent but not yet answered when the link drops
+return `disconnected`, and leave nothing declared for the reconnect to replay.
+The mock server establishes the session, never answers, and then closes the
+link; the case covers a disconnect, not a timeout.
+""".
+a_registration_in_flight_at_a_disconnect_is_not_declared(_) ->
+    Server = start_drop_server(),
+    {ok, Conn} = bondy_connect_client:connect(#{
+        transport => tcp,
+        endpoint => {?HOST, drop_server_port(Server)},
+        realm => ?REALM,
+        auth => #{method => ?WAMP_ANON_AUTH},
+        serializers => [json],
+        ping => #{enabled => false},
+        reconnect => #{
+            enabled => true,
+            retry_initial_connect => false,
+            max_retries => 100,
+            interval => 100,
+            deadline => 0,
+            backoff_enabled => false
+        }
+    }),
+    try
+        [RegCaller, SubCaller] = in_flight_declarations(
+            Conn, ~"com.example.resilience.in_flight"
+        ),
+        ok = drop_server_drop(Server),
+        Disconnected = {error, #{kind => client, reason => disconnected}},
+        ?assertEqual({register, Disconnected}, caller_result(RegCaller)),
+        ?assertEqual({subscribe, Disconnected}, caller_result(SubCaller)),
+        ?assertEqual({[], []}, declared(Conn))
+    after
+        ok = bondy_connect_client:disconnect(Conn),
+        stop_drop_server(Server)
+    end.
+
+-doc """
+A REGISTER and a SUBSCRIBE the router never answers return `timeout`, and
+leave nothing declared for a reconnect to replay. The mock server establishes
+the session and stays silent; the case covers the admin timeout, not a
+disconnect.
+""".
+a_registration_that_times_out_is_not_declared(_) ->
+    Server = start_silent_server(),
+    {ok, Conn} = bondy_connect_client:connect(#{
+        transport => tcp,
+        endpoint => {?HOST, silent_server_port(Server)},
+        realm => ?REALM,
+        auth => #{method => ?WAMP_ANON_AUTH},
+        serializers => [json],
+        ping => #{enabled => false},
+        reconnect => #{enabled => false}
+    }),
+    try
+        [RegCaller, SubCaller] = in_flight_declarations(
+            Conn, ~"com.example.resilience.timed_out"
+        ),
+        TimedOut = {error, #{kind => client, reason => timeout}},
+        ?assertEqual({register, TimedOut}, caller_result(RegCaller)),
+        ?assertEqual({subscribe, TimedOut}, caller_result(SubCaller)),
+        ?assertEqual({[], []}, declared(Conn))
+    after
+        ok = bondy_connect_client:disconnect(Conn),
+        stop_silent_server(Server)
+    end.
+
+-doc """
+A REGISTERED or SUBSCRIBED that arrives after the request timed out is undone
+with an UNREGISTER or UNSUBSCRIBE: its caller was told `timeout`, so nothing
+is declared, and a registration left on the router would be answered with
+`no_such_registration`. A late SUBSCRIBED that carries the id of a
+subscription the connection holds is left alone: the router answers a second
+SUBSCRIBE to a topic with the id of the first, so undoing it would remove the
+first. The mock server is scripted by the case.
+
+The case holds the connection for 300 ms while the callers issue the requests,
+so each caller starts to wait before the connection does. A caller whose wait
+ended first would be told `timeout` while the connection still accepted the
+answer. Not covered: a late answer to a request replayed after a reconnect.
+""".
+a_late_confirmation_is_undone(_) ->
+    Server = start_scripted_server(),
+    {ok, Conn} = bondy_connect_client:connect(#{
+        transport => tcp,
+        endpoint => {?HOST, scripted_server_port(Server)},
+        realm => ?REALM,
+        auth => #{method => ?WAMP_ANON_AUTH},
+        serializers => [json],
+        ping => #{enabled => false},
+        reconnect => #{enabled => false}
+    }),
+    Test = self(),
+    Held = ~"com.example.resilience.late.held",
+    Other = ~"com.example.resilience.late.other",
+    Subscribe = fun(Topic) ->
+        bondy_connect_client:subscribe(Conn, Topic, fun(_, _, _) -> ok end, #{})
+    end,
+    try
+        _ = spawn_link(fun() -> Test ! {held, Subscribe(Held)} end),
+        #subscribe{request_id = HeldReq} = scripted_next(Server, 5000),
+        ok = scripted_send(Server, bondy_wamp_message:subscribed(HeldReq, 888)),
+        receive
+            {held, Result} -> ?assertEqual({ok, 888}, Result)
+        after 5000 -> ct:fail(held_subscription_not_confirmed)
+        end,
+        Ops = [
+            fun() ->
+                bondy_connect_client:register(Conn, Other, ok_handler(), #{})
+            end,
+            fun() -> Subscribe(Other) end,
+            fun() -> Subscribe(Held) end
+        ],
+        %% The connection takes the requests 300 ms after the callers issue
+        %% them, so each caller starts waiting 300 ms before the connection
+        %% does.
+        ok = sys:suspend(conn_pid(Conn)),
+        _ = [spawn_link(fun() -> Test ! {late, Op()} end) || Op <- Ops],
+        ok = timer:sleep(300),
+        ok = sys:resume(conn_pid(Conn)),
+        Requests = [scripted_next(Server, 5000) || _ <- Ops],
+        TimedOut = {error, #{kind => client, reason => timeout}},
+        [
+            receive
+                {late, Late} -> ?assertEqual(TimedOut, Late)
+            after 20000 -> ct:fail(request_did_not_time_out)
+            end
+         || _ <- Ops
+        ],
+        [#register{request_id = RegReq}] = [
+            R
+         || #register{} = R <- Requests
+        ],
+        [#subscribe{request_id = OtherReq}] = [
+            R
+         || #subscribe{topic_uri = T} = R <- Requests, T =:= Other
+        ],
+        [#subscribe{request_id = AgainReq}] = [
+            R
+         || #subscribe{topic_uri = T} = R <- Requests, T =:= Held
+        ],
+        ok = scripted_send(Server, bondy_wamp_message:registered(RegReq, 777)),
+        ok = scripted_send(
+            Server, bondy_wamp_message:subscribed(OtherReq, 999)
+        ),
+        ok = scripted_send(
+            Server, bondy_wamp_message:subscribed(AgainReq, 888)
+        ),
+        ?assertMatch(
+            #unregister{registration_id = 777}, scripted_next(Server, 5000)
+        ),
+        ?assertMatch(
+            #unsubscribe{subscription_id = 999}, scripted_next(Server, 5000)
+        ),
+        ?assertEqual(none, scripted_next(Server, 1000)),
+        {Regs, Subs} = declared(Conn),
+        ?assertEqual({[], [Held]}, {Regs, [U || {U, _, _} <- Subs]})
+    after
+        ok = bondy_connect_client:disconnect(Conn),
+        stop_scripted_server(Server)
+    end.
+
+-doc """
+A REGISTER the router answers with an ERROR (here a second registration of a
+procedure another session holds) returns that error, and leaves nothing
+declared for a reconnect to replay. A refused second REGISTER of a procedure
+the same connection holds leaves the first handler declared. The case covers a
+router refusal, not a timeout or a disconnect while the request is in flight.
+""".
+a_registration_the_router_refuses_is_not_declared(_) ->
+    Uri = ~"com.example.resilience.router_refused_registration",
+    Holder = connect(#{}),
+    {ok, _} = bondy_connect_client:register(Holder, Uri, ok_handler(), #{}),
+    Conn = connect(#{reconnect => #{enabled => false}}),
+    ?assertMatch(
+        {error, #{kind := wamp}},
+        bondy_connect_client:register(Conn, Uri, ok_handler(), #{})
+    ),
+    {Regs, _} = declared(Conn),
+    ?assertEqual([], [U || {U, _, _} <- Regs, U =:= Uri]),
+    Second = fun(_, _, _) -> {ok, #{args => [~"second"]}} end,
+    ?assertMatch(
+        {error, #{kind := wamp}},
+        bondy_connect_client:register(Holder, Uri, Second, #{})
+    ),
+    {HolderRegs, _} = declared(Holder),
+    ?assertEqual(
+        [ok_handler()], [H || {U, H, _} <- HolderRegs, U =:= Uri]
+    ),
+    ok = bondy_connect_client:disconnect(Conn),
+    ok = bondy_connect_client:disconnect(Holder).
+
+-doc """
+A REGISTER or SUBSCRIBE the transport refuses was never sent, so the router
+holds nothing for it, and the caller gets no id to undo it with. It must
+therefore leave no declaration behind: a declaration is what a reconnect
+replays. The case uses a URI larger than a raw socket frame (2^24 bytes),
+which the transport refuses as `message_too_large`. White-box: the
+connection's registry is read with `sys:get_state/1`, as no public function
+exposes it.
+""".
+a_refused_registration_or_subscription_is_not_declared(_) ->
+    Conn = connect(#{reconnect => #{enabled => false}}),
+    Uri = <<
+        "com.example.resilience.refused_declaration.",
+        (binary:copy(~"x", 1 bsl 24))/binary
+    >>,
+    ?assertMatch(
+        {error, #{kind := client, reason := {message_too_large, _, _}}},
+        bondy_connect_client:register(Conn, Uri, ok_handler(), #{})
+    ),
+    ?assertMatch(
+        {error, #{kind := client, reason := {message_too_large, _, _}}},
+        bondy_connect_client:subscribe(Conn, Uri, fun(_, _, _) -> ok end, #{})
+    ),
+    {Regs, Subs} = declared(Conn),
+    ?assertEqual(
+        {[], []},
+        {
+            [U || {U, _, _} <- Regs, U =:= Uri],
+            [U || {U, _, _} <- Subs, U =:= Uri]
+        }
+    ),
+    ok = bondy_connect_client:disconnect(Conn).
+
+-doc """
+WAMP URIs "MUST be Unicode strings" (WAMP §2.1.1), so a `register/*` or
+`subscribe/*` whose URI is not valid UTF-8 raises `{invalid_uri, Uri}` in the
+caller, as any invalid URI does, and nothing reaches the connection.
+""".
+a_uri_that_is_not_utf8_raises_in_the_caller(_) ->
+    Conn = connect(#{}),
+    Pid = conn_pid(Conn),
+    Uri = <<"com.example.resilience.non_utf8.", 255>>,
+    ?assertError(
+        {invalid_uri, Uri},
+        bondy_connect_client:register(Conn, Uri, ok_handler(), #{})
+    ),
+    ?assertError(
+        {invalid_uri, Uri},
+        bondy_connect_client:subscribe(Conn, Uri, fun(_, _, _) -> ok end, #{})
+    ),
+    ?assertEqual(Pid, conn_pid(Conn)),
+    ?assert(is_process_alive(Pid)),
+    ok = bondy_connect_client:disconnect(Conn).
+
+-doc """
+`call_async/5` promises that the terminal delivery is
+`{error, bondy_connect_client:call_error()}`, a `kind`-tagged map, so a CALL
+refused before it is sent must be delivered tagged like any other client error.
+""".
+a_refused_async_call_is_delivered_as_a_call_error(_) ->
+    Conn = connect(#{reconnect => #{enabled => false}}),
+    {ok, Token} = bondy_connect_client:call_async(
+        Conn, ~"com.example.resilience.any", [self()]
+    ),
+    ?assertEqual(?REFUSED(json), next_reply(Token)),
+    ok = bondy_connect_client:disconnect(Conn).
+
+%% =============================================================================
 %% HELPERS
 %% =============================================================================
 
@@ -851,6 +1588,111 @@ next_server_report() ->
     receive
         {request_id_server, Report} -> Report
     after 10000 -> ct:fail(no_server_report)
+    end.
+
+%% @private
+%% Runs `Check` on a connection using serializer `S` while a call is in
+%% flight on it. `Check` makes a request and asserts how it was refused; this
+%% then checks the refusal touched that request alone: the connection keeps
+%% its pid and the call in flight completes.
+refused_alone(S, Check) ->
+    %% Unique, so a failed run's callee cannot hold the next run's procedure.
+    N = integer_to_binary(erlang:unique_integer([positive])),
+    Proc = <<"com.example.resilience.slow.", N/binary>>,
+    Callee = connect(#{}),
+    {ok, _} = bondy_connect_client:register(Callee, Proc, fun(_, _, _) ->
+        timer:sleep(500),
+        {ok, #{args => [~"done"]}}
+    end),
+    Conn = connect(#{serializers => [S], reconnect => #{enabled => false}}),
+    Pid = conn_pid(Conn),
+    Ref = erlang:monitor(process, Pid),
+    {ok, Token} = bondy_connect_client:call_async(Conn, Proc, []),
+    _ = Check(Conn, Proc),
+    InFlight =
+        receive
+            {bondy_connect_client, Token, Reply} -> Reply
+        after 5000 -> no_reply
+        end,
+    ?assertMatch({S, {ok, #{args := [~"done"]}}}, {S, InFlight}),
+    receive
+        {'DOWN', Ref, process, Pid, Reason} ->
+            ct:fail({S, connection_down, Reason})
+    after 0 ->
+        ok
+    end,
+    ok = bondy_connect_client:disconnect(Conn),
+    ok = bondy_connect_client:disconnect(Callee).
+
+%% @private
+%% The connection's declared registrations and subscriptions.
+declared(Conn) ->
+    {_State, Data} = sys:get_state(conn_pid(Conn)),
+    [Registry] = [
+        E
+     || E <- tuple_to_list(Data),
+        is_tuple(E),
+        tuple_size(E) > 0,
+        element(1, E) =:= registry
+    ],
+    {
+        bondy_connect_registry:declared_registrations(Registry),
+        bondy_connect_registry:declared_subscriptions(Registry)
+    }.
+
+%% @private Start a `register` and a `subscribe` of `Uri` from their own
+%% processes, and return once the connection has sent both.
+in_flight_declarations(Conn, Uri) ->
+    Test = self(),
+    Callers = [
+        spawn_link(fun() ->
+            Test ! {caller_result, self(), {Op, Fun(Conn, Uri)}}
+        end)
+     || {Op, Fun} <- [
+            {register, fun(C, U) ->
+                bondy_connect_client:register(C, U, ok_handler(), #{})
+            end},
+            {subscribe, fun(C, U) ->
+                bondy_connect_client:subscribe(
+                    C, U, fun(_, _, _) -> ok end, #{}
+                )
+            end}
+        ]
+    ],
+    ok = wait_until(
+        fun() ->
+            lists:all(
+                fun(P) -> process_info(P, status) =:= {status, waiting} end,
+                Callers
+            )
+        end,
+        100,
+        10
+    ),
+    %% A system message is handled after the calls already queued before it.
+    _ = sys:get_state(conn_pid(Conn)),
+    Callers.
+
+%% @private
+caller_result(Caller) ->
+    receive
+        {caller_result, Caller, Result} -> Result
+    after 20000 -> ct:fail({no_result, Caller})
+    end.
+
+%% @private
+next_reply(Token) ->
+    receive
+        {bondy_connect_client, Token, Reply} -> Reply
+    after 5000 ->
+        ct:fail(no_reply)
+    end.
+
+%% @private
+drain(Input, Acc) ->
+    case Input() of
+        {more, _, _} -> drain(Input, Acc);
+        {last, _, _} -> Acc
     end.
 
 %% @private
@@ -979,6 +1821,71 @@ silent_drain(Sock) ->
     case gen_tcp:recv(Sock, 0, infinity) of
         {ok, _Data} -> silent_drain(Sock);
         {error, _} -> ok
+    end.
+
+%% @private Start a mock raw-socket WAMP server for one session that the test
+%% scripts: after the handshake and an anonymous WELCOME it forwards each WAMP
+%% message the client sends to the starting process (`scripted_next/2`) and
+%% sends the client what it is told to (`scripted_send/2`). The codec is JSON.
+start_scripted_server() ->
+    {ok, LSock} = gen_tcp:listen(0, [
+        binary,
+        {ip, {127, 0, 0, 1}},
+        {active, false},
+        {reuseaddr, true},
+        {packet, 0}
+    ]),
+    {ok, Port} = inet:port(LSock),
+    Test = self(),
+    Pid = spawn(fun() ->
+        receive
+            go -> ok
+        end,
+        {ok, Sock} = gen_tcp:accept(LSock, 10000),
+        ok = serve_welcome(Sock),
+        ok = inet:setopts(Sock, [{active, true}]),
+        scripted_loop(
+            Sock, Test, bondy_connect_codec:new(json, 1048576, 1048576)
+        )
+    end),
+    ok = gen_tcp:controlling_process(LSock, Pid),
+    Pid ! go,
+    {scripted_server, Port, Pid}.
+
+%% @private
+scripted_server_port({scripted_server, Port, _Pid}) ->
+    Port.
+
+%% @private
+stop_scripted_server({scripted_server, _Port, Pid}) ->
+    _ = exit(Pid, kill),
+    ok.
+
+%% @private Send `Msg` to the client.
+scripted_send({scripted_server, _Port, Pid}, Msg) ->
+    Pid ! {scripted_send, Msg},
+    ok.
+
+%% @private The next WAMP message the client sent, or `none` after `Timeout`.
+scripted_next({scripted_server, _Port, Pid}, Timeout) ->
+    receive
+        {scripted_server, Pid, Msg} -> Msg
+    after Timeout -> none
+    end.
+
+%% @private
+scripted_loop(Sock, Test, Codec) ->
+    receive
+        {tcp, Sock, Data} ->
+            {ok, Items, Codec1} = bondy_connect_codec:decode(Data, Codec),
+            _ = [Test ! {scripted_server, self(), Item} || Item <- Items],
+            scripted_loop(Sock, Test, Codec1);
+        {scripted_send, Msg} ->
+            {ok, Frame} = bondy_connect_codec:encode(Msg, Codec),
+            ok = gen_tcp:send(Sock, Frame),
+            scripted_loop(Sock, Test, Codec);
+        {tcp_closed, Sock} ->
+            ok
     end.
 
 %% @private Start a mock raw-socket WAMP server that establishes *one* session

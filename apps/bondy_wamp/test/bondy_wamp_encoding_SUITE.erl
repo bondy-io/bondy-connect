@@ -1665,7 +1665,7 @@ partial_decode_call_test(_) ->
         fun({Enc, Subprotocol}) ->
             Bin = iolist_to_binary(bondy_wamp_encoding:encode(M, Enc)),
             {[Decoded], <<>>} = bondy_wamp_encoding:decode(Subprotocol, Bin),
-            ?assertMatch({Enc, _}, bondy_wamp_message:partial(Decoded)),
+            ?assertEqual(Enc, element(1, bondy_wamp_message:partial(Decoded))),
 
             Full = bondy_wamp_message:decode_partial(Decoded),
             ?assertEqual([1, 2], Full#call.args),
@@ -1699,7 +1699,7 @@ partial_decode_ppt_test(_) ->
         fun({M, {Enc, Subprotocol}}) ->
             Bin = iolist_to_binary(bondy_wamp_encoding:encode(M, Enc)),
             {[Decoded], <<>>} = bondy_wamp_encoding:decode(Subprotocol, Bin),
-            ?assertMatch({Enc, _}, bondy_wamp_message:partial(Decoded)),
+            ?assertEqual(Enc, element(1, bondy_wamp_message:partial(Decoded))),
             Full = bondy_wamp_message:decode_partial(Decoded),
             ?assertEqual(Payload, args_of(Full)),
             ?assertEqual(undefined, bondy_wamp_message:partial(Full))
@@ -1722,6 +1722,57 @@ partial_decode_ppt_test(_) ->
         end,
         [{json, {ws, text, json}}, {cbor, {ws, binary, cbor}}]
     ).
+
+%% Each message type whose options or details carry `ppt_scheme`, with a
+%% payload that is not one binary argument (two integers, two binaries, one
+%% binary and an ArgumentsKw), raises `badarg` from `decode/2` in every
+%% encoding. Before the check, the JSON and CBOR frames decoded to a partial,
+%% and the raise came at a receiver's encode. One binary argument decodes, and
+%% in JSON and CBOR so does one with an empty ArgumentsKw, which ingress drops.
+a_ppt_payload_that_is_not_one_binary_is_refused_at_ingress_test(_) ->
+    Opts = #{ppt_scheme => ~"x"},
+    Heads = [
+        [?PUBLISH, 1, Opts, ~"com.example.t"],
+        [?CALL, 1, Opts, ~"com.example.p"],
+        [?YIELD, 1, Opts],
+        [?EVENT, 1, 2, Opts],
+        [?INVOCATION, 1, 2, Opts],
+        [?RESULT, 1, Opts],
+        [?ERROR, ?CALL, 1, Opts, ~"com.example.e"]
+    ],
+    Encodings = [
+        {json, {ws, text, json}},
+        {cbor, {ws, binary, cbor}},
+        {msgpack, {ws, binary, msgpack}}
+    ],
+    Decode = fun(Frame, {Enc, Subprotocol}) ->
+        Bin = iolist_to_binary(bondy_wamp_encoding:encode(Frame, Enc)),
+        bondy_wamp_encoding:decode(Subprotocol, Bin)
+    end,
+    _ = [
+        ?assertError(badarg, Decode(Head ++ Payload, EncSub))
+     || Head <- Heads,
+        Payload <- [
+            [[1, 2]], [[~"a", ~"b"]], [[~"a"], #{~"k" => 1}]
+        ],
+        EncSub <- Encodings
+    ],
+    _ = [
+        ?assertMatch(
+            {[_], <<>>}, Decode(Head ++ [[~"a"]], EncSub)
+        )
+     || Head <- Heads, EncSub <- Encodings
+    ],
+    _ = [
+        begin
+            {[M], <<>>} = Decode(Head ++ [[~"a"], #{}], EncSub),
+            ?assertEqual(
+                [~"a"], args_of(bondy_wamp_message:decode_partial(M))
+            )
+        end
+     || Head <- Heads, EncSub <- lists:droplast(Encodings)
+    ],
+    ok.
 
 args_of(#call{args = A}) -> A;
 args_of(#publish{args = A}) -> A;
@@ -2054,3 +2105,299 @@ datetime_list_encodes_as_strings_test(_) ->
             {{ws, binary, msgpack}, msgpack}
         ]
     ).
+
+%% `is_key_value_list/1` accepts a proper, non-empty list of pairs whose keys
+%% are binaries, atoms, integers or floats, and nothing else. The rows that
+%% return `false` are the ones a head-only check would accept.
+is_key_value_list_test(_) ->
+    Rows = [
+        {true, [{a, 1}]},
+        {true, [{~"k", 1}, {a, 2}, {3, 4}, {1.5, 6}]},
+        {false, []},
+        {false, [{a, 1}, 2]},
+        {false, [{a, 1}, {b, 2, 3}]},
+        {false, [{a, 1}, {{x}, 2}]},
+        {false, [{a, 1} | 2]},
+        {false, [{a, 1} | {b, 2}]},
+        {false, [{{x}, 1}]},
+        {false, [1, {a, 1}]},
+        {false, {a, 1}},
+        {false, #{a => 1}}
+    ],
+    [
+        ?assertEqual(
+            {T, Expected}, {T, bondy_wamp_encoding:is_key_value_list(T)}
+        )
+     || {Expected, T} <- Rows
+    ],
+    ok.
+
+%% Each serializer writes a list of pairs as a map. It writes a list that only
+%% starts with a pair as a list, so it refuses the pair as it refuses any
+%% tuple. It refuses an improper list that starts with a pair as it refuses any
+%% improper list. A serializer that checked only the first element would drop
+%% the other elements or raise `function_clause`. Decoding is not covered.
+a_list_that_only_starts_with_a_pair_is_not_a_map_test(_) ->
+    Encode = fun(T, Enc) ->
+        M = bondy_wamp_message:result(1, #{}, [T]),
+        iolist_to_binary(bondy_wamp_encoding:encode(M, Enc))
+    end,
+    Pairs = [{a, ~"b"}, {~"c", 1}],
+    lists:foreach(
+        fun({Sub, Enc}) ->
+            Opts = [
+                {partial_decode, false} | bondy_wamp_encoding:opts(Enc, decode)
+            ],
+            {[R], <<>>} = bondy_wamp_encoding:decode(
+                Sub, Encode(Pairs, Enc), Opts
+            ),
+            ?assertEqual([#{~"a" => ~"b", ~"c" => 1}], R#result.args, Enc)
+        end,
+        [
+            {{ws, text, json}, json},
+            {{ws, binary, cbor}, cbor},
+            {{ws, binary, msgpack}, msgpack}
+        ]
+    ),
+    Mixed = [{a, b}, 1],
+    ?assertError({unsupported_type, {a, b}}, Encode(Mixed, json)),
+    ?assertError({badarg, {a, b}}, Encode(Mixed, msgpack)),
+    ?assertError({badarg, {a, b}}, Encode(Mixed, cbor)),
+    Improper = [{a, b} | 1],
+    ?assertError({unsupported_type, {a, b}}, Encode(Improper, json)),
+    ?assertError(badarg, Encode(Improper, msgpack)),
+    ?assertError(badarg, Encode(Improper, cbor)).
+
+%% A CBOR PUBLISH whose payload is kept as it arrived still names its request
+%% when its URI is invalid, so the session answers ERROR and goes on. Without
+%% the clause for the CBOR partial shape in `request_info/1` the decode raises
+%% `function_clause`. The JSON frame is the control.
+a_partial_publish_with_an_invalid_uri_names_its_request_test(_) ->
+    Uri = <<"com..example">>,
+    Frame = [?PUBLISH, 7, #{}, Uri, [1], #{~"k" => 2}],
+    lists:foreach(
+        fun({Enc, Subprotocol}) ->
+            Bin = iolist_to_binary(bondy_wamp_encoding:encode(Frame, Enc)),
+            ?assertError(
+                {invalid_uri, Uri, #{request_type := ?PUBLISH, request_id := 7}},
+                bondy_wamp_encoding:decode(Subprotocol, Bin)
+            )
+        end,
+        [{cbor, {ws, binary, cbor}}, {json, {ws, text, json}}]
+    ).
+
+%% =============================================================================
+%% try_encode/2
+%% =============================================================================
+
+%% Each term a serializer cannot write is refused as unencodable, never
+%% raised, and each term it writes is written. The rows reach every clause of
+%% the rule: json's `unsupported_type` and `function_clause`; msgpack's and
+%% cbor's `{badarg, _}`, and `badarg` from `erlang:length/1` for an improper
+%% list. `erl` writes every row but an improper list, on which
+%% `bondy_wamp_erl` raises bare `badarg`; no decoder builds an improper list,
+%% so only router code can, and the raise propagates.
+try_encode_refuses_what_the_serializer_cannot_write_test(_) ->
+    %% {Name, Term, Serializers that refuse it}
+    Rows = [
+        {pid, self(), [json, msgpack, cbor]},
+        {ref, make_ref(), [json, msgpack, cbor]},
+        {local_fun, fun() -> ok end, [json, msgpack, cbor]},
+        {external_fun, fun lists:reverse/1, [json, msgpack, cbor]},
+        {tuple3, {a, b, c}, [json, msgpack, cbor]},
+        {bitstring, <<1:3>>, [json, msgpack, cbor]},
+        {non_utf8, <<255, 254>>, []},
+        {improper_list, [a | b], [json, msgpack, cbor]},
+        {pair_then_scalar, [{a, b}, 1], [json, msgpack, cbor]},
+        {improper_pair_head, [{a, b} | 1], [json, msgpack, cbor]},
+        {tuple_key, #{{a} => 1}, [json, msgpack, cbor]},
+        {integer_over_64_bits, 1 bsl 70, [msgpack]},
+        {nested_pid, #{~"k" => [self()]}, [json, msgpack, cbor]}
+    ],
+    [
+        begin
+            M = bondy_wamp_message:call(1, #{}, ~"com.example.p", [T]),
+            Expected =
+                case lists:member(S, Refusing) of
+                    true -> refused;
+                    false -> written
+                end,
+            Got =
+                case bondy_wamp_encoding:try_encode(M, S) of
+                    {error, {unencodable, S}} ->
+                        refused;
+                    {ok, IOData} when is_list(IOData); is_binary(IOData) ->
+                        written
+                end,
+            ?assertEqual({Name, S, Expected}, {Name, S, Got})
+        end
+     || {Name, T, Refusing} <- Rows, S <- [json, msgpack, cbor]
+    ],
+    [
+        case Name of
+            improper_list ->
+                ?assertError(badarg, bondy_wamp_encoding:try_encode(M, erl));
+            improper_pair_head ->
+                ?assertError(badarg, bondy_wamp_encoding:try_encode(M, erl));
+            _ ->
+                ?assertMatch({ok, _}, bondy_wamp_encoding:try_encode(M, erl))
+        end
+     || {Name, T, _} <- Rows,
+        M <- [bondy_wamp_message:call(1, #{}, ~"com.example.p", [T])]
+    ].
+
+%% What only a router defect can produce raises outside the rule, so
+%% `try_encode/2` lets it propagate instead of refusing it: a term that is not
+%% a WAMP record, and partials built by hand past the ingress checks. A
+%% malformed JSON tail for a msgpack receiver, a truncated CBOR tail for a JSON
+%% receiver, and a PPT partial whose payload is `[1, 2]` for a msgpack
+%% receiver each raise bare `badarg`.
+try_encode_propagates_what_no_peer_can_send_test(_) ->
+    Event = bondy_wamp_message:event(1, 2, #{}),
+    {_, PptTail} = bondy_wamp_json:decode_head(
+        bondy_wamp_json:encode([36, 1, 2, #{}, [1, 2]]), 4
+    ),
+    Ppt = bondy_wamp_message:event(1, 2, #{ppt_scheme => ~"x"}),
+    ?assertError(
+        badarg, bondy_wamp_encoding:try_encode({not_a_wamp_record}, json)
+    ),
+    ?assertError(
+        badarg,
+        bondy_wamp_encoding:try_encode(
+            Event#event{partial = {json, <<",[1,">>}}, msgpack
+        )
+    ),
+    ?assertError(
+        badarg,
+        bondy_wamp_encoding:try_encode(
+            Event#event{partial = {cbor, <<16#59, 0>>, 1}}, json
+        )
+    ),
+    ?assertError(
+        badarg,
+        bondy_wamp_encoding:try_encode(
+            Ppt#event{partial = {json, PptTail}}, msgpack
+        )
+    ).
+
+%% =============================================================================
+%% for_encoding/2 and has_payload/1
+%% =============================================================================
+
+%% A message whose payload packs to `[]` (`args = []`, `kwargs = #{}`, as a
+%% raw record can hold) has no payload and is returned unchanged for every
+%% target; a partial and `args = [1]` are payloads.
+for_encoding_leaves_a_message_without_payload_unchanged_test(_) ->
+    Empty = #event{
+        subscription_id = 1,
+        publication_id = 2,
+        details = #{},
+        args = [],
+        kwargs = #{}
+    },
+    ?assertNot(bondy_wamp_encoding:has_payload(Empty)),
+    [
+        ?assertEqual({ok, Empty}, bondy_wamp_encoding:for_encoding(Empty, Enc))
+     || Enc <- [json, cbor, msgpack, erl, bert]
+    ],
+    WithArgs = bondy_wamp_message:event(1, 2, #{}, [1]),
+    WithPartial = Empty#event{
+        args = undefined, kwargs = undefined, partial = {json, <<"[1]]">>}
+    },
+    ?assert(bondy_wamp_encoding:has_payload(WithArgs)),
+    ?assert(bondy_wamp_encoding:has_payload(WithPartial)).
+
+%% A 3-tuple cannot be written by json or cbor, nor an improper list by cbor:
+%% `{error, {unencodable, Enc}}`. The improper list is refused through the
+%% classifier's `erlang:length/1` rule. (A 2-tuple with a key reads as a
+%% key-value list and encodes.)
+for_encoding_refuses_an_unencodable_payload_test(_) ->
+    M = bondy_wamp_message:publish(1, #{}, ~"com.t", [{a, b, c}]),
+    ?assertEqual(
+        {error, {unencodable, json}}, bondy_wamp_encoding:for_encoding(M, json)
+    ),
+    ?assertEqual(
+        {error, {unencodable, cbor}}, bondy_wamp_encoding:for_encoding(M, cbor)
+    ),
+    Improper = bondy_wamp_message:publish(1, #{}, ~"com.t", [[a | b]]),
+    ?assertEqual(
+        {error, {unencodable, cbor}},
+        bondy_wamp_encoding:for_encoding(Improper, cbor)
+    ),
+    KV = bondy_wamp_message:publish(1, #{}, ~"com.t", [[{k, 1}]]),
+    ?assertMatch({ok, _}, bondy_wamp_encoding:for_encoding(KV, json)).
+
+%% A hand-built partial that does not decode raises bare `badarg` from the
+%% decode that precedes the encode: a decode failure propagates, it signals a
+%% router defect. (The classifier's re-raise is covered through `try_encode/2`,
+%% which shares it: `try_encode_propagates_what_no_peer_can_send_test`.)
+for_encoding_propagates_a_partial_that_does_not_decode_test(_) ->
+    M = bondy_wamp_message:set_partial(
+        bondy_wamp_message:publish(1, #{}, ~"com.t"), {cbor, <<16#59, 0>>, 1}
+    ),
+    ?assertError(badarg, bondy_wamp_encoding:for_encoding(M, json)).
+
+%% A PPT message with decoded `args` gets its tail without the tail being
+%% decoded: the PPT check reads the decoded payload. Counts the calls made by
+%% one worker process, so the suite's parallel cases do not add to it.
+%% Mutation: keep the tail decode in the check; the count is 1.
+a_ppt_tail_is_stored_without_decoding_it_test(_) ->
+    M = bondy_wamp_message:publish(
+        1, #{ppt_scheme => ~"x"}, ~"com.t", [binary:copy(~"z", 4096)]
+    ),
+    [
+        begin
+            {{ok, M1}, Count} = count_calls(
+                [
+                    {bondy_wamp_json, decode_tail, 2},
+                    {bondy_wamp_cbor, decode_tail, 2}
+                ],
+                fun() -> bondy_wamp_encoding:for_encoding(M, Enc) end
+            ),
+            ?assertEqual(0, Count),
+            ?assertNotEqual(undefined, bondy_wamp_message:partial(M1))
+        end
+     || Enc <- [json, cbor]
+    ].
+
+%% A decoded PPT payload that breaks the PPT rule (built with `set_args/2`,
+%% which skips the check) is refused by `set_partial/2`. Mutation: pass every
+%% message that holds decoded arguments; no raise.
+set_partial_refuses_a_decoded_payload_that_breaks_the_ppt_rule_test(_) ->
+    M0 = bondy_wamp_message:publish(1, #{ppt_scheme => ~"x"}, ~"com.t", [~"b"]),
+    M = bondy_wamp_message:set_args(M0, [a, b]),
+    ?assertError(
+        badarg, bondy_wamp_message:set_partial(M, {json, <<"[\"b\"]]">>})
+    ).
+
+%% `{Result, N}`: the result of `Fun`, run in a new process, and the number
+%% of calls that process made to `MFAs`.
+count_calls(MFAs, Fun) ->
+    Self = self(),
+    [erlang:trace_pattern(MFA, true, [local]) || MFA <- MFAs],
+    Worker = spawn(fun() ->
+        receive
+            go -> Self ! {self(), result, Fun()}
+        end
+    end),
+    1 = erlang:trace(Worker, true, [call, {tracer, Self}]),
+    Worker ! go,
+    Result =
+        receive
+            {Worker, result, R} -> R
+        after 5000 -> error(timeout)
+        end,
+    N = drain_calls(Worker, MFAs, 0),
+    [erlang:trace_pattern(MFA, false, [local]) || MFA <- MFAs],
+    {Result, N}.
+
+drain_calls(Worker, MFAs, N) ->
+    receive
+        {trace, Worker, call, {M, F, A}} ->
+            case lists:member({M, F, length(A)}, MFAs) of
+                true -> drain_calls(Worker, MFAs, N + 1);
+                false -> drain_calls(Worker, MFAs, N)
+            end
+    after 200 ->
+        N
+    end.

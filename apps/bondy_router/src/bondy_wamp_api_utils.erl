@@ -59,6 +59,8 @@ short call against every procedure in the second family.
 -export([deprecated_procedure_error/1]).
 -export([no_such_procedure_error/1]).
 -export([no_such_procedure_error/3]).
+-export([unknown_listener_error/2]).
+-export([suspended_listeners_error/2]).
 -export([node_spec/0]).
 -export([dry_run/1]).
 -export([dry_run_result/3]).
@@ -66,8 +68,15 @@ short call against every procedure in the second family.
 -export([stream_pages/3]).
 -export([encodable/1]).
 -export([page_limit/3]).
+-export([invalid_cursor_error/2]).
 -export([page_cursor/1]).
+-export([page_default/0]).
 -export([page_extras/1]).
+-export([page_max/0]).
+-export([page_reply/3]).
+-export([page_reply/4]).
+-export([map_pager/2]).
+-export([keyset_reply/3]).
 -export([deadline/1]).
 -export([retry_deadline/1]).
 -export([budget/2]).
@@ -87,6 +96,17 @@ short call against every procedure in the second family.
 %% enumeration produces — because tripping it means a defective pager, not a
 %% large result.
 -define(STREAM_MAX_CHUNKS, 10000).
+%% The page sizes of every paginated `bondy.*` procedure whose source has none
+%% of its own. `bondy_registry_meta` reads its own from `bondy_config`.
+-define(PAGE_DEFAULT, 100).
+-define(PAGE_MAX, 1000).
+
+-type pager() :: fun(
+    (Limit :: pos_integer(), Cursor :: bondy_pagination:cursor() | undefined) ->
+        {ok, bondy_pagination:result_set()} | {error, term()}
+).
+
+-export_type([pager/0]).
 
 %% =============================================================================
 %% API
@@ -161,10 +181,10 @@ dry_run(#call{} = M) ->
 The reply to a dry run: `Would`, a sentence naming what the real call would
 have done, and `Detail`, whatever the procedure can say about it.
 
-`dry_run => true` is on every such reply and is the load-bearing part. A
-caller that sent `dry_run` and got back a plain success has no way to tell
-"validated, nothing written" from "done" — and the caller most likely to make
-that mistake is the one this convention exists for.
+Every such reply carries `dry_run => true`, and the convention depends on it.
+A caller that sent `dry_run` and got back a plain success cannot tell
+"validated, nothing written" from "done". The caller most likely to make that
+mistake is the one this convention exists for.
 """.
 -spec dry_run_result(
     bondy_wamp_message:call(), binary(), map()
@@ -286,6 +306,11 @@ the callee. A CALL option would never reach a callee, because `bondy_dealer`
 builds INVOCATION.Details from `?WAMP_PPT_ATTRS ++ ?WAMP_TRACE_ATTRS` only, so
 no procedure outside the static `bondy.*` table could implement it.
 
+The limit is an integer or its decimal text. The Admin API forwards the HTTP
+query parameter `_limit` as text, as it arrived (`bondy_admin_api.json`). If
+this function read `"50"` as junk, the page size would silently become
+`Default`.
+
 **Deliberately tolerant.** A junk or out-of-range limit falls back to
 `Default` rather than erroring, because a page size has a sane default and
 refusing the call would be a worse answer than bounding it. `page_cursor/1` is
@@ -298,11 +323,138 @@ strict for the opposite reason.
 page_limit(#call{} = M, Default, Max) when
     is_integer(Default), Default > 0, is_integer(Max), Max >= Default
 ->
-    case kwarg(M, limit, ~"limit", Default) of
+    case integer_text(kwarg(M, limit, ~"limit", Default)) of
         N when is_integer(N), N > 0, N =< Max ->
             N;
         _ ->
             Default
+    end.
+
+-doc "Returns the page size of a paginated `bondy.*` procedure called without `limit`.".
+-spec page_default() -> pos_integer().
+
+page_default() ->
+    ?PAGE_DEFAULT.
+
+-doc "Returns the largest `limit` that a paginated `bondy.*` procedure honours.".
+-spec page_max() -> pos_integer().
+
+page_max() ->
+    ?PAGE_MAX.
+
+-doc """
+Returns what `page_reply/4` returns with the shared bounds, `page_default/0`
+and `page_max/0`.
+""".
+-spec page_reply(wamp_call(), Fingerprint :: binary(), pager()) ->
+    {reply, wamp_result() | wamp_error()}.
+
+page_reply(M, Fingerprint, Pager) ->
+    page_reply(M, {?PAGE_DEFAULT, ?PAGE_MAX}, Fingerprint, Pager).
+
+-doc """
+Returns the reply of a paginated `bondy.*` procedure: one page of the
+collection that `Pager` walks.
+
+Every paginated procedure replies through this function. So every procedure
+reads `limit` and `cursor` the same way and answers with the same shape:
+
+- `page_limit/3` reads `limit` within `{Default, Max}`.
+- This function decodes `cursor` with `Fingerprint`, the fingerprint of the
+  source that minted it. It passes the decoded cursor to `Pager`.
+- A cursor that is not a binary, or that `bondy_pagination:decode_cursor/2`
+  refuses, never reaches `Pager`. The reply is `invalid_cursor_error/2`.
+- The only argument of the RESULT is `bondy_pagination:to_external/1` of the
+  page. The binary-keyed entries of the page (`page_extras/1`) sit beside it.
+
+`Pager` can refuse a cursor itself with `{error, stale | malformed}`. The
+reply is then `invalid_cursor_error/2` too. Any other `{error, Reason}` from
+`Pager` replies with `error/2`.
+""".
+-spec page_reply(
+    wamp_call(),
+    {Default :: pos_integer(), Max :: pos_integer()},
+    Fingerprint :: binary(),
+    pager()
+) -> {reply, wamp_result() | wamp_error()}.
+
+page_reply(#call{} = M, {Default, Max}, Fingerprint, Pager) when
+    is_binary(Fingerprint), is_function(Pager, 2)
+->
+    Limit = page_limit(M, Default, Max),
+    Reply =
+        case decode_page_cursor(Fingerprint, page_cursor(M)) of
+            {ok, Cursor} ->
+                case Pager(Limit, Cursor) of
+                    {ok, Page} ->
+                        %% The keys of the page merge last, so an extra cannot
+                        %% replace them. `send_chunk/5` follows the same rule.
+                        Ext = maps:merge(
+                            page_extras(Page),
+                            bondy_pagination:to_external(Page)
+                        ),
+                        bondy_wamp_message:result(
+                            M#call.request_id, #{}, [Ext]
+                        );
+                    {error, Reason} when
+                        Reason == stale; Reason == malformed
+                    ->
+                        invalid_cursor_error(Reason, M);
+                    {error, Reason} ->
+                        error(Reason, M)
+                end;
+            {error, Reason} ->
+                invalid_cursor_error(Reason, M)
+        end,
+    {reply, Reply}.
+
+-doc """
+Returns the reply of a paginated `bondy.*` procedure that reads its collection
+whole on every call. Such a collection is configuration, the members of the
+cluster, a static catalogue, or a join made in memory.
+
+`Source` returns the collection and the extras:
+- the collection is a list of `{Key, Value}` pairs with unique keys, and each
+  value is already in its external form;
+- the extras are binary-keyed entries to send beside the page
+  (`page_extras/1`).
+
+`Source` runs only after this function accepts the cursor.
+`bondy_pagination:keyset/4` pages the collection by key, under the fingerprint
+of `Identity`. `Identity` names the procedure and the arguments that scope its
+collection. So a cursor of one procedure, or of one user, is `stale` for
+another.
+""".
+-spec keyset_reply(
+    wamp_call(),
+    Identity :: term(),
+    Source :: fun(() -> {[{Key :: term(), Value :: term()}], Extras :: map()})
+) -> {reply, wamp_result() | wamp_error()}.
+
+keyset_reply(M, Identity, Source) when is_function(Source, 0) ->
+    Fingerprint = bondy_pagination:source_fingerprint(Identity),
+    page_reply(M, Fingerprint, fun(Limit, Cursor) ->
+        {Entries, Extras} = Source(),
+        case bondy_pagination:keyset(Fingerprint, Entries, Limit, Cursor) of
+            {ok, Page} -> {ok, maps:merge(Extras, Page)};
+            {error, _} = Error -> Error
+        end
+    end).
+
+-doc """
+Returns `Pager` with `Fun` applied to each value of the pages it returns.
+
+A handler uses it when its source pages internal records. The result pages
+their external form, for `page_reply/3,4`.
+""".
+-spec map_pager(fun((term()) -> term()), pager()) -> pager().
+
+map_pager(Fun, Pager) when is_function(Fun, 1), is_function(Pager, 2) ->
+    fun(Limit, Cursor) ->
+        case Pager(Limit, Cursor) of
+            {ok, Page} -> {ok, bondy_pagination:map_values(Fun, Page)};
+            {error, _} = Error -> Error
+        end
     end.
 
 -doc """
@@ -317,6 +469,27 @@ which is why this has no tolerant fallback where `page_limit/3` does.
 
 page_cursor(#call{} = M) ->
     kwarg(M, cursor, ~"cursor", undefined).
+
+-doc """
+The ERROR for a `cursor` that `bondy_pagination:decode_cursor/2` refused. A
+bad cursor is the caller's, not the node's.
+""".
+-spec invalid_cursor_error(stale | malformed, wamp_call()) -> wamp_error().
+
+invalid_cursor_error(Reason, M) when Reason == stale; Reason == malformed ->
+    Error = bondy_connect_error:new(invalid_argument, #{
+        message => ~"Invalid pagination cursor.",
+        description =>
+            <<
+                "The `cursor` argument is not a cursor this procedure minted, "
+                "or was minted by an incompatible release. Restart from the "
+                "first page by omitting it."
+            >>,
+        details => #{reason => Reason}
+    }),
+    bondy_wamp_error:to_wamp(
+        Error, ?CALL, bondy_wamp_message:request_id(M), #{}
+    ).
 
 -doc """
 The wire keys a pager put on its own result set.
@@ -494,6 +667,14 @@ KEYS are rendered by the same rule, so a non-atom key cannot escape a
 `maps:fold/3` as a `function_clause`; numbers and booleans stay themselves, so
 a consumer can still compare them.
 
+A binary that is valid UTF-8 stays itself. Any other binary renders as its
+lowercase hexadecimal digits, as a value and as a map key: JSON carries text
+only, and the OTP `json` encoder raises on other bytes. The image of such a
+binary is therefore not distinguishable from the text of the same digits. A
+producer that reports an identifier made of arbitrary bytes renders it itself,
+so that the form does not depend on whether the bytes happen to be valid
+UTF-8 (`bondy_oplog_sync_scheduler` does for an origin).
+
 A non-empty list of characters renders as a STRING. That ambiguity is inherent
 to Erlang and unresolvable in general; this resolves it the way a reader
 expects, and a list of small integers that was NOT text is the price. `[]`
@@ -507,7 +688,7 @@ this was two copies — and by `bondy_task_api_test`.
 -spec encodable(term()) ->
     binary() | number() | boolean() | list() | map().
 
-encodable(V) when is_binary(V) -> V;
+encodable(V) when is_binary(V) -> text(V);
 encodable(V) when is_number(V) -> V;
 encodable(V) when is_boolean(V) -> V;
 encodable(V) when is_atom(V) -> atom_to_binary(V, utf8);
@@ -581,8 +762,13 @@ maybe_error({error, Reason}, M) ->
 maybe_error(Val, M) ->
     bondy_wamp_message:result(bondy_wamp_message:request_id(M), #{}, [Val]).
 
-error({not_authorized, Reason}, M) ->
-    Map = bondy_connect_error:to_map(bondy_connect_error:from_term(Reason)),
+error({not_authorized, Reason}, M) when is_binary(Reason) ->
+    %% `Reason` is the sentence that says why (`bondy_rbac:authorize/3`,
+    %% `bondy_ticket`), so it is the message of the catalogue's
+    %% `not_authorized` entry.
+    Map = bondy_connect_error:to_map(
+        bondy_connect_error:new(not_authorized, #{message => Reason})
+    ),
 
     %% This clause has always put the error map in Args rather than a message,
     %% unlike every other error reply. The shape is kept so existing clients
@@ -601,6 +787,53 @@ deprecated_procedure_error(#call{procedure_uri = Uri} = M) ->
     do_deprecated_procedure_error(M, Uri);
 deprecated_procedure_error(#invocation{details = #{procedure := Uri}} = M) ->
     do_deprecated_procedure_error(M, Uri).
+
+-doc """
+The `bondy.error.not_found` reply to a call naming `Value` as a listener when
+it is not the name of a listener of this node.
+""".
+-spec unknown_listener_error(wamp_call(), term()) -> wamp_error().
+
+unknown_listener_error(#call{} = M, Value) ->
+    Error = bondy_connect_error:new(not_found, #{
+        message => ~"Unknown listener.",
+        description => ~"The name is not a listener of this node.",
+        details => #{listener => Value}
+    }),
+    error(Error, M).
+
+-doc """
+The `bondy.error.unavailable` reply to a call that left listeners suspended:
+each listener in `Failed` holds its settings but could not reopen its
+listening socket, and accepts nothing until `bondy.listener.resume`.
+""".
+-spec suspended_listeners_error(wamp_call(), [{atom(), term()}]) ->
+    wamp_error().
+
+suspended_listeners_error(#call{} = M, [_ | _] = Failed) ->
+    Names = lists:join(", ", [atom_to_binary(N) || {N, _} <- Failed]),
+    Error = bondy_connect_error:new(unavailable, #{
+        message => iolist_to_binary([
+            "Suspended listeners that could not reopen: ", Names, "."
+        ]),
+        description =>
+            <<
+                "Each listener named holds its settings but could not reopen "
+                "its listening socket, so it accepts no new connection. "
+                "Resolve the reason in details, then call "
+                "bondy.listener.resume."
+            >>,
+        details => #{
+            listeners => [
+                #{
+                    listener => N,
+                    reason => bondy_connect_error:format_term(R)
+                }
+             || {N, R} <- Failed
+            ]
+        }
+    }),
+    error(Error, M).
 
 -doc """
 Creates a `wamp_error()` based on a `wamp_call()`.
@@ -626,8 +859,18 @@ no_such_procedure_error(ProcUri, MType, ReqId) ->
 %% `maps:fold/3`, where no `encodable/1` clause can catch it. `bondy_task_api`
 %% shipped this partial and `bondy_task_api_test` was written for that defect.
 key(K) when is_atom(K) -> atom_to_binary(K, utf8);
-key(K) when is_binary(K) -> K;
+key(K) when is_binary(K) -> text(K);
 key(K) -> printed(K).
+
+%% @private
+%% A binary as text: itself when it is valid UTF-8, its lowercase hexadecimal
+%% digits otherwise.
+text(Bin) ->
+    case unicode:characters_to_binary(Bin, utf8, utf8) of
+        Bin -> Bin;
+        {error, _, _} -> binary:encode_hex(Bin, lowercase);
+        {incomplete, _, _} -> binary:encode_hex(Bin, lowercase)
+    end.
 
 %% @private
 is_string([]) ->
@@ -658,6 +901,30 @@ kwarg(#call{kwargs = KWArgs}, Atom, Bin, Default) when is_map(KWArgs) ->
     maps:get(Atom, KWArgs, maps:get(Bin, KWArgs, Default));
 kwarg(#call{}, _, _, Default) ->
     Default.
+
+%% @private
+%% Returns a decimal text as its integer, and any other term unchanged. The
+%% digit check keeps `binary_to_integer/1` from raising. More than 7 digits
+%% can only exceed every page size.
+integer_text(<<_, _/binary>> = Text) when byte_size(Text) =< 7 ->
+    case
+        lists:all(fun(C) -> C >= $0 andalso C =< $9 end, binary_to_list(Text))
+    of
+        true -> binary_to_integer(Text);
+        false -> Text
+    end;
+integer_text(Term) ->
+    Term.
+
+%% @private
+%% A resume position cannot be guessed. So a `cursor` that is neither absent
+%% nor a binary gets the refusal of a binary that does not decode.
+decode_page_cursor(_, undefined) ->
+    {ok, undefined};
+decode_page_cursor(Fingerprint, Bin) when is_binary(Bin) ->
+    bondy_pagination:decode_cursor(Fingerprint, Bin);
+decode_page_cursor(_, Term) when not is_binary(Term) ->
+    {error, malformed}.
 
 %% @private
 %% The arity half of `do_validate_call_args/6`, with neither the realm

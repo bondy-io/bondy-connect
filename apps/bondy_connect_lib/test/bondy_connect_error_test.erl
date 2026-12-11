@@ -229,6 +229,86 @@ from_term_maps_a_reserved_name_to_invalid_value_test() ->
         {maps:get(type, E), maps:get(uri, E), maps:get(description, E)}
     ).
 
+%% The reasons the RBAC modules return for a name that does not exist. Each
+%% keeps the names in `details`.
+from_term_maps_a_missing_rbac_name_test_() ->
+    [
+        ?_assertEqual(
+            {Type, Details},
+            begin
+                E = bondy_connect_error:from_term(Term),
+                {maps:get(type, E), maps:get(details, E)}
+            end
+        )
+     || {Term, Type, Details} <- [
+            {{no_such_groups, [~"g"]}, no_such_role, #{~"groups" => [~"g"]}},
+            {{unknown_roles, [~"r"]}, no_such_role, #{~"roles" => [~"r"]}},
+            {unknown_group, not_found, #{}},
+            {{no_such_users, [~"u"]}, no_such_user, #{~"usernames" => [~"u"]}}
+        ]
+    ].
+
+%% A grant to a name that is both a user and a group. With unknown roles in
+%% the same request, the unknown roles are the error and this is its cause.
+from_term_maps_an_ambiguous_role_to_invalid_value_test() ->
+    E = bondy_connect_error:from_term({duplicate_roles, [~"x"]}),
+    ?assertEqual(
+        {invalid_value, #{~"key" => ~"roles", ~"roles" => [~"x"]}},
+        {maps:get(type, E), maps:get(details, E)}
+    ),
+    Both = bondy_connect_error:from_term([
+        {unknown_roles, [~"r"]}, {duplicate_roles, [~"x"]}
+    ]),
+    ?assertEqual(
+        {no_such_role, [invalid_value]},
+        {maps:get(type, Both), [
+            maps:get(type, C)
+         || C <- maps:get(causes, Both)
+        ]}
+    ).
+
+from_term_maps_an_sso_realm_that_is_not_allowed_to_invalid_value_test() ->
+    E = bondy_connect_error:from_term(invalid_sso_realm),
+    ?assertEqual(
+        {invalid_value, #{~"key" => ~"sso_realm_uri"}},
+        {maps:get(type, E), maps:get(details, E)}
+    ).
+
+from_term_maps_a_bad_signature_to_invalid_credentials_test() ->
+    E = bondy_connect_error:from_term(bad_signature),
+    ?assertEqual(invalid_credentials, maps:get(type, E)).
+
+%% `bondy_export` refuses an export or an import while another one runs.
+from_term_maps_a_busy_export_to_conflict_test_() ->
+    [
+        ?_assertEqual(
+            conflict, maps:get(type, bondy_connect_error:from_term(Reason))
+        )
+     || Reason <- [export_in_progress, import_in_progress]
+    ].
+
+%% The error `maps_utils:validate/2` raises for a value of the wrong datatype.
+%% It keeps its legacy code and is permanent: the same request fails again.
+from_term_maps_an_invalid_datatype_to_invalid_value_test() ->
+    Reason =
+        try
+            maps_utils:validate(
+                #{~"a" => 1}, #{~"a" => #{required => true, datatype => binary}}
+            )
+        catch
+            error:#{code := invalid_datatype} = R -> R
+        end,
+    E = bondy_connect_error:from_term(Reason),
+    ?assertEqual(
+        {invalid_value, ~"invalid_datatype", permanent, ~"a"},
+        {
+            maps:get(type, E),
+            maps:get(code, E),
+            maps:get(nature, E),
+            maps:get(~"key", maps:get(details, E))
+        }
+    ).
+
 from_exception_keeps_identity_and_adds_the_stacktrace_test() ->
     Stacktrace = [{m, f, 1, []}],
     E = bondy_connect_error:from_exception(

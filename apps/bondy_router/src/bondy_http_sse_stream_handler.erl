@@ -16,6 +16,10 @@ Messages arrive by ONE path: `drain_queue` notifications, drained from
 CHALLENGE, ABORT, an inline ERROR), so the order the client sees is the order
 they were produced.
 
+When the router closes the session, its last message is queued as
+`{final, Bin}`. The stream sends it, discards whatever was queued after it,
+tells the session with `{final_delivered, self()}`, and ends.
+
 Keepalive SSE comments are sent periodically to prevent intermediaries from
 closing the connection, unless the listener's resolved `sse.ping.enabled` is
 `false`. The interval is the listener's resolved `sse.ping.interval`.
@@ -127,15 +131,24 @@ info(drain_queue, Req, #state{transport_id = TransportId} = State) ->
     Messages = bondy_http_transport_queue:dequeue_batch(
         TransportId, ?DRAIN_BATCH_SIZE
     ),
-    ok = send_wamp_events(Messages, Req, State),
-    %% If we got a full batch, there might be more
-    case length(Messages) >= ?DRAIN_BATCH_SIZE of
-        true ->
-            self() ! drain_queue;
-        false ->
-            ok
-    end,
-    {ok, Req, State};
+    case lists:splitwith(fun(M) -> element(1, M) =/= final end, Messages) of
+        {Open, []} ->
+            ok = send_wamp_events(Open, Req, State),
+            %% If we got a full batch, there might be more
+            case length(Messages) >= ?DRAIN_BATCH_SIZE of
+                true ->
+                    self() ! drain_queue;
+                false ->
+                    ok
+            end,
+            {ok, Req, State};
+        {Open, [Final | _AfterTheClose]} ->
+            %% The session's last message. What follows it was queued after
+            %% the session closed and is not the client's.
+            ok = send_wamp_events(Open ++ [Final], Req, State),
+            State#state.session_pid ! {final_delivered, self()},
+            {stop, Req, State}
+    end;
 info(keepalive, Req, State) ->
     ok = cowboy_req:stream_events(
         #{comment => <<"keepalive">>},
@@ -154,17 +167,8 @@ info(
         Req
     ),
     {stop, Req, State};
-info({stop_stream, FinalBins}, Req, State) ->
-    lists:foreach(
-        fun(Bin) ->
-            ok = cowboy_req:stream_events(
-                #{event => <<"wamp">>, data => iolist_to_binary(Bin)},
-                nofin,
-                Req
-            )
-        end,
-        FinalBins
-    ),
+info({stop_stream, []}, Req, State) ->
+    %% The session process is stopping (its `terminate/2').
     {stop, Req, State};
 info(_Msg, Req, State) ->
     {ok, Req, State}.
@@ -252,6 +256,8 @@ send_wamp_events(Messages, Req, #state{encoding = Encoding}) ->
 %% The queue carries both shapes: a reply the protocol already encoded, and a
 %% record the router delivered for this side to encode.
 data({encoded, Bin}, _Encoding) ->
+    Bin;
+data({final, Bin}, _Encoding) ->
     Bin;
 data(Msg, Encoding) ->
     bondy_wamp_encoding:encode(Msg, Encoding).

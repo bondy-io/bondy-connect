@@ -87,7 +87,6 @@ here.
 -export([set_bootstrap_retry_jitter/1]).
 
 %% AAE / SYNC SESSION
--export([aae_fence_on_isolation/0]).
 -export([sync_session_opts/0]).
 -export([aae_max_concurrency/0]).
 -export([set_aae_max_concurrency/1]).
@@ -448,15 +447,6 @@ set_bootstrap_retry_jitter(B) when is_boolean(B) ->
 %% =============================================================================
 %% API — AAE / SYNC SESSION
 %% =============================================================================
-
--doc """
-The AE-fence policy when this node is an isolated, non-solo minority
-(`refuse | proceed | quorum`; default `refuse`).
-""".
--spec aae_fence_on_isolation() -> atom().
-
-aae_fence_on_isolation() ->
-    application:get_env(?APP, aae_fence_on_isolation, refuse).
 
 -doc "Extra options threaded into each sync session (default `#{}`).".
 -spec sync_session_opts() -> map().

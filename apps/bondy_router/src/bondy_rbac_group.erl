@@ -22,6 +22,14 @@ relation, and the group's own cell says nothing about who belongs to it.
 Every realm has a synthetic `anonymous` group that is never stored. It heads
 every listing and is returned by `lookup/2` without a read.
 
+Every realm also has two built-in groups, `resource_owners` and
+`api_clients`, the roles OAuth2 resource owners and API clients join. They are
+never written. A group stored under either name, in the realm or in its
+prototype, takes precedence, so the built-in behaves as a group inherited from a
+prototype every realm has: the listings do not show it, and `update/3` and
+`remove/3` act on a stored group only. `lookup/2` returns it unless the
+prototype stores the name, and `resolve/3` says where a name resolves.
+
 Start from `new/1` and `add/3` to define a group, `add_group/3` to add a parent
 edge, and `members/3` to page through its members.
 
@@ -101,6 +109,27 @@ peer's write invalidate this node's cached authorization contexts for the realm.
     })
 ).
 
+%% The `meta` is the one 1.2.1's API Gateway wrote, kept byte for byte: a
+%% member's metadata merges it (`bondy_rbac:do_get_metadata/3`).
+-define(BUILT_IN_GROUPS, #{
+    <<"resource_owners">> => #{
+        name => <<"resource_owners">>,
+        groups => [],
+        meta => #{
+            <<"description">> =>
+                <<"A group of entities capable of granting access to a protected resource. When the resource owner is a person, it is referred to as an end-user.">>
+        }
+    },
+    <<"api_clients">> => #{
+        name => <<"api_clients">>,
+        groups => [],
+        meta => #{
+            <<"description">> =>
+                <<"A group of applications making protected resource requests through Bondy API Gateway by themselves or on behalf of a Resource Owner.">>
+        }
+    }
+}).
+
 -define(TYPE, group).
 -define(VERSION, <<"1.1">>).
 
@@ -125,9 +154,6 @@ peer's write invalidate this node's cached authorization contexts for the realm.
     {no_such_realm, uri()}
     | reserved_name
     | already_exists.
--type list_opts() :: #{limit => pos_integer()}.
-%% Note: the group list contract returns a bare list (the anonymous group always
-%% heads it), so Limit truncates rather than yielding a resumable cursor.
 
 -export_type([t/0]).
 -export_type([external/0]).
@@ -146,8 +172,10 @@ peer's write invalidate this node's cached authorization contexts for the realm.
 -export([groups/1]).
 -export([is_member/2]).
 -export([list/1]).
--export([list/2]).
+-export([page/3]).
+-export([page_fingerprint/1]).
 -export([lookup/2]).
+-export([lookup/3]).
 -export([members/3]).
 -export([meta/1]).
 -export([name/1]).
@@ -158,6 +186,7 @@ peer's write invalidate this node's cached authorization contexts for the realm.
 -export([remove_all/2]).
 -export([remove_group/3]).
 -export([remove_groups/3]).
+-export([resolve/3]).
 -export([to_external/1]).
 -export([topsort/1]).
 -export([unknown/2]).
@@ -224,6 +253,10 @@ add(RealmUri, #{type := ?TYPE, name := Name} = Group, Opts) ->
     IfExists = maps:get(if_exists, Opts, fail),
 
     try
+        %% A group needs its realm: one stored under a missing realm would be
+        %% inherited by a realm created later with that URI
+        %% (`bondy_rbac_SUITE:an_add_needs_its_realm`).
+        bondy_realm:exists(RealmUri) orelse throw({no_such_realm, RealmUri}),
         do_add(RealmUri, Group, Opts)
     catch
         throw:already_exists when IfExists == update ->
@@ -273,19 +306,24 @@ Adds group named `Groupname` to groups `Groups` in realm with uri `RealmUri`.
     RealmUri :: uri(),
     Groups :: all | t() | list(t()) | name() | list(name()),
     Groupname :: name()
-) -> ok.
+) -> ok | {error, Reason :: any()}.
 
 add_group(RealmUri, Groups, Groupname) ->
     add_groups(RealmUri, Groups, [Groupname]).
 
 -doc """
 Adds groups `Groupnames` to groups `Groups` in realm with uri `RealmUri`.
+
+Returns `{error, unknown_group}` for a group the realm does not store, and the
+refusal of `update/3` for a group whose new parents it refuses. Over a list of
+groups, the list clause of `update_groups/4` updates them in order, so the
+groups before the refused one stay updated.
 """.
 -spec add_groups(
     RealmUri :: uri(),
     Groups :: all | t() | list(t()) | name() | list(name()),
     Groupnames :: [name()]
-) -> ok.
+) -> ok | {error, Reason :: any()}.
 
 add_groups(RealmUri, Groups, Groupnames) ->
     Fun = fun(Current, ToAdd) ->
@@ -296,7 +334,12 @@ add_groups(RealmUri, Groups, Groupnames) ->
             )
         )
     end,
-    update_groups(RealmUri, Groups, Groupnames, Fun).
+    try
+        update_groups(RealmUri, Groups, Groupnames, Fun)
+    catch
+        throw:Reason ->
+            {error, Reason}
+    end.
 
 -doc """
 Removes groups `Groupnames` from groups `Groups` in realm with uri `RealmUri`.
@@ -305,32 +348,39 @@ Removes groups `Groupnames` from groups `Groups` in realm with uri `RealmUri`.
     RealmUri :: uri(),
     Groups :: all | t() | list(t()) | name() | list(name()),
     Groupname :: name()
-) -> ok.
+) -> ok | {error, Reason :: any()}.
 
 remove_group(RealmUri, Groups, Groupname) ->
     remove_groups(RealmUri, Groups, [Groupname]).
 
 -doc """
 Removes groups `Groupnames` from groups `Groups` in realm with uri `RealmUri`.
+
+Answers as `add_groups/3` does.
 """.
 -spec remove_groups(
     RealmUri :: uri(),
     Groups :: all | t() | list(t()) | name() | list(name()),
     Groupnames :: [name()]
-) -> ok.
+) -> ok | {error, Reason :: any()}.
 
 remove_groups(RealmUri, Groups, Groupnames) ->
     Fun = fun(Current, ToRemove) ->
         Current -- ToRemove
     end,
-    update_groups(RealmUri, Groups, Groupnames, Fun).
+    try
+        update_groups(RealmUri, Groups, Groupnames, Fun)
+    catch
+        throw:Reason ->
+            {error, Reason}
+    end.
 
 -doc """
 Removes group `Name` from `RealmUri`. Equivalent to `remove/3` with default
 options.
 """.
 -spec remove(uri(), binary() | map()) ->
-    ok | {error, unknown_group | reserved_name}.
+    ok | {error, Reason :: any()}.
 
 remove(RealmUri, Name) ->
     remove(RealmUri, Name, #{}).
@@ -342,10 +392,16 @@ group's parent list.
 
 The name becomes free, and nothing a later group of the same name inherits comes
 from this one. Returns `{error, unknown_group}` for a group that does not exist
-and `{error, reserved_name}` for a reserved one.
+and `{error, reserved_name}` for a reserved one. Returns
+the refusal of a member's or a child group's update when either cannot be
+stored without the group, such as `{error, {no_such_groups, Names}}` when its
+other groups `Names` no longer exist
+(`bondy_rbac_SUITE:a_refused_parent_change_answers_an_error`); a member's
+refusal is whatever `bondy_rbac_user:update/4` answers. The grants and the
+members drained before the refusal stay removed.
 """.
 -spec remove(uri(), binary() | map(), map()) ->
-    ok | {error, unknown_group | reserved_name}.
+    ok | {error, Reason :: any()}.
 
 remove(RealmUri, #{type := ?TYPE, name := Name}, Opts) ->
     remove(RealmUri, Name, Opts);
@@ -362,11 +418,15 @@ remove(RealmUri, Name, _Opts) ->
         %% For USERS this drains the group's members via the `by_group`
         %% reverse index (O(members-of-G)) instead of scanning every user in
         %% the realm. For GROUPS (parent-of relationships) there is no reverse
-        %% index yet, so it still folds every group — acceptable since groups
-        %% are few; a `group_parent` reverse index is the identical follow-on.
-        %% Both updates bump the affected records' object versions.
+        %% index, so it reads every group, and writes and announces only the
+        %% groups whose parents, as `update/3` would store them, change
+        %% (`update_groups/4`; `bondy_rbac_SUITE:
+        %% deleting_a_group_writes_only_its_children`).
         ok = bondy_rbac_user:remove_group_from_members(RealmUri, Name),
-        ok = remove_group(RealmUri, all, Name),
+        case remove_group(RealmUri, all, Name) of
+            ok -> ok;
+            {error, Refusal} -> throw(Refusal)
+        end,
 
         ok = bondy_db:apply(table(), RealmUri, Name, clear),
         do_on_delete(RealmUri, Name)
@@ -417,23 +477,51 @@ Returns group `Name` of realm `RealmUri`, or `{error, not_found}`.
 
 Note the shape: the group is returned bare, not wrapped in an `ok` tuple. The
 name `anonymous` resolves to the synthetic group every realm has, without a
-read.
+read. `resource_owners` and `api_clients`, when the realm stores neither,
+resolve to the built-in group, unless the realm's prototype stores the name:
+then the answer is `{error, not_found}` and the caller reads the prototype, as
+for any group the prototype defines. Only for those two names does this read
+the realm record, to find the prototype; a URI with no realm has none.
 """.
 -spec lookup(uri(), list() | binary()) -> t() | {error, not_found}.
 
-lookup(RealmUri, Name0) ->
-    Name = normalise_name(Name0),
-
-    case Name == anonymous of
-        true ->
-            ?ANONYMOUS;
-        false ->
-            case do_get(RealmUri, Name) of
-                undefined ->
-                    {error, not_found};
-                Value ->
-                    from_term({Name, Value})
+lookup(RealmUri, Name) ->
+    do_lookup(
+        RealmUri,
+        fun() ->
+            case bondy_realm:lookup(RealmUri) of
+                {ok, Realm} -> bondy_realm:prototype_uri(Realm);
+                {error, not_found} -> undefined
             end
+        end,
+        Name
+    ).
+
+-doc """
+As `lookup/2`, for a caller that already holds the realm's prototype `ProtoUri`
+(`undefined` when it has none), so the realm record is not read.
+""".
+-spec lookup(uri(), optional(uri()), list() | binary()) ->
+    t() | {error, not_found}.
+
+lookup(RealmUri, ProtoUri, Name) ->
+    do_lookup(RealmUri, fun() -> ProtoUri end, Name).
+
+-doc """
+Says where group `Name` of realm `RealmUri`, whose prototype is `ProtoUri`
+(`undefined` when it has none), resolves: `realm` for a group the realm stores
+(and `anonymous`), `built_in` for `resource_owners` or `api_clients` when
+neither the realm nor the prototype stores it, and `prototype` otherwise, where
+the caller looks next as for any inherited group. Only for the two built-in
+names is the prototype read.
+""".
+-spec resolve(uri(), optional(uri()), name()) -> realm | prototype | built_in.
+
+resolve(RealmUri, ProtoUri, Name0) ->
+    Name = normalise_name(Name0),
+    case Name =:= anonymous orelse do_get(RealmUri, Name) =/= undefined of
+        true -> realm;
+        false -> resolve_unstored(ProtoUri, Name)
     end.
 
 -doc """
@@ -457,47 +545,91 @@ exists(RealmUri, Name) ->
         _ -> true
     end.
 
--doc "Returns every group of `RealmUri`. Equivalent to `list/2` with no limit.".
--spec list(uri()) -> list(t()).
-
-list(RealmUri) ->
-    list(RealmUri, #{}).
-
 -doc """
-Returns the groups of `RealmUri`, at most `limit` of them when that option is
-given.
+Returns every group of `RealmUri`, in groupname order.
 
 The synthetic `anonymous` group heads the list and is not stored, so a realm
 that declares no groups still lists one. Groups inherited from the realm's
 prototype are not included.
 """.
--spec list(RealmUri :: uri(), Opts :: list_opts()) -> list(t()).
+-spec list(uri()) -> list(t()).
 
-list(RealmUri, Opts) ->
-    %% TODO We SHOULD list the realm's prototype roups as well (amd potentially
-    %% marking them with a flag)
-    %% The synthetic `?ANONYMOUS` group is not stored; it always heads the list.
-    case maps_utils:get_any([limit, <<"limit">>], Opts, undefined) of
-        undefined ->
-            %% Whole-realm listing, streamed through a bounded keyset fold.
-            %% `global` because the result is user-visible in groupname order
-            %% and `bondy_relation:fold/4` follows the relation's mode, so the
-            %% default `partition` would change that ordering. It costs one
-            %% read per shard per row.
-            {ok, Acc} = bondy_relation:fold(
-                relation(global),
-                RealmUri,
-                fun(Group, A) -> [Group | A] end,
-                []
-            ),
-            [?ANONYMOUS | lists:reverse(Acc)];
-        Limit ->
-            %% Bounded prefix: at most `Limit` rows incl. the leading anonymous
-            %% group (mirrors the prior `lists:sublist([?ANONYMOUS | All], _)`).
-            {ok, #{values := Groups}} =
-                bondy_relation:list(relation(), RealmUri, #{limit => Limit}),
-            lists:sublist([?ANONYMOUS | Groups], Limit)
+list(RealmUri) ->
+    %% TODO We SHOULD list the realm's prototype groups as well (and
+    %% potentially marking them with a flag)
+    %%
+    %% A bounded keyset fold streams the groups. The relation is `global`
+    %% because the caller sees groupname order, and `bondy_relation:fold/4`
+    %% follows the mode. The default `partition` mode would change that order.
+    %% The cost is one read per shard per row.
+    {ok, Acc} = bondy_relation:fold(
+        relation(global),
+        RealmUri,
+        fun(Group, A) -> [Group | A] end,
+        []
+    ),
+    [?ANONYMOUS | lists:reverse(Acc)].
+
+-doc """
+Returns one keyset page of the groups of `RealmUri`. `Cursor` is the `next` of
+a prior page, decoded with `page_fingerprint/1`. It is `undefined` for the
+first page.
+
+The synthetic `anonymous` group is on the first page only, before the stored
+groups, and it counts against `Limit`. The stored groups follow in storage
+order within each shard, as `bondy_relation` pages them. For a cursor whose
+position `page/3` does not mint, it returns `{error, stale | malformed}`.
+""".
+-spec page(
+    RealmUri :: uri(),
+    Limit :: pos_integer(),
+    Cursor :: bondy_pagination:cursor() | undefined
+) -> {ok, bondy_pagination:result_set()} | {error, term()}.
+
+page(RealmUri, 1, undefined) ->
+    %% `anonymous` fills the page. A read of one stored row tells whether a
+    %% page follows, so `has_more` stays exact.
+    case bondy_relation:list(relation(), RealmUri, #{limit => 1}) of
+        {ok, #{values := []}} ->
+            {ok, bondy_pagination:result([?ANONYMOUS], undefined)};
+        {ok, #{values := [_]}} ->
+            {ok,
+                bondy_pagination:result(
+                    [?ANONYMOUS], page_cursor(RealmUri, start)
+                )};
+        {error, _} = Error ->
+            Error
+    end;
+page(RealmUri, Limit, undefined) when is_integer(Limit), Limit > 1 ->
+    stored_page(RealmUri, Limit - 1, undefined, [?ANONYMOUS]);
+page(RealmUri, Limit, Cursor) when is_integer(Limit), Limit > 0 ->
+    %% The cursor of the stored relation travels as its wire text. So the
+    %% decoder that checks every cursor checks this one too.
+    case bondy_pagination:payload(Cursor) of
+        start ->
+            stored_page(RealmUri, Limit, undefined, []);
+        {relation, Text} when is_binary(Text) ->
+            Fingerprint = bondy_relation:fingerprint(relation(), RealmUri),
+            case bondy_pagination:decode_cursor(Fingerprint, Text) of
+                {ok, Resume} -> stored_page(RealmUri, Limit, Resume, []);
+                {error, _} = Error -> Error
+            end;
+        Payload when Payload =/= start ->
+            {error, malformed}
     end.
+
+-doc """
+Returns the fingerprint of every cursor that `page/3` mints for `RealmUri`.
+The fingerprint covers the fingerprint of the stored relation. So a cursor of
+another realm is `stale`, and so is a cursor minted before a re-shard of the
+group table.
+""".
+-spec page_fingerprint(RealmUri :: uri()) -> binary().
+
+page_fingerprint(RealmUri) ->
+    bondy_pagination:source_fingerprint(
+        {?MODULE, page, bondy_relation:fingerprint(relation(), RealmUri)}
+    ).
 
 -doc """
 Lists the usernames of the members of group `Name` in realm `RealmUri`,
@@ -625,6 +757,32 @@ table() ->
     end.
 
 %% @private
+%% A page of stored groups after `Resume`, behind `Head`. The cursor of the
+%% relation travels inside the cursor of this module. The cursor of this
+%% module also says `start` when only `anonymous` has been sent.
+stored_page(RealmUri, Limit, Resume, Head) ->
+    Opts = #{limit => Limit, cursor => Resume},
+    case bondy_relation:list(relation(), RealmUri, Opts) of
+        {ok, #{values := Groups, next := undefined}} ->
+            {ok, bondy_pagination:result(Head ++ Groups, undefined)};
+        {ok, #{values := Groups, next := Next}} ->
+            {ok,
+                bondy_pagination:result(
+                    Head ++ Groups,
+                    page_cursor(
+                        RealmUri,
+                        {relation, bondy_pagination:encode_cursor(Next)}
+                    )
+                )};
+        {error, _} = Error ->
+            Error
+    end.
+
+%% @private
+page_cursor(RealmUri, Payload) ->
+    bondy_pagination:new_cursor(page_fingerprint(RealmUri), Payload).
+
+%% @private
 %% The `security_groups` table as a paginatable relation of group records.
 relation() ->
     relation(partition).
@@ -660,6 +818,43 @@ decode_raw_row({Name, V, _Hlc}) when is_map(V) ->
     {ok, {Name, V}};
 decode_raw_row(_) ->
     skip.
+
+%% @private
+%% `ProtoFun` answers the prototype, read only for a built-in name the realm
+%% does not store. A built-in name the prototype stores answers `not_found`, so
+%% the callers read the prototype and a stored group wins over the built-in
+%% (`bondy_rbac_SUITE:a_prototype_oauth2_group_wins`).
+do_lookup(RealmUri, ProtoFun, Name0) ->
+    Name = normalise_name(Name0),
+    case Name == anonymous of
+        true ->
+            ?ANONYMOUS;
+        false ->
+            case do_get(RealmUri, Name) of
+                undefined when is_map_key(Name, ?BUILT_IN_GROUPS) ->
+                    case resolve_unstored(ProtoFun(), Name) of
+                        built_in ->
+                            type_and_version(maps:get(Name, ?BUILT_IN_GROUPS));
+                        prototype ->
+                            {error, not_found}
+                    end;
+                undefined ->
+                    {error, not_found};
+                Value ->
+                    from_term({Name, Value})
+            end
+    end.
+
+%% @private
+%% Where a name the realm does not store resolves. The prototype is read only
+%% for a built-in name.
+resolve_unstored(ProtoUri, Name) when is_map_key(Name, ?BUILT_IN_GROUPS) ->
+    case ProtoUri =/= undefined andalso do_get(ProtoUri, Name) =/= undefined of
+        true -> prototype;
+        false -> built_in
+    end;
+resolve_unstored(_, Name) when not is_map_key(Name, ?BUILT_IN_GROUPS) ->
+    prototype.
 
 %% @private
 %% Reads a cell, returning the bare value, or `undefined` when the cell is
@@ -782,6 +977,8 @@ do_unknown(RealmUri, Names) ->
                 Acc;
             (anonymous, Acc) ->
                 Acc;
+            (Name, Acc) when is_map_key(Name, ?BUILT_IN_GROUPS) ->
+                Acc;
             (Name, Acc) ->
                 case do_get(RealmUri, Name) of
                     undefined -> [Name | Acc];
@@ -844,13 +1041,36 @@ update_groups(
 ) when
     is_function(Fun, 2)
 ->
-    Update = #{groups => Fun(maps:get(groups, Group), Groupnames)},
-    case update(RealmUri, Name, Update) of
-        {ok, _} -> ok;
-        {error, Reason} -> throw(Reason)
+    Current = maps:get(groups, Group),
+    New = Fun(Current, Groupnames),
+    %% A group whose parents, as `update/3` would store them, are the ones it
+    %% has is not written, so there is no event and nothing to replicate.
+    %% `invalidate_rbac_on/2` stays unconditional on every write; a skip makes
+    %% no write, so the cell, and what sessions may do, is unchanged
+    %% (`bondy_rbac_SUITE:a_parent_change_that_changes_nothing_writes_nothing`).
+    Unchanged =
+        case bondy_data_validators:groupnames(New) of
+            {ok, Stored} ->
+                lists:usort(Stored) =:= lists:usort(Current);
+            false ->
+                false
+        end,
+    case Unchanged of
+        true ->
+            ok;
+        false ->
+            case update(RealmUri, Name, #{groups => New}) of
+                {ok, _} -> ok;
+                {error, Reason} -> throw(Reason)
+            end
     end;
 update_groups(RealmUri, GroupName, Groupnames, Fun) when is_binary(GroupName) ->
-    update_groups(RealmUri, fetch(RealmUri, GroupName), Groupnames, Fun).
+    case lookup(RealmUri, GroupName) of
+        {error, not_found} ->
+            throw(unknown_group);
+        Group ->
+            update_groups(RealmUri, Group, Groupnames, Fun)
+    end.
 
 %% =============================================================================
 %% PRIVATE: TOPSORT

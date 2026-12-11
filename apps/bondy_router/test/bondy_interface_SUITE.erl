@@ -234,7 +234,7 @@ register_carries_no_interface_channel(_Config) ->
     %% registration.
     Meta = #{<<"description">> => <<"never arrives">>},
     M = bondy_wamp_message:register(
-        1, #{<<"_interface">> => Meta}, <<"com.bondy.iface.reg">>
+        1, #{<<"_interface">> => Meta}, <<"com.example.iface.reg">>
     ),
     ?assertNot(maps:is_key('_interface', M#register.options)),
     ?assertNot(maps:is_key(<<"_interface">>, M#register.options)),
@@ -244,7 +244,7 @@ register_carries_no_interface_channel(_Config) ->
     ?assertEqual(
         {error, not_found},
         bondy_interface:describe(
-            ?OPEN_REALM, procedure, <<"com.bondy.iface.reg">>
+            ?OPEN_REALM, procedure, <<"com.example.iface.reg">>
         )
     ).
 
@@ -371,11 +371,16 @@ forward(_RealmUri, Session, M) ->
     Ctxt = bondy_context:new(
         {{127, 0, 0, 1}, 10999}, {ws, text, json}, #{session => Session}
     ),
-    ok = bondy_dealer:forward(M, Ctxt),
-    receive
-        {'$bondy_request', _, _, Reply} -> Reply
-    after 15000 ->
-        error(timeout)
+    case bondy_dealer:forward(M, Ctxt) of
+        {reply, Reply} ->
+            %% REGISTERED is the reply to REGISTER.
+            Reply;
+        ok ->
+            receive
+                {'$bondy_request', _, _, Reply} -> Reply
+            after 15000 ->
+                error(timeout)
+            end
     end.
 
 session(RealmUri, Overrides) ->

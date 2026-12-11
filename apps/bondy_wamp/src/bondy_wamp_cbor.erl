@@ -35,11 +35,11 @@ options over the `bondy_cbor` module.
 -export([decode/2]).
 -export([decode_opts/0]).
 -export([decode_head/2]).
--export([decode_tail/1]).
 -export([decode_tail/2]).
 -export([encode/1]).
 -export([encode/2]).
--export([encode_with_tail/2]).
+-export([encode_with_tail/4]).
+-export([kept_tail/1]).
 -export([try_decode/1]).
 -export([try_decode/2]).
 -export([validate_opts/1]).
@@ -60,26 +60,31 @@ encode(Term, Opts) ->
     do_encode(Term, Opts).
 
 -doc """
-Encodes a list of elements (WAMP message) together with a tail obtained
-previously using `decode_head/2`.
-""".
--spec encode_with_tail(Elements :: [term()], Tail :: binary()) -> iodata().
+Encodes a list of elements (WAMP message) together with a tail and its element
+count, both obtained previously using `decode_head/2` (or `kept_tail/1`).
 
-encode_with_tail(Elements, TailBin) when
-    is_list(Elements), is_binary(TailBin)
+The elements are encoded as `encode/2` encodes them with `Opts`, so a message
+reads the same whether its payload was decoded or not.
+""".
+-spec encode_with_tail(
+    Elements :: [term(), ...],
+    Tail :: binary(),
+    Count :: 1..2,
+    Opts :: [encode_opt()]
+) -> iodata().
+
+encode_with_tail([_ | _] = Elements, TailBin, Count, Opts) when
+    is_binary(TailBin), (Count =:= 1 orelse Count =:= 2)
 ->
     %% Returned as iodata: flattening would copy the (potentially large)
     %% tail payload once per subscriber, and every consumer accepts
     %% iodata.
-
-    TailCount = count_cbor_elements(TailBin),
-    TotalCount = length(Elements) + TailCount,
-
-    HeaderBin = encode_array_header(TotalCount),
-
-    EncodedElements = [bondy_cbor:encode(E) || E <- Elements],
-
-    [HeaderBin, EncodedElements, TailBin].
+    Encode = encoder(Opts),
+    [
+        encode_array_header(length(Elements) + Count),
+        [bondy_cbor:encode(E, Encode) || E <- Elements],
+        TailBin
+    ].
 
 -spec decode(binary()) -> term() | no_return().
 
@@ -109,9 +114,19 @@ The rest must complete the frame's array with the WAMP `Arguments` list and
 or if `Bin` is not one CBOR array, the call raises `badarg`. The router sends the rest on as received, so it parses it once
 here and discards the result. The rest of an indefinite-length array is
 returned without its break byte.
+
+An empty `Arguments` list and an empty `ArgumentsKw` map are not kept, as WAMP
+recommends and as the encoder of a decoded message does: with nothing left the
+call returns the elements alone, and with an empty `ArgumentsKw` the rest is the
+`Arguments` list only, in the bytes it arrived in. An empty `Arguments` list
+stays before an `ArgumentsKw` that is not empty.
+
+With a rest, the call also returns the number of items in it: 1 (`Arguments`)
+or 2 (`Arguments` and `ArgumentsKw`), which `encode_with_tail/4` and
+`decode_tail/2` take.
 """.
 -spec decode_head(binary(), pos_integer()) ->
-    [term()] | {[term()], binary()}.
+    [term()] | {[term()], binary(), 1..2}.
 
 decode_head(Bin, NumElements) when
     is_binary(Bin), is_integer(NumElements), NumElements > 0
@@ -131,27 +146,49 @@ decode_head(Bin, NumElements) ->
         })
     ).
 
--spec decode_tail(binary()) -> term() | no_return().
+-doc """
+Decodes a tail and its element count, obtained from `decode_head/2` or
+`kept_tail/1`, into the payload list, with the options of `decode_opts/0`.
+Raises `badarg` if `Tail` is not `Count` well-formed CBOR items.
+""".
+-spec decode_tail(Tail :: binary(), Count :: 1..2) -> list() | no_return().
 
-decode_tail(Term) ->
-    decode_tail(Term, ?DEFAULT_DECODE_OPTS).
+decode_tail(Bin, Count) when
+    is_binary(Bin), (Count =:= 1 orelse Count =:= 2)
+->
+    do_decode(
+        <<(encode_array_header(Count))/binary, Bin/binary>>,
+        ?DEFAULT_DECODE_OPTS
+    ).
 
--doc "Decode the CBOR tail binary back into Erlang terms.".
--spec decode_tail(binary(), key_value:t()) -> term() | no_return().
+-doc """
+Returns the part of a tail that `decode_head/2` keeps, with its item count,
+for a tail that arrived without that check: a partial stored or relayed by
+another router, which keeps no count.
 
-decode_tail(<<>>, _) ->
-    [];
-decode_tail(Bin, Opts) when is_binary(Bin) ->
-    %% The tail contains raw CBOR-encoded elements without array wrapper
-    ElementCount = count_cbor_elements(Bin),
+The tail must pass the check `decode_head/2` applies to a frame's payload: one
+or two well-formed CBOR items and nothing after them, the first a list and the
+second, if present, a map. Otherwise the call returns `error`. Empty items are
+dropped as `decode_head/2` drops them, so a tail another router kept with them
+reads as one that ingress keeps here; with nothing left the call returns
+`{ok, none}`. It decodes the tail once.
+""".
+-spec kept_tail(Tail :: binary()) -> {ok, {binary(), 1..2} | none} | error.
 
-    case ElementCount of
-        0 ->
-            [];
-        N ->
-            HeaderBin = encode_array_header(N),
-            WrappedBin = <<HeaderBin/binary, Bin/binary>>,
-            do_decode(WrappedBin, Opts)
+kept_tail(Bin) when is_binary(Bin) ->
+    try
+        Items = tail_items(Bin, []),
+        case check_payload(Items) of
+            none ->
+                {ok, none};
+            all ->
+                {ok, {Bin, length(Items)}};
+            arguments ->
+                {ok, Args, _} = skip_cbor_value(Bin),
+                {ok, {Args, 1}}
+        end
+    catch
+        error:badarg -> error
     end.
 
 try_decode(Term) ->
@@ -184,10 +221,15 @@ validate_opt(Term) ->
 
 %% @private
 do_encode(Term, Opts) ->
+    iolist_to_binary(bondy_cbor:encode(Term, encoder(Opts))).
+
+%% @private
+%% The encode rules, shared by `do_encode/2` and `encode_with_tail/4`.
+encoder(Opts) ->
     ValidatedOpts = validate_opts(Opts),
     Checked = key_value:get(check_duplicate_keys, ValidatedOpts, false),
 
-    Fun = fun
+    fun
         (undefined, _Encode) ->
             %% Encode undefined as CBOR null for JSON compatibility
             <<16#F6>>;
@@ -197,21 +239,20 @@ do_encode(Term, Opts) ->
             bondy_cbor:encode_string(
                 bondy_wamp_encoding:format_datetime({{Y, M, D}, {H, Mi, S}})
             );
-        ([{K, _} | _] = Value, Encode) when
-            ?IS_KEY_VALUE_KEY(K), Checked == true
-        ->
-            bondy_cbor:encode_key_value_list_checked(Value, Encode);
-        ([{K, _} | _] = Value, Encode) when
-            ?IS_KEY_VALUE_KEY(K), Checked == false
-        ->
-            bondy_cbor:encode_key_value_list(Value, Encode);
+        ([{K, _} | _] = Value, Encode) when ?IS_KEY_VALUE_KEY(K) ->
+            case {bondy_wamp_encoding:is_key_value_list(Value), Checked} of
+                {true, true} ->
+                    bondy_cbor:encode_key_value_list_checked(Value, Encode);
+                {true, false} ->
+                    bondy_cbor:encode_key_value_list(Value, Encode);
+                {false, _} ->
+                    bondy_cbor:encode_value(Value, Encode)
+            end;
         (Bin, _Encode) when is_binary(Bin) ->
             encode_binary(Bin);
         (Value, Encode) ->
             bondy_cbor:encode_value(Value, Encode)
-    end,
-
-    iolist_to_binary(bondy_cbor:encode(Term, Fun)).
+    end.
 
 %% @private
 %% WAMP's CBOR serialization carries strings as CBOR text strings (major type
@@ -291,8 +332,7 @@ encode_array_header(Len) ->
 decode_n_elements(<<>>, _N, 0, Acc) ->
     lists:reverse(Acc);
 decode_n_elements(Rest, 0, Remaining, Acc) ->
-    ok = check_tail(encode_array_header(Remaining), Rest),
-    {lists:reverse(Acc), Rest};
+    payload(encode_array_header(Remaining), Rest, Rest, Acc);
 decode_n_elements(<<>>, _N, _ArrayLen, _Acc) ->
     error(badarg);
 decode_n_elements(Bin, N, ArrayLen, Acc) when N > 0, ArrayLen > 0 ->
@@ -307,8 +347,8 @@ decode_n_elements_indefinite(<<16#ff>>, _N, Acc) ->
 decode_n_elements_indefinite(<<16#ff, _, _/binary>>, _N, _Acc) ->
     error(badarg);
 decode_n_elements_indefinite(Rest, 0, Acc) ->
-    ok = check_tail(<<16#9f>>, Rest),
-    {lists:reverse(Acc), binary:part(Rest, 0, byte_size(Rest) - 1)};
+    Tail = binary:part(Rest, 0, byte_size(Rest) - 1),
+    payload(<<16#9f>>, Rest, Tail, Acc);
 decode_n_elements_indefinite(Bin, N, Acc) when N > 0 ->
     {Element, Rest} = decode_element(Bin),
     decode_n_elements_indefinite(Rest, N - 1, [Element | Acc]).
@@ -321,23 +361,55 @@ decode_element(Bin) ->
     {Element, Rest}.
 
 %% @private
-check_tail(Header, Tail) ->
+%% The decoded elements `Acc`, with the part of the tail to send on and its
+%% item count if there is one. `Rest` completes the array that `Header` opens,
+%% and `Tail` is its elements.
+payload(Header, Rest, Tail, Acc) ->
     case
         well_formed(fun() ->
-            bondy_cbor:decode(<<Header/binary, Tail/binary>>, ok, #{})
+            bondy_cbor:decode(<<Header/binary, Rest/binary>>, ok, #{})
         end)
     of
         {Payload, ok, <<>>} ->
-            check_payload(Payload);
+            case check_payload(Payload) of
+                none ->
+                    lists:reverse(Acc);
+                all ->
+                    {lists:reverse(Acc), Tail, length(Payload)};
+                arguments ->
+                    {ok, Args, _} = skip_cbor_value(Tail),
+                    {lists:reverse(Acc), Args, 1}
+            end;
         {_, ok, <<_, _/binary>>} ->
             error(badarg)
     end.
 
 %% @private
-check_payload([]) -> ok;
-check_payload([Args]) when is_list(Args) -> ok;
-check_payload([Args, KwArgs]) when is_list(Args), is_map(KwArgs) -> ok;
-check_payload(L) when is_list(L) -> error(badarg).
+%% The items of a tail, at most two (a WAMP payload), or `badarg`.
+tail_items(Bin, Acc) when length(Acc) < 2 ->
+    case well_formed(fun() -> bondy_cbor:decode(Bin, ok, #{}) end) of
+        {Item, ok, <<>>} -> lists:reverse([Item | Acc]);
+        {Item, ok, Rest} -> tail_items(Rest, [Item | Acc])
+    end;
+tail_items(_, _) ->
+    error(badarg).
+
+%% @private
+%% Which elements of a payload to send on.
+check_payload([]) ->
+    none;
+check_payload([[]]) ->
+    none;
+check_payload([Args]) when is_list(Args) ->
+    all;
+check_payload([[], KwArgs]) when map_size(KwArgs) =:= 0 ->
+    none;
+check_payload([Args, KwArgs]) when is_list(Args), map_size(KwArgs) =:= 0 ->
+    arguments;
+check_payload([Args, KwArgs]) when is_list(Args), is_map(KwArgs) ->
+    all;
+check_payload(L) when is_list(L) ->
+    error(badarg).
 
 %% @private
 skip_cbor_value(<<>>) ->
@@ -549,21 +621,4 @@ skip_until_break(Bin, HeaderLen, OrigBin) ->
             skip_until_break(Rest, HeaderLen, OrigBin);
         error ->
             error
-    end.
-
-%% @private
-%% Count the number of CBOR elements in a binary (raw elements, no array wrapper)
-count_cbor_elements(<<>>) ->
-    0;
-count_cbor_elements(Bin) ->
-    count_cbor_elements(Bin, 0).
-
-count_cbor_elements(<<>>, Count) ->
-    Count;
-count_cbor_elements(Bin, Count) ->
-    case skip_cbor_value(Bin) of
-        {ok, _ValueBin, Rest} ->
-            count_cbor_elements(Rest, Count + 1);
-        error ->
-            Count
     end.

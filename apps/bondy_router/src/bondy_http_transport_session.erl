@@ -76,15 +76,28 @@ through `bondy_http_transport_queue'.
 For SSE transports, the gen_server additionally manages:
 <ul>
 <li>SSE stream pid registration and monitoring</li>
-<li>Reply buffering for sync replies before the SSE stream connects</li>
 <li>Queue-ready notifications forwarded to the SSE stream pid</li>
 </ul>
 
 For Longpoll transports, the gen_server additionally manages:
 <ul>
 <li>Blocking `poll_receive' calls with configurable timeout</li>
-<li>Reply buffering for sync replies before a poll_receive call arrives</li>
 </ul>
+
+The protocol's replies go into the same queue as the router's deliveries, so
+the client receives both in the order they were produced.
+
+== Closing ==
+
+When the router closes the session (an ABORT, or the GOODBYE that answers the
+client's), the client may have no receive request or SSE stream open to take
+that last message. So the process does not stop at once. It queues the message
+as `{final, Bin}`, starts closing the WAMP session
+(`bondy_wamp_protocol:terminate/1`), and stays until a receive request or a
+stream has delivered everything up to and including that message. A reader
+delivers nothing after it, so a message the router queued after the close never
+reaches the client. With no reader for `?CLOSE_LINGER` milliseconds, the process
+stops and the message is dropped (`bondy_http_transport_close_SUITE`).
 
 == Lifecycle telemetry ==
 
@@ -137,7 +150,12 @@ brutal `kill' skips it.
     telemetry_metadata :: optional(map()),
     %% Opaque state a transport handler attaches via `with_state/2`.
     %% This module never reads it.
-    handler_state :: any()
+    handler_state :: any(),
+    %% Set when the router closed the session and its last message waits for
+    %% a reader (see the moduledoc). `linger_timer` stops the process when no
+    %% reader comes; each read restarts it.
+    closing = false :: boolean(),
+    linger_timer :: optional(reference())
 }).
 
 -type opts() :: #{sse_counts_as_activity => boolean()}.
@@ -173,6 +191,10 @@ brutal `kill' skips it.
 
 %% Inactivity check interval (half the TTL, minimum 5 seconds)
 -define(MIN_CHECK_INTERVAL, 5000).
+
+%% How long, in milliseconds, a closed session's last message waits for the
+%% client's next receive request or stream.
+-define(CLOSE_LINGER, 10000).
 
 %% =============================================================================
 %% API
@@ -520,7 +542,9 @@ handle_call({init_protocol, Subprotocol, Peer, ExtraOpts}, _From, State) ->
     case bondy_wamp_protocol:init(Subprotocol, Peer, Opts) of
         {ok, ProtoState} ->
             S1 = State#state{
-                protocol_state = ProtoState,
+                protocol_state = bondy_wamp_protocol:start_auth_timer(
+                    ProtoState
+                ),
                 subprotocol = Subprotocol,
                 encoding = Enc
             },
@@ -528,6 +552,8 @@ handle_call({init_protocol, Subprotocol, Peer, ExtraOpts}, _From, State) ->
         {error, Reason, _ProtoState} ->
             {reply, {error, Reason}, State}
     end;
+handle_call({client_message, _}, _From, #state{closing = true} = State) ->
+    {reply, {error, session_closed}, State};
 handle_call({client_message, Data}, _From, State) ->
     #state{protocol_state = ProtoState0} = State,
     ProtoState =
@@ -549,15 +575,9 @@ handle_call({client_message, Data}, _From, State) ->
             S1 = State#state{protocol_state = NewProtoState},
             {stop, normal, ok, S1};
         {stop, Bins, NewProtoState} ->
-            S1 = State#state{protocol_state = NewProtoState},
-            S2 = enqueue_replies(Bins, S1),
-            signal_sse_stop(Bins, S2),
-            {stop, normal, ok, deliver_to_poller(S2)};
+            closed_reply(Bins, State#state{protocol_state = NewProtoState});
         {stop, _Reason, Bins, NewProtoState} ->
-            S1 = State#state{protocol_state = NewProtoState},
-            S2 = enqueue_replies(Bins, S1),
-            _ = signal_sse_stop(Bins, S2),
-            {stop, normal, ok, deliver_to_poller(S2)}
+            closed_reply(Bins, State#state{protocol_state = NewProtoState})
     end;
 handle_call({register_sse_stream, StreamPid, Mode}, _From, State) ->
     Prev = State#state.sse_pid,
@@ -580,7 +600,7 @@ handle_call({register_sse_stream, StreamPid, Mode}, _From, State) ->
             %% in order, so the stream drains it like everything else instead
             %% of being handed a separate buffer first.
             ok = notify_enqueue(State#state.transport_id),
-            {reply, ok, S1}
+            {reply, ok, restart_linger(S1)}
     end;
 handle_call({with_state, Fun}, _From, State) ->
     try Fun(State#state.handler_state) of
@@ -609,7 +629,12 @@ handle_call({poll_receive, Timeout}, From, State) ->
 
     case bondy_http_transport_queue:dequeue_batch(TransportId, 1) of
         [Item] ->
-            {reply, {ok, poll_result(Item)}, State};
+            case delivered(Item, State) of
+                {noreply, S1} ->
+                    {reply, {ok, poll_result(Item)}, S1};
+                {stop, Reason, S1} ->
+                    {stop, Reason, {ok, poll_result(Item)}, S1}
+            end;
         [] ->
             %% Nothing available, block until messages arrive or timeout
             TimerRef = erlang:send_after(
@@ -642,8 +667,8 @@ handle_cast({request_poll, Timeout, ReplyTo}, State) ->
 
     case bondy_http_transport_queue:dequeue_batch(TransportId, 1) of
         [Item] ->
-            ReplyTo ! {poll_result, {ok, poll_result(Item)}},
-            {noreply, State};
+            ok = reply_poll({async, ReplyTo}, poll_result(Item)),
+            delivered(Item, State);
         [] ->
             TimerRef = erlang:send_after(
                 Timeout, self(), {poll_timeout, {async, ReplyTo}}
@@ -663,7 +688,7 @@ handle_cast(Event, State) ->
 handle_info(queue_ready, #state{poll_from = PollFrom} = State) when
     PollFrom =/= undefined
 ->
-    {noreply, deliver_to_poller(State)};
+    deliver_to_poller(State);
 handle_info(queue_ready, #state{sse_pid = SsePid} = State) when
     is_pid(SsePid)
 ->
@@ -671,6 +696,11 @@ handle_info(queue_ready, #state{sse_pid = SsePid} = State) when
     {noreply, State};
 handle_info(queue_ready, State) ->
     %% No SSE stream or longpoll caller, messages stay in queue
+    {noreply, State};
+handle_info({?BONDY_REQ, _Pid, _RealmUri, _M}, #state{closing = true} = State) ->
+    %% A message sent to this pid once the session was gone (see
+    %% `bondy_router_peer:do_send/3'); the client receives nothing after the
+    %% session's last message.
     {noreply, State};
 handle_info({?BONDY_REQ, _Pid, _RealmUri, M}, State) ->
     #state{protocol_state = ProtoState} = State,
@@ -685,30 +715,16 @@ handle_info({?BONDY_REQ, _Pid, _RealmUri, M}, State) ->
             S1 = State#state{protocol_state = NewProtoState},
             {stop, normal, S1};
         {stop, Bin, NewProtoState} ->
-            S1 = State#state{protocol_state = NewProtoState},
-            S2 = enqueue_replies([Bin], S1),
-            signal_sse_stop([Bin], S2),
-            {stop, normal, deliver_to_poller(S2)};
+            close_transport([Bin], State#state{protocol_state = NewProtoState});
         {stop, Bin, NewProtoState, _After} ->
-            S1 = State#state{protocol_state = NewProtoState},
-            S2 = enqueue_replies([Bin], S1),
-            signal_sse_stop([Bin], S2),
-            {stop, normal, deliver_to_poller(S2)};
+            close_transport([Bin], State#state{protocol_state = NewProtoState});
         {error, _Reason, NewProtoState} ->
             S1 = State#state{protocol_state = NewProtoState},
             {noreply, S1}
     end;
-handle_info(
-    {poll_timeout, {async, ReplyTo} = From},
-    #state{poll_from = From} = State
-) ->
-    %% Async longpoll timeout expired — send empty result
-    ReplyTo ! {poll_result, {ok, {messages, []}}},
-    S1 = State#state{poll_from = undefined, poll_timer = undefined},
-    {noreply, S1};
 handle_info({poll_timeout, From}, #state{poll_from = From} = State) ->
-    %% Sync longpoll timeout expired — reply with empty result
-    gen_server:reply(From, {ok, {messages, []}}),
+    %% The longpoll timeout expired — reply with an empty result
+    ok = reply_poll(From, {messages, []}),
     S1 = State#state{poll_from = undefined, poll_timer = undefined},
     {noreply, S1};
 handle_info({poll_timeout, _StaleFrom}, State) ->
@@ -722,7 +738,25 @@ handle_info(
         sse_pid = undefined,
         sse_monitor = undefined
     },
-    {noreply, S1};
+    {noreply, restart_linger(S1)};
+handle_info({final_delivered, StreamPid}, #state{closing = true} = State) when
+    is_pid(StreamPid)
+->
+    %% A stream delivered the session's last message (see
+    %% `bondy_http_sse_stream_handler').
+    {stop, normal, State};
+handle_info({timeout, Ref, close_linger}, #state{linger_timer = Ref} = State) ->
+    ?LOG_INFO(#{
+        description =>
+            "Dropping the last message of a closed session: no client "
+            "came to receive it",
+        transport_id => State#state.transport_id,
+        linger_ms => ?CLOSE_LINGER
+    }),
+    {stop, {shutdown, unclaimed}, State};
+handle_info({timeout, _Ref, close_linger}, State) ->
+    %% A timer `restart_linger/1' replaced; its cancel came too late.
+    {noreply, State};
 handle_info(
     check_inactivity,
     #state{sse_pid = SsePid, sse_activity = true} = State
@@ -734,6 +768,17 @@ handle_info(
     %% check: its held stream does not keep the session alive.
     ok = schedule_inactivity_check(State),
     {noreply, State};
+handle_info({timeout, _Ref, auth_timeout}, #state{closing = true} = State) ->
+    %% The session closed before its deadline, and its protocol state is gone.
+    {noreply, State};
+handle_info({timeout, Ref, auth_timeout}, State) ->
+    PSt0 = State#state.protocol_state,
+    case bondy_wamp_protocol:handle_auth_timeout(Ref, PSt0) of
+        {noreply, PSt} ->
+            {noreply, State#state{protocol_state = PSt}};
+        {stop, _Reason, Bins, PSt} ->
+            close_transport(Bins, State#state{protocol_state = PSt})
+    end;
 handle_info(check_inactivity, State) ->
     #state{
         last_activity = LastActivity,
@@ -779,11 +824,8 @@ terminate(Reason, #state{transport_id = TransportId} = State) ->
     case State#state.poll_from of
         undefined ->
             ok;
-        {async, ReplyTo} ->
-            ReplyTo ! {poll_result, {ok, {messages, []}}},
-            _ = erlang:cancel_timer(State#state.poll_timer);
         PollFrom ->
-            gen_server:reply(PollFrom, {ok, {messages, []}}),
+            ok = reply_poll(PollFrom, {messages, []}),
             _ = erlang:cancel_timer(State#state.poll_timer)
     end,
 
@@ -819,26 +861,26 @@ code_change(_OldVsn, State, _Extra) ->
 %% =============================================================================
 
 %% @private
-%% Hands one queued message to a parked long-poll request, if one is parked.
-%% The terminal-stop paths call it too: `enqueue_replies/2` delivers by sending
-%% `queue_ready` to self(), which a server returning `{stop, ...}` never
-%% handles, so a queued ABORT or GOODBYE would otherwise be lost. A poller
-%% between cycles has nothing parked and learns of the close from its next
-%% request.
-deliver_to_poller(#state{poll_from = undefined} = State) ->
-    State;
-deliver_to_poller(#state{poll_from = {async, ReplyTo}} = State) ->
-    Msgs = bondy_http_transport_queue:dequeue_batch(
-        State#state.transport_id, 1
-    ),
-    ReplyTo ! {poll_result, {ok, poll_result(Msgs)}},
-    clear_poll(State);
-deliver_to_poller(#state{poll_from = PollFrom} = State) ->
-    Msgs = bondy_http_transport_queue:dequeue_batch(
-        State#state.transport_id, 1
-    ),
-    gen_server:reply(PollFrom, {ok, poll_result(Msgs)}),
-    clear_poll(State).
+%% Hands one queued message to the parked long-poll request.
+deliver_to_poller(#state{poll_from = PollFrom} = State0) ->
+    State = clear_poll(State0),
+    case
+        bondy_http_transport_queue:dequeue_batch(State#state.transport_id, 1)
+    of
+        [] ->
+            ok = reply_poll(PollFrom, {messages, []}),
+            {noreply, State};
+        [Item] ->
+            ok = reply_poll(PollFrom, poll_result(Item)),
+            delivered(Item, State)
+    end.
+
+%% @private
+reply_poll({async, ReplyTo}, Result) ->
+    ReplyTo ! {poll_result, {ok, Result}},
+    ok;
+reply_poll(From, Result) ->
+    gen_server:reply(From, {ok, Result}).
 
 %% @private
 clear_poll(State) ->
@@ -849,14 +891,65 @@ clear_poll(State) ->
 %% Each item decides its shape: an entry the protocol already encoded answers
 %% `replies`, a record the router delivered answers `messages` for the caller
 %% to encode.
-poll_result([]) ->
-    {messages, []};
-poll_result([Item]) ->
-    poll_result(Item);
 poll_result({encoded, Bin}) ->
+    {replies, [Bin]};
+poll_result({final, Bin}) ->
     {replies, [Bin]};
 poll_result(Msg) ->
     {messages, [Msg]}.
+
+%% @private
+%% A receive request was given `Item`. The session's last message ends the
+%% process; any other restarts the wait for the next request of a closed
+%% session.
+delivered({final, _}, State) ->
+    {stop, normal, State};
+delivered(_, State) ->
+    {noreply, restart_linger(State)}.
+
+%% @private
+%% The router closed the session and `Bins` are its last messages. They are
+%% queued after anything still waiting there, the last one as `{final, _}`, and
+%% the WAMP session's close starts now (`bondy_session_manager:close/1` is a
+%% cast, so it completes after this returns). The process stays: `queue_ready`
+%% hands the
+%% messages to a parked receive request or the attached stream, as for any
+%% other message, or they wait for the next one (see the moduledoc).
+close_transport([], State) ->
+    {stop, normal, State};
+close_transport(Bins, State0) ->
+    {Init, [Last]} = lists:split(length(Bins) - 1, Bins),
+    Items =
+        [{encoded, iolist_to_binary(Bin)} || Bin <- Init] ++
+            [{final, iolist_to_binary(Last)}],
+    State1 = enqueue_items(Items, State0),
+    ok = bondy_wamp_protocol:terminate(State1#state.protocol_state),
+    State = State1#state{protocol_state = undefined, closing = true},
+    {noreply, restart_linger(State)}.
+
+%% @private
+%% `close_transport/2' answering the client message that closed the session.
+closed_reply(Bins, State0) ->
+    case close_transport(Bins, State0) of
+        {noreply, State} ->
+            {reply, ok, State};
+        {stop, Reason, State} ->
+            {stop, Reason, ok, State}
+    end.
+
+%% @private
+restart_linger(#state{closing = false} = State) ->
+    State;
+restart_linger(#state{closing = true, linger_timer = Old} = State) ->
+    ok = cancel_linger(Old),
+    Ref = erlang:start_timer(?CLOSE_LINGER, self(), close_linger),
+    State#state{linger_timer = Ref}.
+
+%% @private
+cancel_linger(undefined) ->
+    ok;
+cancel_linger(Ref) when is_reference(Ref) ->
+    erlang:cancel_timer(Ref, [{async, true}, {info, false}]).
 
 %% @private
 schedule_inactivity_check(#state{transport_ttl = TTL}) ->
@@ -874,24 +967,20 @@ schedule_inactivity_check(#state{transport_ttl = TTL}) ->
 %% replies in a `reply_buffer' that `poll_receive' drained FIRST, so a client
 %% received them out of order. Pinned by
 %% `bondy_http_longpoll_SUITE:queued_message_precedes_later_synchronous_reply'.
-enqueue_replies(Bins, #state{transport_id = TransportId} = State) ->
+enqueue_replies(Bins, State) ->
+    enqueue_items([{encoded, iolist_to_binary(Bin)} || Bin <- Bins], State).
+
+%% @private
+enqueue_items(Items, #state{transport_id = TransportId} = State) ->
     ok = lists:foreach(
-        fun(Bin) ->
-            _ = bondy_http_transport_queue:enqueue(
-                TransportId, {encoded, iolist_to_binary(Bin)}, #{}
-            ),
+        fun(Item) ->
+            _ = bondy_http_transport_queue:enqueue(TransportId, Item, #{}),
             ok
         end,
-        Bins
+        Items
     ),
     ok = notify_enqueue(TransportId),
     State.
-
-%% @private
-signal_sse_stop(FinalBins, #state{sse_pid = SsePid}) when is_pid(SsePid) ->
-    SsePid ! {stop_stream, FinalBins};
-signal_sse_stop(_FinalBins, _State) ->
-    ok.
 
 %% @private
 %% `telemetry:execute/3` detaches a crashing handler and reads a missing

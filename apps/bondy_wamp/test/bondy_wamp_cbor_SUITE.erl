@@ -23,6 +23,8 @@ all() ->
         test_decode_head_indefinite_string,
         test_decode_tail,
         test_encode_with_tail,
+        an_empty_head_is_refused,
+        the_head_of_a_partial_message_is_encoded_as_wamp,
         test_validate_opts,
         test_roundtrip,
         test_error_cases,
@@ -232,13 +234,13 @@ test_check_duplicate_keys(_) ->
 test_decode_head(_) ->
     %% Decode first 2 elements of a WAMP message
     CBOR = bondy_wamp_cbor:encode([1, 2, [3], #{<<"k">> => 4}]),
-    {Elements, Tail} = bondy_wamp_cbor:decode_head(CBOR, 2),
+    {Elements, Tail, 2} = bondy_wamp_cbor:decode_head(CBOR, 2),
     ?assertEqual([1, 2], Elements),
     %% Tail is raw CBOR elements without array wrapper
-    TailDecoded = bondy_wamp_cbor:decode_tail(Tail),
+    TailDecoded = bondy_wamp_cbor:decode_tail(Tail, 2),
     ?assertEqual([[3], #{<<"k">> => 4}], TailDecoded),
     ?assertEqual(
-        {[1, 2], <<16#81, 3>>},
+        {[1, 2], <<16#81, 3>>, 1},
         bondy_wamp_cbor:decode_head(<<16#9f, 1, 2, 16#81, 3, 16#ff>>, 2)
     ),
     %% The rest must be a WAMP Arguments list and ArgumentsKw map
@@ -251,9 +253,9 @@ test_decode_head(_) ->
     CBOR2 = bondy_wamp_cbor:encode([
         <<"hello">>, 42, true, [undefined, [1, 2, 3]]
     ]),
-    {Elements2, Tail2} = bondy_wamp_cbor:decode_head(CBOR2, 3),
+    {Elements2, Tail2, 1} = bondy_wamp_cbor:decode_head(CBOR2, 3),
     ?assertEqual([<<"hello">>, 42, true], Elements2),
-    TailDecoded2 = bondy_wamp_cbor:decode_tail(Tail2),
+    TailDecoded2 = bondy_wamp_cbor:decode_tail(Tail2, 1),
     ?assertEqual([[undefined, [1, 2, 3]]], TailDecoded2),
 
     %% Decode all elements (should return just the list)
@@ -265,10 +267,10 @@ test_decode_head(_) ->
     CBOR4 = bondy_wamp_cbor:encode([
         #{<<"key">> => <<"value">>}, [1, 2], [3], #{}
     ]),
-    {Elements4, Tail4} = bondy_wamp_cbor:decode_head(CBOR4, 2),
+    %% The empty ArgumentsKw is not kept, so the count is 1.
+    {Elements4, Tail4, 1} = bondy_wamp_cbor:decode_head(CBOR4, 2),
     ?assertEqual([#{<<"key">> => <<"value">>}, [1, 2]], Elements4),
-    TailDecoded4 = bondy_wamp_cbor:decode_tail(Tail4),
-    ?assertEqual([[3], #{}], TailDecoded4).
+    ?assertEqual([[3]], bondy_wamp_cbor:decode_tail(Tail4, 1)).
 
 %% RFC 8949 section 3.2.3: an indefinite-length string is a sequence of
 %% definite-length chunks closed by the break byte. The head decoder must
@@ -279,58 +281,48 @@ test_decode_head_indefinite_string(_) ->
     Bytes = <<16#5f, 16#42, "ab", 16#41, "c", 16#ff>>,
     Payload = <<16#81, 16#02, 16#a0>>,
     CBOR = <<16#84, Text/binary, Bytes/binary, Payload/binary>>,
-    {Elements, Tail} = bondy_wamp_cbor:decode_head(CBOR, 2),
+    %% The empty ArgumentsKw is not kept.
+    {Elements, Tail, 1} = bondy_wamp_cbor:decode_head(CBOR, 2),
     ?assertEqual([<<"fooar">>, <<"abc">>], Elements),
-    ?assertEqual([[2], #{}], bondy_wamp_cbor:decode_tail(Tail)),
+    ?assertEqual([[2]], bondy_wamp_cbor:decode_tail(Tail, 1)),
     CBOR1 = <<16#83, Text/binary, Payload/binary>>,
-    {Elements1, Tail1} = bondy_wamp_cbor:decode_head(CBOR1, 1),
+    {Elements1, Tail1, 1} = bondy_wamp_cbor:decode_head(CBOR1, 1),
     ?assertEqual([<<"fooar">>], Elements1),
-    ?assertEqual([[2], #{}], bondy_wamp_cbor:decode_tail(Tail1)).
+    ?assertEqual([[2]], bondy_wamp_cbor:decode_tail(Tail1, 1)).
 
 test_decode_tail(_) ->
     CBOR = bondy_wamp_cbor:encode([1, 2, [3, 4, 5]]),
-    {_, Tail1} = bondy_wamp_cbor:decode_head(CBOR, 2),
-    Result1 = bondy_wamp_cbor:decode_tail(Tail1),
-    ?assertEqual([[3, 4, 5]], Result1),
-
-    Result2 = bondy_wamp_cbor:decode_tail(<<>>),
-    ?assertEqual([], Result2),
+    {_, Tail1, Count1} = bondy_wamp_cbor:decode_head(CBOR, 2),
+    ?assertEqual([[3, 4, 5]], bondy_wamp_cbor:decode_tail(Tail1, Count1)),
 
     CBOR3 = bondy_wamp_cbor:encode([1, [undefined, 5]]),
-    {_, Tail3} = bondy_wamp_cbor:decode_head(CBOR3, 1),
-    Result3 = bondy_wamp_cbor:decode_tail(Tail3),
-    ?assertEqual([[undefined, 5]], Result3),
+    {_, Tail3, Count3} = bondy_wamp_cbor:decode_head(CBOR3, 1),
+    ?assertEqual([[undefined, 5]], bondy_wamp_cbor:decode_tail(Tail3, Count3)),
 
     CBOR4 = bondy_wamp_cbor:encode([1, [undefined, [1, 2, 3]]]),
-    {_, Tail4} = bondy_wamp_cbor:decode_head(CBOR4, 1),
-    Result4 = bondy_wamp_cbor:decode_tail(Tail4),
-    ?assertEqual([[undefined, [1, 2, 3]]], Result4),
+    {_, Tail4, Count4} = bondy_wamp_cbor:decode_head(CBOR4, 1),
+    ?assertEqual(
+        [[undefined, [1, 2, 3]]], bondy_wamp_cbor:decode_tail(Tail4, Count4)
+    ),
 
-    Opts = [{decoders, #{null => custom_null}}],
-    CBOR5 = bondy_wamp_cbor:encode([1, [undefined, 2]]),
-    {_, Tail5} = bondy_wamp_cbor:decode_head(CBOR5, 1),
-    Result5 = bondy_wamp_cbor:decode_tail(Tail5, Opts),
-    ?assertEqual([[custom_null, 2]], Result5).
+    %% A tail that is not `Count` well-formed items is refused.
+    ?assertError(badarg, bondy_wamp_cbor:decode_tail(<<16#81, 1, 16#FF>>, 1)),
+    ?assertError(badarg, bondy_wamp_cbor:decode_tail(<<16#81, 1>>, 2)).
 
 test_encode_with_tail(_) ->
     CBOR = bondy_wamp_cbor:encode([1, 2, [3, 4, 5]]),
-    {_, Tail1} = bondy_wamp_cbor:decode_head(CBOR, 2),
+    {_, Tail1, Count1} = bondy_wamp_cbor:decode_head(CBOR, 2),
     Result1 = iolist_to_binary(
-        bondy_wamp_cbor:encode_with_tail([10, 20], Tail1)
+        bondy_wamp_cbor:encode_with_tail([10, 20], Tail1, Count1, [])
     ),
     ?assertEqual([10, 20, [3, 4, 5]], bondy_wamp_cbor:decode(Result1)),
 
-    Result2 = iolist_to_binary(
-        bondy_wamp_cbor:encode_with_tail([1, 2, 3], <<>>)
-    ),
-    ?assertEqual([1, 2, 3], bondy_wamp_cbor:decode(Result2)),
-
     %% Complex elements with tail
     CBOR3 = bondy_wamp_cbor:encode([1, [2, 3]]),
-    {_, Tail3} = bondy_wamp_cbor:decode_head(CBOR3, 1),
+    {_, Tail3, Count3} = bondy_wamp_cbor:decode_head(CBOR3, 1),
     Result3 = iolist_to_binary(
         bondy_wamp_cbor:encode_with_tail(
-            [#{<<"key">> => <<"value">>}], Tail3
+            [#{<<"key">> => <<"value">>}], Tail3, Count3, []
         )
     ),
     ?assertEqual(
@@ -339,9 +331,30 @@ test_encode_with_tail(_) ->
 
     %% Single element with tail
     CBOR4 = bondy_wamp_cbor:encode([10, 20, [30, 40]]),
-    {_, Tail4} = bondy_wamp_cbor:decode_head(CBOR4, 2),
-    Result4 = iolist_to_binary(bondy_wamp_cbor:encode_with_tail([1], Tail4)),
-    ?assertEqual([1, [30, 40]], bondy_wamp_cbor:decode(Result4)).
+    {_, Tail4, Count4} = bondy_wamp_cbor:decode_head(CBOR4, 2),
+    Result4 = iolist_to_binary(
+        bondy_wamp_cbor:encode_with_tail([1], Tail4, Count4, [])
+    ),
+    ?assertEqual([1, [30, 40]], bondy_wamp_cbor:decode(Result4)),
+
+    %% Arguments and ArgumentsKw: the header counts both.
+    CBOR5 = bondy_wamp_cbor:encode([36, 1, 2, #{}, [1], #{<<"k">> => 2}]),
+    {Head5, Tail5, 2} = bondy_wamp_cbor:decode_head(CBOR5, 4),
+    ?assertEqual(
+        CBOR5,
+        iolist_to_binary(bondy_wamp_cbor:encode_with_tail(Head5, Tail5, 2, []))
+    ).
+
+%% An empty head wrapped the tail in a one-element array before the head was
+%% encoded with one encoder; no caller sends one (heads come from `pack/1`).
+an_empty_head_is_refused(_) ->
+    {_, Tail, Count} = bondy_wamp_cbor:decode_head(
+        bondy_wamp_cbor:encode([36, 1, 2, #{}, [1]]), 4
+    ),
+    ?assertError(
+        function_clause,
+        bondy_wamp_cbor:encode_with_tail([], Tail, Count, [])
+    ).
 
 test_validate_opts(_) ->
     %% Valid check_duplicate_keys
@@ -399,16 +412,18 @@ test_roundtrip(_) ->
     %% Partial encode/decode roundtrip
     FullArray = [1, 2, [3, 4, 5]],
     Encoded = bondy_wamp_cbor:encode(FullArray),
-    {Head, Tail} = bondy_wamp_cbor:decode_head(Encoded, 2),
+    {Head, Tail, Count} = bondy_wamp_cbor:decode_head(Encoded, 2),
     ?assertEqual([1, 2], Head),
-    TailDecoded = bondy_wamp_cbor:decode_tail(Tail),
+    TailDecoded = bondy_wamp_cbor:decode_tail(Tail, Count),
     ?assertEqual(FullArray, Head ++ TailDecoded),
 
     %% Encode with tail roundtrip
-    {Head2, Tail2} = bondy_wamp_cbor:decode_head(
+    {Head2, Tail2, Count2} = bondy_wamp_cbor:decode_head(
         bondy_wamp_cbor:encode([10, 20, [30], #{<<"k">> => 40}]), 2
     ),
-    Encoded2 = iolist_to_binary(bondy_wamp_cbor:encode_with_tail(Head2, Tail2)),
+    Encoded2 = iolist_to_binary(
+        bondy_wamp_cbor:encode_with_tail(Head2, Tail2, Count2, [])
+    ),
     ?assertEqual(
         [10, 20, [30], #{<<"k">> => 40}], bondy_wamp_cbor:decode(Encoded2)
     ),
@@ -480,4 +495,41 @@ test_challenge_method_is_text_string(_) ->
     ?assertMatch(
         [4, <<"cryptosign">>, #{<<"challenge">> := <<"5D1E7FAF">>}],
         bondy_wamp_cbor:decode(Bin)
+    ).
+
+%% The elements before an encoded payload are encoded as `encode/2` encodes
+%% them: bytes that are not UTF-8, `undefined`, a float and a key-value list
+%% read the same whether the payload was decoded or not.
+the_head_of_a_partial_message_is_encoded_as_wamp(_) ->
+    Details = #{
+        ~"bytes" => <<255, 254>>,
+        ~"text" => ~"a.b",
+        ~"nil" => undefined,
+        ~"float" => 1.5,
+        ~"kv" => [{~"k", 1}]
+    },
+    Payload = [[<<255, 254>>, ~"text"], #{~"k" => 1.5}],
+    lists:foreach(
+        fun(Opts) ->
+            Full = iolist_to_binary(
+                bondy_wamp_cbor:encode([36, 1, 2, Details | Payload], Opts)
+            ),
+            {[36, 1, 2, _] = Head, Tail, 2} =
+                bondy_wamp_cbor:decode_head(Full, 4),
+            ?assertEqual(
+                Full,
+                iolist_to_binary(
+                    bondy_wamp_cbor:encode_with_tail(
+                        [36, 1, 2, Details], Tail, 2, Opts
+                    )
+                )
+            ),
+            ?assertEqual(
+                Full,
+                iolist_to_binary(
+                    bondy_wamp_cbor:encode_with_tail(Head, Tail, 2, Opts)
+                )
+            )
+        end,
+        [[], [{check_duplicate_keys, true}]]
     ).

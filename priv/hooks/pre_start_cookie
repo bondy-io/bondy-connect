@@ -1,0 +1,61 @@
+#!/bin/sh
+
+# Sets the Erlang distribution cookie of a release whose vm.args has no
+# -setcookie line. The node and the release script then both read the cookie
+# from $HOME/.erlang.cookie.
+#
+# Bondy uses the cookie only for the release script commands that attach to
+# the running node: remote_console, and ping and stop, which connect the same
+# way. Bondy nodes cluster over Partisan and share no cookie.
+#
+# The release script sources this file, so it runs in the shell of that script.
+# It reads the script's VMARGS_PATH, RELX_COOKIE and COOKIE, and sets COOKIE.
+#
+# - BONDY_ERL_DISTRIBUTED_COOKIE is set: the file takes its value.
+# - It is not set and the file had no content when the script started: the
+#   file takes 32 bytes of /dev/urandom, as 64 hex characters.
+# - It is not set and the file had content: the file stays as it is.
+#
+# The script read the file into COOKIE before it resolved a node name that has
+# no host. To resolve such a name it starts an Erlang node, and that node
+# writes a cookie of its own to a missing file. An empty COOKIE therefore
+# tells that the file had no content, also when it has content now.
+#
+# Erlang refuses a cookie file that its owner alone cannot read, so the file
+# is written with mode 0400.
+
+if ! grep -q '^-setcookie' "$VMARGS_PATH"; then
+    BONDY_COOKIE_FILE="$HOME/.erlang.cookie"
+    BONDY_COOKIE=""
+
+    if [ -n "$BONDY_ERL_DISTRIBUTED_COOKIE" ]; then
+        BONDY_COOKIE="$BONDY_ERL_DISTRIBUTED_COOKIE"
+    elif [ ! -s "$BONDY_COOKIE_FILE" ] ||
+        { [ -z "$RELX_COOKIE" ] && [ -z "$COOKIE" ]; }; then
+        BONDY_COOKIE="$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')"
+        if [ "${#BONDY_COOKIE}" -ne 64 ]; then
+            echo "===> Could not generate an Erlang cookie from /dev/urandom."
+            exit 1
+        fi
+    fi
+
+    if [ -n "$BONDY_COOKIE" ]; then
+        rm -f "$BONDY_COOKIE_FILE"
+        if ! (umask 377 && printf '%s' "$BONDY_COOKIE" > "$BONDY_COOKIE_FILE")
+        then
+            echo "===> Could not write the Erlang cookie file $BONDY_COOKIE_FILE."
+            echo "===> The home directory of the user that runs Bondy must be"
+            echo "===> writable, or hold a cookie file that only that user can"
+            echo "===> read, with BONDY_ERL_DISTRIBUTED_COOKIE not set."
+            exit 1
+        fi
+    fi
+
+    # The commands that follow the hooks in this run (the wait of `daemon`)
+    # connect with COOKIE, which the script read before this hook ran.
+    if [ -z "$RELX_COOKIE" ]; then
+        COOKIE="$(cat "$BONDY_COOKIE_FILE")"
+    fi
+
+    unset BONDY_COOKIE BONDY_COOKIE_FILE
+fi

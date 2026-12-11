@@ -94,11 +94,11 @@ classDiagram
       +set_root(Backend, Hash) Backend
       +get(Backend, Hash) Page
       +has(Backend, Hash) bool
-      +put(Backend, Page) {Hash, Backend}
+      +put(Backend, Page) tuple~Hash, Backend~
       +delete(Backend, Hash) Backend
       +copy(Backend, Store, Hash) Backend
       +free(Backend, Hash, Page) Backend
-      +gc(Backend, KeepRoots) {Backend, Metadata}
+      +gc(Backend, KeepRoots) tuple~Backend, Metadata~
       +list(Backend) [Page]
       +missing_set(Backend, Root) set(Hash)
       +page_refs(Page) [Hash]

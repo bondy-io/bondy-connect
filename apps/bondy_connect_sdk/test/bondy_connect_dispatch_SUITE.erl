@@ -67,7 +67,9 @@ invocation_admit_spawn_yield(_) ->
 
     %% The worker finished: YIELD on the wire, in-flight + load back to zero.
     {D2, Trace2} = settle(
-        bondy_connect_dispatch:handler_done(10, {yield, [42], #{}}, D1)
+        bondy_connect_dispatch:handler_done(
+            10, bondy_wamp_message:yield(10, #{}, [42]), D1
+        )
     ),
     ?assertMatch([{send, #yield{request_id = 10}}], Trace2),
     ?assertEqual(0, bondy_connect_dispatch:in_flight(D2)),
@@ -109,7 +111,9 @@ worker_pid_returns_pid_or_not_found(_) ->
     ),
 
     {D2, _} = settle(
-        bondy_connect_dispatch:handler_done(10, {yield, [], #{}}, D1)
+        bondy_connect_dispatch:handler_done(
+            10, bondy_wamp_message:yield(10, #{}), D1
+        )
     ),
     ?assertEqual(
         {error, not_found}, bondy_connect_dispatch:worker_pid(10, D2)

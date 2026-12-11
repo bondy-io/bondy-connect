@@ -18,7 +18,13 @@ Budgets exist at up to three SCOPES, composed as a chain:
   listener. A class block's presence enables it (per-listener keys are
   default-free); `enabled = false` inside the block parks it.
 - **realm** — the realm's own `rate_limit` property (managed through the
-  realm admin APIs / `security_config.json`; not `bondy.conf`).
+  realm admin APIs / `security_config.json`; not `bondy.conf`). A check reads
+  it from the node's view of realm budgets, filled from the realm store on a
+  miss. `bondy_aae_reactor` drops a realm from the view when a change to it
+  reaches the node, locally or from a peer, so a changed realm budget applies
+  once the node has applied the change
+  (`bondy_rate_limit_SUITE:changed_realm_budget_applies_to_a_live_caller`).
+  Node and listener budgets are read from configuration on every check.
 
 A request is admitted iff EVERY configured scope in its dimensions
 admits it, consumed node → listener → realm; the first refusal answers,
@@ -36,20 +42,30 @@ its own buckets keyed by the caller-supplied dimension (a source IP, or
 a session id for `message`). `http` is per-source-IP HTTP request
 admission — the API Gateway and admin API resources (via the
 `bondy_http_admission` middleware) and the MCP endpoints; requests, not
-connections, so it is a separate class from `connection`. Config `rate`
-is tokens/SECOND (operator-friendly); the bucket wants
-tokens/millisecond.
+connections, so it is a separate class from `connection`. `rate` is in
+tokens per second, at every scope and in the bucket alike.
 
 The node scope's reader requires the `[security, rate_limit]` config
 value to be a MAP — the shape `schema/bondy.schema`'s
-`bondy_router.security.rate_limit` translation builds.
+`bondy_router.security.rate_limit` translation builds. A budget at any scope
+states its `rate` and `capacity`; this module holds no default numbers. The
+schema renders every node class with its defaults
+(`bondy_conf_schema_SUITE:the_node_switch_renders_every_class_at_its_default`),
+so a node class with no block in the map has no budget.
 
-The limiter fails open, so a limiter problem degrades to "no limit", never
-to a wedged inbound path. Only an exception from a caller's `KeyFun`
-(`throttle_with/3`) leaves this module.
+The limiter fails open when its table is missing, so that degrades to "no
+limit", never to a wedged inbound path. Malformed configuration does not fail
+open: it raises, on a shared check and at session open alike. Three kinds of
+exception leave this module: one from a caller's `KeyFun` (`throttle_with/3`);
+`badarg` from limits the token bucket rejects
+(`bondy_rate_limit_test:schema_bounds_are_the_bucket_bounds`,
+`bondy_rate_limit_test:invalid_session_limits_raise`); and a clause error
+from an `enabled` switch other than `true`, `on`, `false` or `off`, a node
+class block that is not a map, or a listener or listener class block that is
+not a map, a proplist or absent
+(`bondy_rate_limit_test:a_malformed_switch_or_block_raises`). `bondy.conf` and
+the realm validator refuse all of these.
 """.
-
--include_lib("kernel/include/logger.hrl").
 
 -type class() :: handshake | auth | connection | http | message.
 
@@ -65,36 +81,54 @@ does not drain the shared quota.
 %% The dimensions a seat knows: the listener the request arrived on and,
 %% where the request addresses one, the realm. Absent dimensions simply
 %% exclude their scope from the chain.
--type dims() :: #{listener => binary(), realm => binary()}.
+-type dims() :: #{listener => atom(), realm => binary()}.
 
 -export_type([class/0]).
 -export_type([scope/0]).
 -export_type([dims/0]).
 
--export([throttle/2]).
+-export([init/0]).
 -export([throttle/3]).
 -export([throttle_with/3]).
--export([enabled/1]).
--export([new_session_limiter/0]).
 -export([new_session_limiter/1]).
 -export([allow_session/1]).
+-export([forget_realm_budgets/0]).
+-export([forget_realm_budgets/1]).
 
 -ifdef(TEST).
 -export([do_throttle/3]).
+-export([expire_session_limiter/1]).
+-export([session_scopes/1]).
+-export([remembered_realms/0]).
+-export([realm_budgets_ticket/0]).
+-export([remember_realm_budgets/3]).
 -endif.
 
-%% One private message bucket per configured scope, resolved once at
-%% session open; `undefined` when no scope configures `message`. The
-%% realm `total` budget is the exception: it is the realm's SHARED
-%% bucket, so its entry holds the shared bucket key + opts (consulted
-%% through `bondy_rate_limiter` per message) instead of a private
-%% bucket.
--type session_limiter() ::
-    [
-        {node | listener | realm, bondy_regulator_rate_limit:t()}
-        | {realm_total, Key :: term(), Opts :: map()}
-    ]
-    | undefined.
+%% How often a session re-reads its `message` budgets, in milliseconds.
+-define(SESSION_REFRESH_MS, 5000).
+%% The node's view of realm budgets: `{CasefoldedUri, RateLimit}` per known
+%% realm, and one `{?GENERATION, N}` row that every forget advances.
+-define(REALM_BUDGETS, bondy_rate_limit_realm_budgets).
+-define(GENERATION, '$generation').
+
+%% A session's `message` limiter: one entry per scope that configures
+%% `message`, none when no scope does. A private entry keeps the limits its
+%% bucket was made with, so a refresh keeps the bucket when they are unchanged.
+%% The realm `total` budget is the realm's SHARED bucket, so its entry holds
+%% the shared bucket key and limits (consulted through `bondy_rate_limiter`)
+%% instead of a bucket.
+-record(session_limiter, {
+    dims :: dims(),
+    %% Monotonic millisecond after which the next check re-reads the budgets.
+    refresh_at :: integer(),
+    chain :: [session_entry()]
+}).
+
+-type session_entry() ::
+    {node | listener | realm, Opts :: map(), bondy_regulator_rate_limit:t()}
+    | {realm_total, Key :: term(), Opts :: map()}.
+
+-opaque session_limiter() :: #session_limiter{}.
 
 -export_type([session_limiter/0]).
 
@@ -103,18 +137,59 @@ does not drain the shared quota.
 %% =============================================================================
 
 -doc """
-Equivalent to `throttle(Class, Key, #{})` — the node scope alone.
+Creates the table that holds the node's view of realm budgets. The router
+calls it once at start, before any listener opens; a check that names a realm
+fails with `badarg` without the table.
 """.
--spec throttle(Class :: class(), Key :: term()) -> ok | throttled.
+-spec init() -> ok.
 
-throttle(Class, Key) ->
-    throttle(Class, Key, #{}).
+init() ->
+    {ok, ?REALM_BUDGETS} = bondy_connect_table_manager:get_or_create(
+        ?REALM_BUDGETS,
+        [
+            named_table,
+            public,
+            set,
+            {read_concurrency, true},
+            {write_concurrency, true}
+        ]
+    ),
+    _ = ets:insert_new(?REALM_BUDGETS, {?GENERATION, 0}),
+    ok.
+
+-doc """
+Drops the realm identified by the casefolded `Uri` from the node's view of
+realm budgets, so the next check that names it reads them from the realm
+store. `bondy_aae_reactor` calls it when a change to the realm reaches the
+node.
+""".
+-spec forget_realm_budgets(Uri :: binary()) -> ok.
+
+forget_realm_budgets(Uri) when is_binary(Uri) ->
+    _ = ets:update_counter(?REALM_BUDGETS, ?GENERATION, 1),
+    true = ets:delete(?REALM_BUDGETS, Uri),
+    ok.
+
+-doc """
+Drops every realm from the node's view of realm budgets. `bondy_aae_reactor`
+calls it when a snapshot install replaces the realm table, and when it
+subscribes to the realm table's changes.
+""".
+-spec forget_realm_budgets() -> ok.
+
+forget_realm_budgets() ->
+    _ = ets:update_counter(?REALM_BUDGETS, ?GENERATION, 1),
+    _ = ets:select_delete(?REALM_BUDGETS, [
+        {{'$1', '_'}, [{is_binary, '$1'}], [true]}
+    ]),
+    ok.
 
 -doc """
 Consume one token from every scope the dimensions name, node first.
 Returns `ok` when every configured scope admits (or none is configured)
 and `throttled` on the first refusal. `Key` is a source IP (for
-`handshake`/`auth`/`connection`/`http`) or a session identifier.
+`handshake`/`auth`/`connection`/`http`) or a session identifier. Empty
+`Dims` name the node scope alone.
 """.
 -spec throttle(Class :: class(), Key :: term(), Dims :: dims()) ->
     ok | throttled.
@@ -139,78 +214,44 @@ throttle_with(Class, KeyFun, Dims) ->
         {throttled, _Scope} -> throttled
     end.
 
--doc "Whether the given class is enabled at the NODE scope.".
--spec enabled(class()) -> boolean().
-
-enabled(Class) ->
-    node_opts(Class) =/= disabled.
-
 -doc """
-Equivalent to `new_session_limiter(#{})` — the node scope alone.
-""".
--spec new_session_limiter() -> session_limiter().
+Creates the CURRENT session's `message`-class limiter: one dedicated token
+bucket per scope that configures `message`, and none when no scope does. Held
+in the session's own state, with NO teardown to run: the private buckets have
+no table row and go when that state goes.
 
-new_session_limiter() ->
-    new_session_limiter(#{}).
-
--doc """
-Creates the CURRENT session's `message`-class limiter chain — one
-dedicated token bucket per scope that configures `message` — or
-`undefined` when none does. Held in the session's own state, with NO teardown
-to run: the private buckets are unregistered
-(`bondy_regulator_rate_limit:new/2`) and go when that state goes. The
-per-message hot path is a field check + one atomics consume per configured
-scope — NO per-message config read. The config is read once here, at session
-open.
+The limiter re-reads the budgets at most every 5 seconds, on the first
+`allow_session/1` after that time, so a changed budget reaches a live session
+within one period plus the time to its next message. A scope whose limits are
+unchanged keeps its bucket and the tokens in it. Between refreshes a check
+reads no configuration. Fails with `badarg` on limits the token bucket
+rejects, here and at a refresh.
 """.
 -spec new_session_limiter(Dims :: dims()) -> session_limiter().
 
 new_session_limiter(Dims) ->
-    Chain = [
-        {Scope, Opts}
-     || {Scope, Opts} <- scope_opts(message, Dims), Opts =/= disabled
-    ],
-    case Chain of
-        [] ->
-            undefined;
-        _ ->
-            case make_session_chain(Chain, Dims, []) of
-                [] -> undefined;
-                Buckets -> Buckets
-            end
-    end.
+    build_session_limiter(Dims, [], now_ms()).
 
 -doc """
-Consumes one token from each bucket of a limiter chain created by
-`new_session_limiter/1`, node scope first, stopping at the first
-refusal. `undefined` (message throttling off everywhere) is always
-`ok`. Never raises.
+Consumes one token from each bucket of a limiter created by
+`new_session_limiter/1`, node scope first, stopping at the first refusal, and
+returns the limiter to keep in place of the one given. A limiter with no
+bucket admits everything. When the refresh time has passed, the limiter
+re-reads the budgets before it consumes
+(`bondy_rate_limit_test:a_live_session_follows_a_changed_budget`,
+`bondy_rate_limit_test:a_refresh_with_unchanged_limits_keeps_the_tokens`).
 """.
--spec allow_session(session_limiter()) -> ok | throttled.
+-spec allow_session(session_limiter()) ->
+    {ok | throttled, session_limiter()}.
 
-allow_session(undefined) ->
-    ok;
-allow_session([]) ->
-    ok;
-allow_session([{realm_total, Key, Opts} | Rest]) ->
-    %% The realm's SHARED total bucket — one ETS consume per message,
-    %% no per-message config read (Key and Opts were resolved at
-    %% session open).
-    case bondy_rate_limiter:allow(Key, Opts) of
-        true ->
-            allow_session(Rest);
-        false ->
-            ok = count_denial(message, realm_total),
-            throttled
-    end;
-allow_session([{Scope, T} | Rest]) ->
-    case bondy_regulator_rate_limit:allow(T, 1) of
-        {true, _} ->
-            allow_session(Rest);
-        {false, _} ->
-            ok = count_denial(message, Scope),
-            throttled
-    end.
+allow_session(#session_limiter{refresh_at = At, dims = Dims} = L0) ->
+    Now = now_ms(),
+    L =
+        case Now >= At of
+            true -> build_session_limiter(Dims, L0#session_limiter.chain, Now);
+            false -> L0
+        end,
+    {consume_session(L#session_limiter.chain), L}.
 
 %% =============================================================================
 %% PRIVATE
@@ -225,17 +266,80 @@ allow_session([{Scope, T} | Rest]) ->
 
 do_throttle(Class, Key, Dims) ->
     admit(Class, fun() -> Key end, Dims).
+
+%% @private
+%% Makes the limiter's next check re-read the budgets, so tests need not wait
+%% out the refresh period.
+expire_session_limiter(#session_limiter{} = L) ->
+    L#session_limiter{refresh_at = now_ms()}.
+
+%% @private
+session_scopes(#session_limiter{chain = Chain}) ->
+    [element(1, E) || E <- Chain].
+
+%% @private
+remembered_realms() ->
+    ets:select(?REALM_BUDGETS, [{{'$1', '_'}, [{is_binary, '$1'}], ['$1']}]).
 -endif.
 
 %% @private
-admit(Class, KeyFun, Dims) ->
+build_session_limiter(Dims, Old, Now) ->
     Chain = [
-        {Scope, Opts}
-     || {Scope, Opts} <- scope_opts(Class, Dims), Opts =/= disabled
+        session_entry(Scope, Opts, Dims, Old)
+     || {Scope, Opts} <- scope_opts(message, Dims)
     ],
-    case Chain of
+    #session_limiter{
+        dims = Dims,
+        refresh_at = Now + ?SESSION_REFRESH_MS,
+        chain = Chain
+    }.
+
+%% @private
+session_entry(realm_total, Opts, Dims, _Old) ->
+    %% Shared, not private: the key and limits find the realm's bucket in
+    %% `bondy_rate_limiter`, and new limits find a new one there.
+    {realm_total, bucket_key(realm_total, message, undefined, Dims), Opts};
+session_entry(Scope, Opts, _Dims, Old) ->
+    case [E || {S, O, _} = E <- Old, S =:= Scope, O =:= Opts] of
+        [Kept] ->
+            Kept;
+        [] ->
+            %% Private to this session and held in its state. It has no table
+            %% row, so a connection killed without running its teardown leaves
+            %% nothing behind.
+            {ok, T} = bondy_regulator_rate_limit:new(token_bucket, Opts),
+            {Scope, Opts, T}
+    end.
+
+%% @private
+consume_session([]) ->
+    ok;
+consume_session([{realm_total, Key, Opts} | Rest]) ->
+    case bondy_rate_limiter:allow(Key, Opts) of
+        true ->
+            consume_session(Rest);
+        false ->
+            ok = count_denial(message, realm_total),
+            throttled
+    end;
+consume_session([{Scope, _Opts, T} | Rest]) ->
+    case bondy_regulator_rate_limit:allow(T) of
+        true ->
+            consume_session(Rest);
+        false ->
+            ok = count_denial(message, Scope),
+            throttled
+    end.
+
+%% @private
+now_ms() ->
+    erlang:monotonic_time(millisecond).
+
+%% @private
+admit(Class, KeyFun, Dims) ->
+    case scope_opts(Class, Dims) of
         [] -> ok;
-        _ -> consume(Chain, Class, KeyFun(), Dims)
+        [_ | _] = Chain -> consume(Chain, Class, KeyFun(), Dims)
     end.
 
 %% @private
@@ -246,14 +350,9 @@ consume([{Scope, Opts} | Rest], Class, Key, Dims) ->
         true ->
             consume(Rest, Class, Key, Dims);
         false ->
-            ?LOG_INFO(#{
-                description => "Inbound request throttled (rate limit)",
-                class => Class,
-                scope => Scope,
-                key => Key,
-                listener => maps:get(listener, Dims, undefined),
-                realm => maps:get(realm, Dims, undefined)
-            }),
+            %% The counter is the only signal: a log event per refusal would
+            %% make a refused flood cost more than an admitted request
+            %% (`bondy_rate_limit_SUITE:a_refusal_is_counted_not_logged`).
             ok = count_denial(Class, Scope),
             {throttled, Scope}
     end.
@@ -273,25 +372,26 @@ bucket_key(realm_total, Class, _Key, #{realm := Uri}) ->
     {bondy_rate_limit, realm_total, Uri, Class}.
 
 %% @private
-%% The budgets the dimensions name, in consumption order: node, then
-%% listener, then realm per-caller, then realm total.
+%% The budgets in force that the dimensions name, in consumption order: node,
+%% then listener, then realm per-caller, then realm total.
 scope_opts(Class, Dims) ->
     Node = [{node, node_opts(Class)}],
     Listener =
         case Dims of
-            #{listener := Name} when Name =/= undefined ->
-                [{listener, listener_opts(Name, Class)}];
-            _ ->
-                []
+            #{listener := undefined} -> [];
+            #{listener := Name} -> [{listener, listener_opts(Name, Class)}];
+            #{} -> []
         end,
     Realm =
         case Dims of
-            #{realm := Uri} when is_binary(Uri) ->
-                realm_scope_opts(Uri, Class);
-            _ ->
-                []
+            #{realm := undefined} -> [];
+            #{realm := Uri} when is_binary(Uri) -> realm_scope_opts(Uri, Class);
+            #{} -> []
         end,
-    Node ++ Listener ++ Realm.
+    [
+        {Scope, Opts}
+     || {Scope, Opts} <- Node ++ Listener ++ Realm, Opts =/= disabled
+    ].
 
 %% @private
 %% The realm's budgets for `Class`, from its `rate_limit` property —
@@ -300,14 +400,14 @@ scope_opts(Class, Dims) ->
 %% an unknown realm, or a realm table not yet provisioned
 %% (`bondy_realm_table_unavailable`), is "no realm budgets".
 realm_scope_opts(Uri, Class) ->
-    try bondy_realm:lookup(Uri) of
-        {ok, Realm} ->
-            case realm_class_cfg(bondy_realm:rate_limit(Realm), Class) of
+    try realm_rate_limit(string:casefold(Uri)) of
+        {ok, RateLimit} ->
+            case realm_class_cfg(RateLimit, Class) of
                 disabled ->
                     [];
-                ClassCfg ->
-                    realm_budget(realm, per_caller, Class, ClassCfg) ++
-                        realm_budget(realm_total, total, Class, ClassCfg)
+                #{} = ClassCfg ->
+                    realm_budget(realm, per_caller, ClassCfg) ++
+                        realm_budget(realm_total, total, ClassCfg)
             end;
         {error, not_found} ->
             []
@@ -317,62 +417,60 @@ realm_scope_opts(Uri, Class) ->
     end.
 
 %% @private
-realm_class_cfg(RateLimit, Class) when is_map(RateLimit) ->
-    case maps:get(Class, RateLimit, undefined) of
-        ClassCfg when is_map(ClassCfg) ->
-            case on(maps:get(enabled, ClassCfg, true)) of
-                true -> ClassCfg;
-                false -> disabled
-            end;
+%% Every API Gateway and MCP request names a realm, so its check reads the
+%% node's view of realm budgets, and the realm store only on a miss
+%% (`bondy_rate_limit_SUITE:a_realm_check_reads_the_store_once_per_change`).
+%% Only realms that exist are remembered, keyed by their casefolded URI, so
+%% requests naming other URIs add nothing
+%% (`bondy_rate_limit_SUITE:only_known_realms_are_remembered`).
+realm_rate_limit(Key) ->
+    case ets:lookup(?REALM_BUDGETS, Key) of
+        [{Key, RateLimit}] ->
+            {ok, RateLimit};
+        [] ->
+            Ticket = realm_budgets_ticket(),
+            case bondy_realm:lookup_rate_limit(Key) of
+                {ok, RateLimit} = Found ->
+                    ok = remember_realm_budgets(Key, RateLimit, Ticket),
+                    Found;
+                {error, not_found} = NotFound ->
+                    NotFound
+            end
+    end.
+
+%% @private
+%% The generation, taken before the realm store is read.
+realm_budgets_ticket() ->
+    ets:lookup_element(?REALM_BUDGETS, ?GENERATION, 2).
+
+%% @private
+%% A forget that ran since `Ticket` was taken may have dropped what this read
+%% stored, so the row is removed again; the next check reads the realm store
+%% (`bondy_rate_limit_SUITE:a_fill_that_races_a_change_is_discarded`). The
+%% same protocol as `bondy_oplog_cache_ets:fill/5`.
+remember_realm_budgets(Key, RateLimit, Ticket) ->
+    Row = {Key, RateLimit},
+    true = ets:insert(?REALM_BUDGETS, Row),
+    case realm_budgets_ticket() of
+        Ticket ->
+            ok;
         _ ->
-            disabled
-    end;
-realm_class_cfg(_, _) ->
+            true = ets:delete_object(?REALM_BUDGETS, Row),
+            ok
+    end.
+
+%% @private
+realm_class_cfg(#{} = RateLimit, Class) ->
+    in_force(maps:get(Class, RateLimit, undefined));
+realm_class_cfg(undefined, _) ->
     disabled.
 
 %% @private
-realm_budget(Scope, Kind, Class, ClassCfg) ->
+realm_budget(Scope, Kind, ClassCfg) ->
     case maps:get(Kind, ClassCfg, undefined) of
-        Budget when is_map(Budget) -> [{Scope, bucket_opts(Class, Budget)}];
-        _ -> []
+        #{} = Budget -> [{Scope, bucket_opts(Budget)}];
+        undefined -> []
     end.
-
-%% @private
-make_session_chain([], _Dims, Acc) ->
-    lists:reverse(Acc);
-make_session_chain([{realm_total, Opts} | Rest], Dims, Acc) ->
-    %% Shared, not private: keep the bucket key + opts and consult the
-    %% shared limiter per message (`allow_session/1`).
-    Key = bucket_key(realm_total, message, undefined, Dims),
-    make_session_chain(Rest, Dims, [{realm_total, Key, Opts} | Acc]);
-make_session_chain([{Scope, Opts} | Rest], Dims, Acc) ->
-    %% UNREGISTERED (`new/2`): the bucket is private to this session, held in
-    %% its own state and passed to `allow_session/1` directly, never looked up
-    %% by key. It goes when the session's state does, so a connection killed
-    %% without running its teardown leaves no unreachable row.
-    try bondy_regulator_rate_limit:new(token_bucket, Opts) of
-        {ok, T} ->
-            make_session_chain(Rest, Dims, [{Scope, T} | Acc]);
-        {error, Reason} ->
-            log_limiter_unavailable(Reason),
-            make_session_chain(Rest, Dims, Acc)
-    catch
-        %% `new/2` raises `badarg` for a rate or capacity it rejects; degrade
-        %% to "no message limit for this scope" rather than failing session
-        %% open.
-        error:badarg ->
-            log_limiter_unavailable({error, badarg}),
-            make_session_chain(Rest, Dims, Acc)
-    end.
-
-%% @private
-log_limiter_unavailable(Reason) ->
-    ?LOG_WARNING(#{
-        description =>
-            "Could not create per-session message limiter; "
-            "message throttling inert for this session",
-        reason => Reason
-    }).
 
 %% @private
 %% The throttling verdict must never depend on the metrics subsystem
@@ -396,12 +494,14 @@ count_denial(Class, Scope) ->
 %% never traversing into a non-container) and extracts in-memory.
 node_opts(Class) ->
     case bondy_config:get([security, rate_limit], undefined) of
-        Cfg when is_map(Cfg) ->
-            case node_enabled(Class, Cfg) of
-                true -> bucket_opts(Class, sub(Class, Cfg));
+        undefined ->
+            disabled;
+        #{Class := #{} = ClassCfg} = Cfg ->
+            case node_enabled(Class, ClassCfg, Cfg) of
+                true -> bucket_opts(ClassCfg);
                 false -> disabled
             end;
-        _ ->
+        #{} = Cfg when not is_map_key(Class, Cfg) ->
             disabled
     end.
 
@@ -418,65 +518,48 @@ listener_opts(Name, Class) ->
     case as_map(bondy_config:get([Name, rate_limit], undefined)) of
         undefined ->
             disabled;
-        Cfg ->
+        #{} = Cfg ->
             %% `key_value:to_map/1` is SHALLOW, so the class sub-block
             %% needs its own conversion.
-            case as_map(maps:get(Class, Cfg, undefined)) of
-                undefined ->
-                    disabled;
-                ClassCfg ->
-                    case on(maps:get(enabled, ClassCfg, true)) of
-                        true -> bucket_opts(Class, ClassCfg);
-                        false -> disabled
-                    end
+            case in_force(as_map(maps:get(Class, Cfg, undefined))) of
+                disabled -> disabled;
+                #{} = ClassCfg -> bucket_opts(ClassCfg)
             end
     end.
 
 %% @private
-as_map(M) when is_map(M) -> M;
-as_map(L) when is_list(L) -> key_value:to_map(L);
-as_map(_) -> undefined.
+%% The listener and realm rule for a class block: present means in force,
+%% unless it says `enabled => false`, which parks it.
+in_force(#{} = ClassCfg) ->
+    case on(maps:get(enabled, ClassCfg, true)) of
+        true -> ClassCfg;
+        false -> disabled
+    end;
+in_force(undefined) ->
+    disabled.
 
 %% @private
-bucket_opts(Class, ClassCfg) ->
-    RatePerSec = maps:get(rate, ClassCfg, default_rate_per_sec(Class)),
-    #{
-        rate => RatePerSec / 1000,
-        capacity => maps:get(capacity, ClassCfg, default_capacity(Class))
-    }.
+as_map(#{} = M) -> M;
+as_map(L) when is_list(L) -> key_value:to_map(L);
+as_map(undefined) -> undefined.
+
+%% @private
+%% A block missing a number gives the bucket a map it refuses with `badarg`
+%% (`bondy_rate_limit_test:a_budget_without_its_numbers_raises`).
+bucket_opts(ClassCfg) ->
+    maps:with([rate, capacity], ClassCfg).
 
 %% @private
 %% The node feature-wide flag must be on; `message` additionally has its
 %% own opt-in flag (it is on the hot per-message path).
-node_enabled(Class, Cfg) ->
+node_enabled(message, ClassCfg, Cfg) ->
     on(maps:get(enabled, Cfg, false)) andalso
-        case Class of
-            message -> on(maps:get(enabled, sub(message, Cfg), false));
-            _ -> true
-        end.
+        on(maps:get(enabled, ClassCfg, false));
+node_enabled(_, _, Cfg) ->
+    on(maps:get(enabled, Cfg, false)).
 
 %% @private
 on(true) -> true;
 on(on) -> true;
-on(_) -> false.
-
-%% @private
-sub(Class, Cfg) ->
-    case maps:get(Class, Cfg, #{}) of
-        M when is_map(M) -> M;
-        _ -> #{}
-    end.
-
-%% @private
-default_rate_per_sec(handshake) -> 10;
-default_rate_per_sec(connection) -> 20;
-default_rate_per_sec(http) -> 100;
-default_rate_per_sec(message) -> 1000;
-default_rate_per_sec(_Auth) -> 5.
-
-%% @private
-default_capacity(handshake) -> 50;
-default_capacity(connection) -> 100;
-default_capacity(http) -> 500;
-default_capacity(message) -> 2000;
-default_capacity(_Auth) -> 20.
+on(false) -> false;
+on(off) -> false.

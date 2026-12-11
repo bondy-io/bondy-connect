@@ -44,8 +44,20 @@ Any other term is returned unchanged.
 The operators are `integer`, `float`, `boolean`, `abs`, `head`, `tail`,
 `last`, `min`, `max`, `length`, `size`, `base64:encode`, `base64:decode`,
 `nth(N)`, `random(N)`, `get(Key)`, `get(Key, Default)`, `put(Key, Value)`,
-`merge(Expr)`, `with([Keys])` and `without([Keys])`. An operator that does
-not apply to its value fails with `{invalid_expression, [Op, Value]}`.
+`rename(Old, New)`, `merge(Expr)`, `with([Keys])` and `without([Keys])`. An
+operator that does not apply to its value fails with
+`{invalid_expression, [Op, Value]}`.
+
+`rename(Old, New)` moves the value under the key `Old` to the key `New`. It
+replaces any value that `New` held. It leaves a map that has no `Old`
+unchanged. Each key is a bare word or a quoted literal, never an expression.
+So `rename(a, {{k}})` fails with `{invalid_expression, _}`, and the request
+cannot choose which entry moves (`mops_SUITE` covers each case).
+
+With `with([Keys])`, `rename/2` builds a map of only the keys that a request
+supplied, under the names that a procedure reads. For example,
+`{{request.query_params |> with([_limit]) |> rename(_limit, limit)}}` is `#{}`
+for a request without `_limit`.
 
 An argument in single quotes is a literal: `get('first name')` reads the key
 `first name`. Spaces and tabs outside a literal are ignored, and spaces and
@@ -664,6 +676,22 @@ apply_custom_op(<<"put(", Rest/binary>> = Op, Map, Ctxt) when is_map(Map) ->
         _ ->
             error({invalid_expression, Op})
     end;
+apply_custom_op(<<"rename(", _/binary>> = Op, {'$mops_proxy', F} = Val, _) when
+    is_function(F, 1)
+->
+    {'$mops_proxy', fun(X) -> apply_custom_op(Op, maybe_eval(Val, X), X) end};
+apply_custom_op(<<"rename(", Rest/binary>> = Op, Map, _) when is_map(Map) ->
+    %% This clause does not evaluate its arguments. So the request cannot
+    %% choose which entry moves.
+    case [literal_key(K, Op) || K <- get_arguments(Rest, Op, <<")">>)] of
+        [Old, New] ->
+            case maps:take(Old, Map) of
+                {Value, Rest1} -> Rest1#{New => Value};
+                error -> Map
+            end;
+        Args when is_list(Args) ->
+            error({invalid_expression, Op})
+    end;
 apply_custom_op(<<"merge(", Rest/binary>> = Op, Expr1, Ctxt) ->
     EmptyMap = <<"$map">>,
     Args =
@@ -772,6 +800,20 @@ maybe_eval(Term, Ctxt) when is_binary(Term) ->
     end;
 maybe_eval(Term, _Ctxt) ->
     Term.
+
+%% @private
+%% Returns the key that an argument names. The argument is a quoted literal,
+%% or a bare word that holds no expression.
+literal_key(Arg, Op) ->
+    case unquote(Arg) of
+        {true, Key} ->
+            Key;
+        {false, Word} ->
+            case binary:match(Word, ?START) of
+                nomatch -> Word;
+                {_, _} -> error({invalid_expression, Op})
+            end
+    end.
 
 %% @private
 unquote(<<$', Rest/binary>>) ->

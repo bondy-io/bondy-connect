@@ -39,6 +39,80 @@ minimal_http_listener_resolves_test() ->
     ?assertEqual(true, maps:get(enabled, L)),
     ?assertEqual(normal, maps:get(start_phase, L)).
 
+%% `auth_fence`: without a value, a listener that serves the Admin API exempts
+%% the master realm only and any other listener is fenced. The operator's value
+%% applies to the whole listener, in both directions.
+auth_fence_defaults_by_service_and_follows_the_operator_test() ->
+    Http = fun(Services, Extra) ->
+        maps:merge(
+            #{
+                transport => tcp,
+                protocol => http,
+                port => 0,
+                services => Services
+            },
+            Extra
+        )
+    end,
+    Inventory = [
+        {adm, Http([admin_api, wamp_ws], #{})},
+        {pub, Http([wamp_ws], #{})},
+        {raw, #{transport => tcp, protocol => wamp_rawsocket, port => 0}},
+        {adm_on, Http([admin_api], #{auth_fence => true})},
+        {pub_off, Http([wamp_ws], #{auth_fence => false})}
+    ],
+    {ok, Ls} = bondy_listener_config:resolve(Inventory, empty_get()),
+    ?assertEqual(
+        [
+            {adm, master_realm},
+            {pub, on},
+            {raw, on},
+            {adm_on, on},
+            {pub_off, off}
+        ],
+        [{N, F} || #{name := N, auth_fence := F} <- Ls]
+    ),
+    ?assertMatch(
+        {error, {invalid_listener, bad, {invalid_auth_fence, 'maybe'}}},
+        bondy_listener_config:resolve(
+            [{bad, Http([wamp_ws], #{auth_fence => 'maybe'})}], empty_get()
+        )
+    ).
+
+%% `auth_timeout`: kept as the operator set it, a positive number of
+%% milliseconds or `infinity`, and absent when the operator set none, so the
+%% connection's own default applies. Zero, a negative number and any other term
+%% are refused.
+auth_timeout_follows_the_operator_test() ->
+    Raw = fun(Extra) ->
+        maps:merge(
+            #{transport => tcp, protocol => wamp_rawsocket, port => 0}, Extra
+        )
+    end,
+    {ok, Ls} = bondy_listener_config:resolve(
+        [
+            {unset, Raw(#{})},
+            {ms, Raw(#{auth_timeout => 1000})},
+            {never, Raw(#{auth_timeout => infinity})}
+        ],
+        empty_get()
+    ),
+    ?assertEqual(
+        [{unset, error}, {ms, {ok, 1000}}, {never, {ok, infinity}}],
+        [{N, maps:find(auth_timeout, L)} || #{name := N} = L <- Ls]
+    ),
+    lists:foreach(
+        fun(Bad) ->
+            ?assertMatch(
+                {error, {invalid_listener, bad, {invalid_auth_timeout, Bad}}},
+                bondy_listener_config:resolve(
+                    [{bad, Raw(#{auth_timeout => Bad})}], empty_get()
+                )
+            )
+        end,
+        [0, -1, 1.5, ~"1000", undefined]
+    ).
+
 missing_transport_is_rejected_test() ->
     Inventory = [
         {pub, #{protocol => http, port => 18080, services => [wamp_ws]}}

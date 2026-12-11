@@ -24,12 +24,15 @@ The packages are **layered**, and their dependencies run one way:
 own leaf dependencies: leveled under `bondy_db`, and `bondy_cluster` and
 Partisan under `bondy_oplog`. `scripts/check_layering.escript` checks the
 static call graph of `bondy_db`, `bondy_oplog` and `bondy_mst` and fails on
-any call from a lower layer to a higher one. The higher layer wires itself
+any call from a lower layer to a higher one. It also fails on a call to a
+Partisan service module from any module other than `bondy_cluster`. The higher layer wires itself
 into the lower one by dependency injection: `bondy_db` passes its leveled
 projection adapter as an option, so `bondy_oplog` calls it with no static
-edge. A layer configures the one below through that layer's public API:
-`bondy_db:open/2` passes per-instance options to
-`bondy_oplog:start_instance/2`, and those options select the `bondy_mst`
+edge. A layer configures the one below through that layer's public API.
+The first table opened on a shard starts that shard's instance:
+`bondy_db:open_table/3` passes per-instance options, merged with the
+database defaults given to `bondy_db:open/2`, to
+`bondy_oplog:start_instance/2`. Those options select the `bondy_mst`
 store backend. One environment key crosses a layer: at start, `bondy_db` sets
 `bondy_oplog`'s `latency_probe` to `{bondy_db, probe_write}`.
 
@@ -72,7 +75,7 @@ flowchart TB
     O["OVERLAY · ETS<br/>events between WAL append and MST install"]
     P["PROJECTION · leveled (durable) or ETS (ephemeral)<br/>materialised cells: HLC + CRDT state"]
     SNAP["COMPACTION CHECKPOINT · file (durable) or ETS<br/>CRDT state at the compaction watermark"]
-    MST["MST PAGE STORE · packs + .idx (durable) or ETS<br/>content-addressed pages, replication substrate"]
+    MST["MST PAGE STORE · packs + .idx (durable) or ETS / map<br/>content-addressed pages, replication substrate"]
     WAL["WAL · append-only segments (or in-memory, fused only)<br/>events in append order"]
 
     O ~~~ P ~~~ SNAP ~~~ MST ~~~ WAL
@@ -83,7 +86,7 @@ peer holds into the checkpoint and truncates them from the MST. Once the
 checkpoint is durable, the instance advances the WAL's snapshot watermark,
 and the WAL deletes the segments below it
 (`bondy_oplog_compaction_durable_test:compaction_advances_wal_watermark_and_sweeps`).
-[Chapter 06](06_compaction_and_bootstrap.md) covers the cycle.
+[Causal stability, compaction and bootstrap](06_compaction_and_bootstrap.md) covers the cycle.
 
 ## Following a write end-to-end
 
@@ -105,7 +108,7 @@ sequenceDiagram
     C->>OV: stage event (with barrier alias)
     C->>WAL: append(frame)
     WAL-->>C: ok
-    APP->>WAL: drain batch
+    APP->>WAL: bondy_log_reader:next (drain batch)
     APP->>PROJ: write cell frames
     APP->>INST: install_local_batch (cast)
     INST->>MST: put pages
@@ -133,12 +136,12 @@ Notes on what the diagram leaves out:
   a separate question, answered by the per-instance **applied frontier**,
   because compaction empties the MST and an empty MST's root says nothing
   about its contents
-  (see [chapter 06](06_compaction_and_bootstrap.md#the-applied-frontier-the-convergence-oracle)).
+  (see [Causal stability, compaction and bootstrap](06_compaction_and_bootstrap.md#the-applied-frontier-the-convergence-oracle)).
 - **An ephemeral table can be fused.** The applier collapses into the
   instance, which runs drain, verify, apply and install itself. A fused
   instance can also use the in-memory WAL (`wal_backend => mem`), so the
   write path does no disk I/O. Peers hold the data through anti-entropy.
-  See [chapter 01](01_bondy_oplog.md).
+  See [bondy_oplog: the write side](01_bondy_oplog.md).
 
 ## Following a read end-to-end
 
@@ -169,11 +172,11 @@ sequenceDiagram
 ```
 
 A read touches two storage tiers: the cache and the projection. The
-**CRDT module** of the table ([chapter 05](05_crdt_model.md)) decides what a
+**CRDT module** of the table ([The CRDT model](05_crdt_model.md)) decides what a
 cell's state means. `bondy_oplog_core` can also merge a per-shard read overlay
 of pending events into a read. `bondy_db` registers every shard with
 `overlay = disabled`, so Bondy reads never take that path.
-[Chapter 03](03_bondy_db.md#read-your-writes-and-the-write-barrier) explains
+[bondy_db: the read side](03_bondy_db.md#read-your-writes-and-the-write-barrier) explains
 why.
 
 ## How the packages talk to each other
@@ -196,6 +199,7 @@ flowchart TB
     end
     subgraph BONDY_LOG["bondy_log"]
         LWAL["bondy_log_wal"]
+        LREADER["bondy_log_reader"]
     end
     subgraph BONDY_MST["bondy_mst"]
         TREE["MST"]
@@ -210,10 +214,12 @@ flowchart TB
     CORE -->|"head / get"| LPROJ
     INST --> WALF
     WALF --> LWAL
-    APP -->|"drain"| WALF
+    APP -->|"next (drain)"| LREADER
+    APP -->|"await_durable · set_committed_segment"| WALF
     APP -->|"cell apply"| LPROJ
     APP -->|"invalidate"| CACHE
     APP -->|"install cast"| INST
+    INST -->|"replay_cell_events cast"| APP
     INST -->|"put pages"| TREE
     TREE --> STORES
     SYNC -->|"compare roots, pull pages"| INST
@@ -249,10 +255,10 @@ A handful of architectural commitments explain the chapters that follow:
    declare `tier_0` and order by the HLC alone. Types that detect concurrency
    (multi-value register, add-wins and remove-wins maps and sets, the flags)
    declare `tier_2` and carry a per-cell causal context. See
-   [chapter 05](05_crdt_model.md).
+   [The CRDT model](05_crdt_model.md).
 4. **One facade.** Applications write and read through `bondy_db`.
 5. **No consensus.** Convergence is by anti-entropy over the MST (carried
-   over Partisan in a Bondy deployment). A wall-clock **freshness fence**
+   over Partisan in a Bondy deployment). A time-bounded **freshness fence**
    serves namespaces that need bounded staleness, such as the security
    tables. A completed sync round that reaches a peer stamps the shards of
    the instance as in contact with its peers, so an idle security shard stays
@@ -261,30 +267,36 @@ A handful of architectural commitments explain the chapters that follow:
    compaction removes the event from the MST and folds it into the
    compaction checkpoint of the instance. New replicas bootstrap from a
    catalogue snapshot, not from the full history
-   ([chapter 06](06_compaction_and_bootstrap.md)).
+   ([Causal stability, compaction and bootstrap](06_compaction_and_bootstrap.md)).
 7. **Convergence is judged by the applied frontier, not the MST root.**
    Because the MST empties, root equality cannot answer "do two nodes hold
    the same data?". Two converged peers in different compaction states show
    different roots, and two fully compacted peers both show `undefined`. Each
    instance keeps an **applied frontier**, a per-origin version vector
    `#{Origin => max Seq}` of applied events, and peers compare frontiers
-   ([chapter 06](06_compaction_and_bootstrap.md#the-applied-frontier-the-convergence-oracle)).
+   ([Causal stability, compaction and bootstrap](06_compaction_and_bootstrap.md#the-applied-frontier-the-convergence-oracle)).
 8. **Changes are observable.** A table opened with `publish => true` publishes
    a node-local event for each applied write. A write that arrives from a
    *peer* through anti-entropy publishes a distinct *merge* event, which a
    node-local reactor uses to act on what another node did
-   ([chapter 03](03_bondy_db.md#change-notification)).
+   ([bondy_db: the read side](03_bondy_db.md#change-notification)).
 9. **A node's main job is routing, and storage work yields to it.**
-   Anti-entropy runs under a node-wide concurrency cap and a fixed page
-   budget per round. A per-shard throttle quiets converged shards, and an
-   opt-in load-reactive yield defers reconciliation while the node is busy.
-   Instances that back the freshness fence are exempt from the cap, the
-   throttle and the yield
-   ([chapter 06](06_compaction_and_bootstrap.md#keeping-anti-entropy-subordinate-to-routing)).
+   Live anti-entropy runs under a node-wide concurrency cap and a fixed
+   page budget per round. A per-shard throttle quiets converged shards,
+   and an opt-in load-reactive yield defers live syncs while the node is
+   busy. Instances that back the freshness fence are exempt from the cap,
+   the throttle and the yield. On a Bondy node every instance backs the
+   fence, so there the page budget per round is the regulator that
+   applies. Snapshot transfers have their own budgets, one for the
+   transfers a node requests and one for those it serves, and the yield
+   never defers them
+   ([Keeping anti-entropy subordinate to routing](06_compaction_and_bootstrap.md#keeping-anti-entropy-subordinate-to-routing)).
    The durable MST seals packs off the install path by default
-   (`pack_seal_mode`, default `async`; chapter 02 in the bondy_mst library
-   docs). A per-instance heap monitor reclaims transient garbage
-   ([chapter 01](01_bondy_oplog.md#the-instance-heap-monitor)).
+   (`db.oplog.pack.seal_mode`, default `async`), and it reclaims unlinked
+   pages both on a timer and when a shard's tree has grown
+   ([The oplog truncates itself](01_bondy_oplog.md#the-oplog-truncates-itself)).
+   A per-instance heap monitor reclaims transient garbage
+   ([The instance heap monitor](01_bondy_oplog.md#the-instance-heap-monitor)).
 
 ## Where next?
 
@@ -292,9 +304,10 @@ Read the chapters in order. The write side teaches what an event is. The MST
 chapter teaches how peers find their disagreements. Then come the read side
 and the applier that connects them.
 
-If you have time for one more chapter only, read 02 — bondy_mst (in the
-bondy_mst library docs). The MST is the idea the rest of the stack is built
-around.
+If you have time for one more chapter only, read *bondy_mst: the Merkle
+Search Tree* (`apps/bondy_mst/doc_extras/architecture/02_bondy_mst.md`,
+published with the `bondy_mst` documentation). The MST is the idea the rest
+of the stack is built around.
 
 ## Pointers
 

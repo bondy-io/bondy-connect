@@ -42,8 +42,9 @@ assigns, blind. ✅ = consistent. ⚠️ = flagged for action.
 | 10 | authz | Per-session RBAC context stale; revocation not honoured on live sessions | real | fixed | `VALID` (P-REVOCATION-INVALIDATION) — **re-routed**; the disclaimer was over-broad, see *Revision 5* | ✅ |
 | 11 | gateway | `basic`/`oidc` endpoints fall through to anonymous | real | fixed | `VALID` (P-GATEWAY-FAIL-CLOSED) | ✅ |
 | 12 | gateway | Source IP derived from spoofable forwarding headers | real | fixed | `VALID` (P-PROXY-TRUST-BOUNDED) | ✅ |
-| 13 | cluster | Peer plane unauthenticated and unencrypted by default | real | ruled acceptable | `OUT-OF-MODEL: adversary-not-in-scope (closed)` (§1.10 + D-PEER-PLANE) | ✅ |
-| 14 | cluster | Replicated security cells merged without origin authentication | real | open, gated by #13 | `OUT-OF-MODEL: adversary-not-in-scope (closed)` (same) | ✅ |
+| 13a | cluster | Peer plane unauthenticated by default | real | ruled acceptable 2026-08, then **fixed in 1.2.2** after an external report | `VALID` (P-PEER-PLANE-GATE) — was `OUT-OF-MODEL: adversary-not-in-scope (closed)` | ⚠️ re-routed 2026-11 |
+| 13b | cluster | Peer plane unencrypted without TLS | real | ruled acceptable on a private network (2026-11) | `OUT-OF-MODEL: adversary-not-in-scope (closed)` (§1.10 on-path row without TLS + D-PEER-PLANE) | ✅ |
+| 14 | cluster | Replicated security cells merged without origin authentication | real | open; needs an admitted peer since 1.2.2 | `BY-DESIGN: property-disclaimed (closed)` (D-BYZANTINE-TOLERANCE) — was `OUT-OF-MODEL: adversary-not-in-scope (closed)` | ✅ re-routed 2026-11 |
 | 15 | secrets | PBKDF2 default 10k iterations, capped at 65,536 | real | fixed | `VALID` (P-PASSWORD-KDF) | ✅ |
 | 16 | secrets | Realm private signing keys stored unencrypted at rest | real | fixed (opt-in) | `VALID` (P-KEYRING-FAIL-CLOSED) — see *Revision 1* | ✅ |
 | 17 | availability | No rate limiting on the router inbound path | real | fixed | `VALID` (P-AUTH-RATE-LIMITED) — see *Revision 2* | ✅ |
@@ -58,6 +59,8 @@ assigns, blind. ✅ = consistent. ⚠️ = flagged for action.
 | 26 | admin | Admin unix socket world-writable | synth | — | `VALID` (P-ADMIN-SOCKET-PERMS) — the socket is `0600` and the listener refuses to start otherwise | ✅ |
 | 27 | availability | Pub/sub fan-out amplification from one publish | synth | — | `BY-DESIGN: property-disclaimed` **(closed)** — D-DOS-BEYOND-LIMITS keeps fan-out after the Q12 narrowing | ✅ |
 | 28 | authn-leak | Scanner: `rand:uniform/1` generating a session identifier | synth | — | `KNOWN-NON-FINDING (closed)` (KNF-SESSION-ID) | ✅ |
+| 29 | cluster | A host with no credentials reaches the peer port and runs code on the node | real (external report, 2026-11) | fixed in 1.2.2 | `VALID` (P-PEER-PLANE-GATE) | ✅ |
+| 30 | cluster | The Docker images set the Erlang cookie to a fixed value on a port that listens on every interface | real (external report, 2026-11) | fixed in 1.2.2 | `VALID` (P-NO-FIXED-COOKIE) | ✅ |
 
 ## Disposition histogram
 
@@ -65,15 +68,36 @@ Two runs are shown: the original phase-3.6 pass, and a re-route after the
 2026-08 maintainer rulings and code-verification pass answered 30 of the 31
 open questions.
 
-| Disposition | Original | After rulings |
-| --- | --- | --- |
-| `VALID` | 13 | **18** |
-| `VALID-HARDENING` | 0 | **1** |
-| `escalated` (route correct, licensing claim unratified) | 8 | **0** |
-| `BY-DESIGN: property-disclaimed` **(closed)** | 0 | **5** |
-| `OUT-OF-MODEL: adversary-not-in-scope` **(closed)** | 2 | 2 |
-| `KNOWN-NON-FINDING` **(closed)** | 2 | 2 |
-| `MODEL-GAP` | 2 | **0** |
+| Disposition | Original | After rulings | After the 1.2.2 revision |
+| --- | --- | --- | --- |
+| `VALID` | 13 | **18** | **21** |
+| `VALID-HARDENING` | 0 | **1** | 1 |
+| `escalated` (route correct, licensing claim unratified) | 8 | **0** | 0 |
+| `BY-DESIGN: property-disclaimed` **(closed)** | 0 | **5** | **6** |
+| `OUT-OF-MODEL: adversary-not-in-scope` **(closed)** | 2 | 2 | **1** |
+| `KNOWN-NON-FINDING` **(closed)** | 2 | 2 | 2 |
+| `MODEL-GAP` | 2 | **0** | 0 |
+| Items | 28 | 28 | **31** |
+
+### The 1.2.2 revision (2026-11-23)
+
+- **Item 13 was closed by the accepted model and the project then fixed it.**
+  The 2026-08 ruling made an unauthenticated peer plane a supported posture on
+  a private network, so the model closed item 13 as
+  `OUT-OF-MODEL: adversary-not-in-scope`. In 2026-11 an external report showed
+  that anyone who reaches the peer port can run code on the node, and 1.2.2
+  made peer authentication mandatory for a reachable listener. That is the one
+  blocking outcome this backtest exists to catch, and the 2026-08 run did not
+  catch it: the historical outcome at the time was "ruled acceptable", so the
+  close agreed with history.
+- **What changed.** Item 13 is split. 13a (no authentication) now routes
+  `VALID` against P-PEER-PLANE-GATE. 13b (no encryption without TLS) still
+  closes on the adversary row, under the 2026-11 ruling. Item 14 needs an
+  admitted peer since 1.2.2 and closes on D-BYZANTINE-TOLERANCE. Items 29 and
+  30 are the two findings of the external report; both route `VALID`.
+- **Figures after the revision.** 31 items; 20 carry a real historical
+  outcome. 9 of 31 close outright (29%). Historically-fixed items routing to a
+  closing disposition: **0** — all 16 route `VALID`.
 
 - **Share that closes outright**: 9 of 28 = **32%**, up from 14%. That rise is the point of the exercise: before the rulings the model knew the right route but lacked the authority to use it, so it escalated instead.
 - **Escalations went to zero.** Every disposition is now licensed by a **documented** or **maintainer** claim.

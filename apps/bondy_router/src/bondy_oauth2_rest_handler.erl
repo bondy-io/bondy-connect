@@ -327,7 +327,10 @@ do_is_authorized(Req0, St0) ->
         RealmUri = St0#state.realm_uri,
         SessionId = bondy_session_id:new(),
 
-        case bondy_auth:init(SessionId, RealmUri, ClientId, all, SourceIP) of
+        Opts = #{listener => maps:get(ref, Req0)},
+        case
+            bondy_auth:init(SessionId, RealmUri, ClientId, all, SourceIP, Opts)
+        of
             {ok, AuthCtxt} ->
                 St1 = St0#state{
                     client_id = ClientId,
@@ -445,7 +448,10 @@ token_flow(#{?GRANT_TYPE := <<"password">>} = Map, Req0, St0) ->
     SourceIP = St0#state.source_ip,
 
     try
-        case bondy_auth:init(SessionId, RealmUri, Username, all, SourceIP) of
+        Opts = #{listener => maps:get(ref, Req0)},
+        case
+            bondy_auth:init(SessionId, RealmUri, Username, all, SourceIP, Opts)
+        of
             {ok, Ctxt} ->
                 St1 = St0#state{
                     device_id = DeviceId,

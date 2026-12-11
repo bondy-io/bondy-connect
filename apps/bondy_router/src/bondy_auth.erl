@@ -43,6 +43,7 @@ system and the user's password capabilities.
     role := optional(binary()),
     roles := optional([binary()]),
     host := optional(binary()),
+    listener => atom() | binary() | undefined,
     provider => optional(binary()),
     method => binary(),
     callback_mod => module(),
@@ -62,7 +63,13 @@ system and the user's password capabilities.
     any => requirements(),
     all => requirements()
 }.
--type opts() :: #{host => binary()}.
+%% `listener` is the name of the listener the authentication arrived on. It
+%% selects that listener's `auth_fence` setting (`security_fence/2`).
+-type opts() :: #{
+    host => binary(),
+    listener => atom() | binary() | undefined,
+    claims => map()
+}.
 
 -export_type([context/0]).
 -export_type([requirements/0]).
@@ -79,7 +86,13 @@ system and the user's password capabilities.
 -export([available_methods/1]).
 -export([available_methods/2]).
 -export([challenge/3]).
--export([decoy/5]).
+-export([decoy/7]).
+-export([fence_freshness/0]).
+-export([fence_on_isolation/0]).
+-export([fenced_listeners_refuse/0]).
+-export([listener_fence/1]).
+-export([set_listener_fence/2]).
+-export([set_fence_on_isolation/1]).
 -export([fence_freshness/1]).
 -export([host/1]).
 -export([init/5]).
@@ -94,6 +107,7 @@ system and the user's password capabilities.
 -export([role/1]).
 -export([roles/1]).
 -export([security_fence/0]).
+-export([security_fence/2]).
 -export([session_id/1]).
 -export([source_ip/1]).
 -export([sso_realm_uri/1]).
@@ -234,16 +248,25 @@ reason that depends on the user, so the reply does not reveal whether `Authid`
 exists. The salt and keys are derived from the realm's private keys and the
 casefolded `Authid`, so every node of the cluster sends the same salt for the
 same authid, as it does for a stored user (`bondy_wamp_protocol_SUITE`).
+
+The decoy user holds every role in `Roles`, the roles the HELLO requested, so
+its role is the one a user holding them gets. The WAMP-CRA challenge string
+names that role.
+
+`Opts` carries the `listener`, so the decoy meets the same fence as a stored
+user on that listener (`security_fence/2`).
 """.
 -spec decoy(
     SessionId :: bondy_session_id:t(),
     Realm :: bondy_realm:t(),
     Authid :: binary(),
+    Roles :: binary() | [binary()] | undefined,
     Method :: binary(),
-    SourceIP :: inet:ip_address()
+    SourceIP :: inet:ip_address(),
+    Opts :: opts()
 ) -> context().
 
-decoy(SessionId, Realm, Authid0, Method, SourceIP) when
+decoy(SessionId, Realm, Authid0, Roles0, Method, SourceIP, Opts) when
     Method == ?WAMP_SCRAM_AUTH; Method == ?WAMP_CRA_AUTH
 ->
     Authid = casefold(Authid0),
@@ -254,7 +277,10 @@ decoy(SessionId, Realm, Authid0, Method, SourceIP) when
     Password =
         case Method of
             ?WAMP_SCRAM_AUTH ->
-                #{params := Params} = bondy_password:default_opts(scram),
+                %% The same params as a stored record
+                %% (`bondy_password_scram:new/3`).
+                #{params := Params0} = bondy_password:default_opts(scram),
+                Params = bondy_password_scram:validate_params(Params0),
                 bondy_password:from_data(scram, Params, #{
                     salt => decoy_bytes(
                         Secret, ~"salt", bondy_password_scram:salt_length()
@@ -263,21 +289,32 @@ decoy(SessionId, Realm, Authid0, Method, SourceIP) when
                     server_key => decoy_bytes(Secret, ~"server_key", 32)
                 });
             ?WAMP_CRA_AUTH ->
-                #{params := Params} = bondy_password:default_opts(cra),
+                %% The same params and base64 encoding as a stored record
+                %% (`bondy_password_cra:new/3`), which is what
+                %% `bondy_auth_wamp_cra:challenge/3` reads.
+                #{params := Params0} = bondy_password:default_opts(cra),
+                Params = bondy_password_cra:validate_params(Params0),
                 bondy_password:from_data(cra, Params, #{
-                    salt => decoy_bytes(
-                        Secret, ~"salt", bondy_password_cra:salt_length()
+                    salt => base64:encode(
+                        decoy_bytes(
+                            Secret, ~"salt", bondy_password_cra:salt_length()
+                        )
                     ),
-                    salted_password => decoy_bytes(
-                        Secret,
-                        ~"salted_password",
-                        bondy_password_cra:hash_length()
+                    salted_password => base64:encode(
+                        decoy_bytes(
+                            Secret,
+                            ~"salted_password",
+                            bondy_password_cra:hash_length()
+                        )
                     )
                 })
         end,
-    User = maps:put(
-        password, Password, bondy_rbac_user:new(#{username => Authid})
-    ),
+    User0 = bondy_rbac_user:new(#{username => Authid}),
+    User = User0#{
+        password => Password,
+        groups => [R || R <- lists:flatten([Roles0]), is_binary(R)]
+    },
+    {Role, Roles} = valid_roles(Roles0, User),
     #{
         provider => ?BONDY_AUTH_PROVIDER,
         session_id => SessionId,
@@ -285,10 +322,11 @@ decoy(SessionId, Realm, Authid0, Method, SourceIP) when
         sso_realm_uri => bondy_realm:sso_realm_uri(Realm),
         user_id => Authid,
         user => User,
-        role => undefined,
-        roles => [],
+        role => Role,
+        roles => Roles,
         source_ip => SourceIP,
         host => undefined,
+        listener => maps:get(listener, Opts, undefined),
         admitted_methods => [Method],
         available_methods => [Method],
         decoy => true
@@ -330,16 +368,32 @@ available_methods(#{available_methods := Value}) ->
     Value.
 
 -doc """
-Returns the sublist of `List` containing only the available authentication
-methods that can be used with user `User` in realm `Realm` when connecting from
-the current IP Address.
+Returns the sublist of `List` that holds only the authentication methods
+available to the user of `Ctxt` from the current IP address.
+
+The sublist keeps the order of `List`, and holds each method once. `List` is
+`HELLO.Details.authmethods`, and the router challenges the head of the
+sublist. So the router tries the methods in the order that the client
+announced them, as the "skip forward" rule of the WAMP authentication
+methods assumes.
 """.
 -spec available_methods(List :: [binary()], Ctxt :: context()) -> [binary()].
 
-available_methods(List, #{available_methods := Available}) ->
-    sets:to_list(
-        sets:intersection(sets:from_list(List), sets:from_list(Available))
-    ).
+available_methods(List, #{available_methods := Available}) when is_list(List) ->
+    Sublist = lists:foldl(
+        fun(Method, Acc) ->
+            case
+                lists:member(Method, Available) andalso
+                    not lists:member(Method, Acc)
+            of
+                true -> [Method | Acc];
+                false -> Acc
+            end
+        end,
+        [],
+        List
+    ),
+    lists:reverse(Sublist).
 
 -doc """
 Returns `true` when the realm admits `Method` for the context's user from its
@@ -513,8 +567,14 @@ authenticate(Method, Signature, DataIn, #{method := Method} = Ctxt0) ->
         } = Ctxt0,
 
         %% The AE auth fence applies to every method: a node whose security
-        %% view is stale or isolated refuses all new authentication.
-        case security_fence() of
+        %% view is stale or isolated refuses all new authentication, except on
+        %% a listener that has the fence off.
+        case
+            security_fence(
+                maps:get(listener, Ctxt0, undefined),
+                maps:get(realm_uri, Ctxt0)
+            )
+        of
             ok ->
                 case
                     CBMod:authenticate(Signature, DataIn, Ctxt0, CBModState0)
@@ -559,19 +619,212 @@ method: such a node must not authenticate against a view that may predate a
 credential or permission change made elsewhere.
 
 Admits everything unless anti-entropy is enabled (`db.oplog.aae`): with it off,
-local writes are synchronous and there is no cross-node staleness window. The
-per-shard freshness signal is produced by anti-entropy
-(`bondy_oplog_sync_session`), under the `db.oplog.aae.fence.on_isolation`
-policy; the fence only reads it.
+local writes are synchronous and there is no cross-node staleness window. It
+also admits on a node with clustering disabled (`bondy_cluster:enabled/0`),
+which has no peer for its view to lag behind.
+
+On a clustered node the freshness signal records completed anti-entropy rounds
+with a peer and nothing else (`bondy_oplog_sync_session`). The fence applies
+the `db.oplog.aae.fence.on_isolation` policy to it here:
+
+- `refuse` admits while the view is fresh;
+- `proceed` admits while the view is fresh, and also while this node is
+  connected to no peer;
+- `quorum` admits while the view is fresh and this node is connected to a
+  strict majority of the expected membership, itself included.
+
+It refuses under every policy while the catalogue has not provisioned the
+security tables. `proofs/quint/specs/AuthFence.qnt` models `refuse` and
+`proceed`; `quorum` is not modelled.
 """.
 -spec security_fence() -> ok | {error, temporarily_unavailable}.
 
 security_fence() ->
-    case fence_freshness(auth_max_lag()) of
-        disabled -> ok;
-        ok -> ok;
-        {stale, _NSs} -> {error, temporarily_unavailable}
+    case fence_freshness() of
+        disabled ->
+            ok;
+        {stale, []} ->
+            {error, temporarily_unavailable};
+        Freshness ->
+            case bondy_cluster:enabled() of
+                false ->
+                    ok;
+                true ->
+                    Connected = partisan:nodes(),
+                    Admits =
+                        case {fence_on_isolation(), Freshness} of
+                            {refuse, ok} ->
+                                true;
+                            {refuse, {stale, [_ | _]}} ->
+                                false;
+                            {proceed, ok} ->
+                                true;
+                            {proceed, {stale, [_ | _]}} ->
+                                Connected =:= [];
+                            {quorum, ok} ->
+                                %% A strict majority of the expected
+                                %% membership, this node included, counting
+                                %% only members among the connected nodes. A
+                                %% membership this node cannot read is not a
+                                %% majority.
+                                case
+                                    bondy_oplog_instance:reclamation_members()
+                                of
+                                    {ok, Others} ->
+                                        Reached = [
+                                            N
+                                         || N <- Others,
+                                            lists:member(N, Connected)
+                                        ],
+                                        (length(Reached) + 1) * 2 >
+                                            length(Others) + 1;
+                                    {error, _} ->
+                                        false
+                                end;
+                            {quorum, {stale, [_ | _]}} ->
+                                false
+                        end,
+                    case Admits of
+                        true -> ok;
+                        false -> {error, temporarily_unavailable}
+                    end
+            end
     end.
+
+-doc """
+The fence as it applies to an authentication into realm `RealmUri` that
+arrived on `Listener`.
+
+The listener's setting (`listener_fence/1`) is a gate in front of the node's
+policy:
+
+- `off`: admits, and the policy is not consulted;
+- `master_realm`: admits an authentication into the master realm, and
+  answers as `security_fence/0` for any other realm;
+- `on`: answers as `security_fence/0`.
+
+`undefined`, a binary, and a name that is not a listener of this node answer
+as `security_fence/0`, so a caller that names no listener is fenced.
+""".
+-spec security_fence(
+    Listener :: atom() | binary() | undefined, RealmUri :: uri()
+) -> ok | {error, temporarily_unavailable}.
+
+security_fence(undefined, _RealmUri) ->
+    security_fence();
+security_fence(Listener, _RealmUri) when is_binary(Listener) ->
+    security_fence();
+security_fence(Listener, RealmUri) when is_atom(Listener) ->
+    case listener_fence(Listener) of
+        {ok, off} ->
+            ok;
+        {ok, master_realm} when RealmUri =:= ?MASTER_REALM_URI ->
+            ok;
+        {ok, Mode} when Mode =:= on; Mode =:= master_realm ->
+            security_fence();
+        {error, not_found} ->
+            security_fence()
+    end.
+
+-doc """
+Whether the fence refuses now on some enabled listener that it applies to.
+`false` on a node whose every enabled listener has the fence off.
+""".
+-spec fenced_listeners_refuse() -> boolean().
+
+fenced_listeners_refuse() ->
+    Fenced = lists:any(
+        fun(Name) -> listener_fence(Name) =/= {ok, off} end,
+        [
+            N
+         || #{name := N, enabled := true} <-
+                bondy_listener_manager:listeners()
+        ]
+    ),
+    Fenced andalso security_fence() =/= ok.
+
+-doc """
+How the fence applies on listener `Name`: a value set at runtime with
+`set_listener_fence/2`, or else the listener's configured one
+(`bondy_listener_config`).
+""".
+-spec listener_fence(Name :: atom()) ->
+    {ok, on | off | master_realm} | {error, not_found}.
+
+listener_fence(Name) when is_atom(Name) ->
+    case bondy_listener_manager:listener(Name) of
+        {ok, #{auth_fence := Configured}} ->
+            {ok, maps:get(Name, listener_fence_overrides(), Configured)};
+        {error, not_found} ->
+            {error, not_found}
+    end.
+
+-doc """
+Turns the fence `on` or `off` on listener `Name` of this node. `default`
+returns the listener to its configured setting. The next authentication on the
+listener reads the change.
+
+The change is local to this node and is not written to `bondy.conf`, so a
+restart returns the listener to its configured setting.
+""".
+-spec set_listener_fence(Name :: atom(), on | off | default) ->
+    ok | {error, not_found}.
+
+set_listener_fence(Name, Mode) when
+    is_atom(Name), (Mode =:= on orelse Mode =:= off orelse Mode =:= default)
+->
+    case bondy_listener_manager:listener(Name) of
+        {ok, _} ->
+            %% One key holds every listener's value, so the read and the write
+            %% run under a node-local lock: two concurrent calls for different
+            %% listeners both take effect.
+            global:trans(
+                {{?MODULE, auth_fence_listeners}, self()},
+                fun() ->
+                    All = listener_fence_overrides(),
+                    application:set_env(
+                        bondy_router,
+                        auth_fence_listeners,
+                        case Mode of
+                            default -> maps:remove(Name, All);
+                            on -> All#{Name => on};
+                            off -> All#{Name => off}
+                        end
+                    )
+                end,
+                [node()]
+            );
+        {error, not_found} ->
+            {error, not_found}
+    end.
+
+-doc """
+The isolation policy the fence applies on this node
+(`db.oplog.aae.fence.on_isolation`).
+""".
+-spec fence_on_isolation() -> refuse | proceed | quorum.
+
+fence_on_isolation() ->
+    application:get_env(bondy_router, auth_fence_on_isolation, refuse).
+
+-doc """
+Sets the isolation policy on this node. The next authentication reads it.
+
+The change is local to this node and is not written to `bondy.conf`, so a
+restart returns the node to the configured value.
+""".
+-spec set_fence_on_isolation(refuse | proceed | quorum) -> ok.
+
+set_fence_on_isolation(Policy) when
+    Policy =:= refuse; Policy =:= proceed; Policy =:= quorum
+->
+    application:set_env(bondy_router, auth_fence_on_isolation, Policy).
+
+-doc "As `fence_freshness/1`, at `db.oplog.aae.fence.max_lag`.".
+-spec fence_freshness() -> disabled | ok | {stale, [atom()]}.
+
+fence_freshness() ->
+    fence_freshness(auth_max_lag()).
 
 -doc """
 Evaluates the authentication freshness fence against `MaxLag` milliseconds.
@@ -621,6 +874,11 @@ fence_tables() ->
 %% @private
 auth_max_lag() ->
     application:get_env(bondy_router, auth_max_lag, ?AUTH_MAX_LAG).
+
+%% @private
+%% The values `set_listener_fence/2` holds, by listener name.
+listener_fence_overrides() ->
+    application:get_env(bondy_router, auth_fence_listeners, #{}).
 
 %% @private
 aae_enabled() ->
@@ -901,7 +1159,8 @@ init_from_claims(
         role => Role,
         roles => ValidRoles,
         source_ip => SourceIP,
-        host => maps:get(host, Opts, undefined)
+        host => maps:get(host, Opts, undefined),
+        listener => maps:get(listener, Opts, undefined)
     },
     {Admitted, Available} = compute_methods(Realm, Ctxt),
     {ok, Ctxt#{admitted_methods => Admitted, available_methods => Available}}.
@@ -932,7 +1191,8 @@ init_from_user(
         role => Role,
         roles => Roles,
         source_ip => SourceIP,
-        host => maps:get(host, Opts, undefined)
+        host => maps:get(host, Opts, undefined),
+        listener => maps:get(listener, Opts, undefined)
     },
     {Admitted, Available} = compute_methods(Realm, Ctxt),
     {ok, Ctxt#{admitted_methods => Admitted, available_methods => Available}}.

@@ -349,12 +349,10 @@ jobs_queue_value(enqueued, Props) ->
 
 %% @private
 rate_limiter_rows() ->
-    [
-        {[{table, Tab}], Size}
-     || Tab <- [bondy_rate_limiter, bondy_regulator_rate_limit],
-        Size <- [ets:info(Tab, size)],
-        is_integer(Size)
-    ].
+    case ets:info(bondy_rate_limiter, size) of
+        N when is_integer(N) -> [{[{table, bondy_rate_limiter}], N}];
+        undefined -> []
+    end.
 
 %% @private
 oidc_inflight() ->

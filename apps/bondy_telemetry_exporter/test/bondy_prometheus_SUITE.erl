@@ -12,6 +12,7 @@ must all render on a real scrape without error.
 """.
 
 -include_lib("common_test/include/ct.hrl").
+-include_lib("stdlib/include/assert.hrl").
 
 -export([all/0]).
 -export([init_per_suite/1]).
@@ -29,6 +30,7 @@ must all render on a real scrape without error.
 all() ->
     [
         exposition_renders_all_family_groups,
+        rate_limiter_buckets_counts_the_limiter_table,
         router_events_feed_metrics,
         wamp_message_metrics_via_telemetry,
         net_session_metrics_via_telemetry,
@@ -105,6 +107,27 @@ exposition_renders_all_family_groups(_) ->
     Missing = [N || N <- Expected, binary:match(Output, N) == nomatch],
     Missing == [] orelse ct:fail({missing_metric_families, Missing}),
     ok.
+
+%% `bondy_rate_limiter_buckets` has one series, for the table that holds every
+%% keyed bucket. No other table holds buckets.
+rate_limiter_buckets_counts_the_limiter_table(_) ->
+    Output = prometheus_text_format:format(),
+    Labels = [
+        Labels
+     || L <- binary:split(Output, <<"\n">>, [global]),
+        {match, [Labels]} <- [
+            re:run(
+                L,
+                <<"^bondy_rate_limiter_buckets\\{(.*)\\} ">>,
+                [{capture, all_but_first, binary}]
+            )
+        ]
+    ],
+    ?assertMatch([_], Labels),
+    [One] = Labels,
+    ?assertNotEqual(
+        nomatch, binary:match(One, <<"table=\"bondy_rate_limiter\"">>)
+    ).
 
 router_events_feed_metrics(_) ->
     %% RPC latency and ping RTT ride telemetry into wait-free

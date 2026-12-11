@@ -7,6 +7,7 @@
 -include_lib("common_test/include/ct.hrl").
 -include_lib("stdlib/include/assert.hrl").
 
+-include_lib("bondy_wamp/include/bondy_wamp.hrl").
 -include("bondy_security.hrl").
 
 -define(U1, <<"user_1">>).
@@ -18,6 +19,7 @@
 all() ->
     [
         test_1,
+        a_refusal_names_its_cause_over_wamp,
         test_grants,
         group_topsort_error,
         group_topsort,
@@ -36,7 +38,7 @@ all() ->
         revoke_user_grants,
         revoke_group_grants,
         exact_match_grant,
-        prefix_match_grant_component_boundary,
+        a_prefix_grant_matches_as_wamp_does,
         wildcard_match_grant,
         mixed_match_strategies,
         user_specific_grants,
@@ -51,7 +53,25 @@ all() ->
         explicit_groups_deep_inheritance,
         externalize_grant_formats,
         group_deletion_cascades_grants,
-        grant_to_any_resource,
+        a_grant_on_any_is_refused,
+        an_add_needs_its_realm,
+        leftovers_can_be_removed_without_their_realm,
+        a_create_into_leftovers_is_refused,
+        a_refused_create_leaves_nothing,
+        oauth2_groups_are_built_in,
+        a_grant_on_a_built_in_group_applies,
+        a_prototype_grant_on_a_built_in_group_applies,
+        a_stored_oauth2_group_wins,
+        a_prototype_oauth2_group_wins,
+        a_refused_grant_names_its_reason,
+        a_listed_grant_revokes_that_grant,
+        a_grant_to_all_in_a_list_reaches_every_user,
+        a_listed_grant_of_all_or_anonymous_revokes_it,
+        deleting_a_group_writes_only_its_children,
+        a_parent_change_that_changes_nothing_writes_nothing,
+        a_refused_parent_change_answers_an_error,
+        the_empty_prefix_grant_covers_every_uri,
+        a_stored_grant_on_any_is_not_read,
         reverse_grants_on_resource,
         reverse_grants_drop_on_revoke,
         recreated_group_inherits_nothing,
@@ -825,8 +845,8 @@ exact_match_grant(_) ->
         bondy_rbac:authorize(<<"wamp.call">>, <<"com.my.other">>, C)
     ).
 
-prefix_match_grant_component_boundary(_) ->
-    Uri = <<"com.test.prefix_boundary">>,
+a_prefix_grant_matches_as_wamp_does(_) ->
+    Uri = <<"com.test.prefix_grant">>,
     _ = bondy_realm:create(#{
         uri => Uri,
         security_enabled => true,
@@ -839,31 +859,40 @@ prefix_match_grant_component_boundary(_) ->
                 uri => <<"com.app.order">>,
                 match => <<"prefix">>,
                 roles => [<<"pfx_g">>]
+            },
+            #{
+                permissions => [<<"wamp.call">>],
+                uri => <<"com.app.invoice.">>,
+                match => <<"prefix">>,
+                roles => [<<"pfx_g">>]
             }
         ]
     }),
 
     C = bondy_rbac:get_context(Uri, <<"pfx_u">>),
+    Call = fun(Procedure) ->
+        try
+            bondy_rbac:authorize(<<"wamp.call">>, Procedure, C)
+        catch
+            error:{not_authorized, _} -> not_authorized
+        end
+    end,
 
-    %% Exact URI + genuine sub-URIs are authorized.
-    ?assertEqual(
-        ok, bondy_rbac:authorize(<<"wamp.call">>, <<"com.app.order">>, C)
-    ),
-    ?assertEqual(
-        ok, bondy_rbac:authorize(<<"wamp.call">>, <<"com.app.order.create">>, C)
-    ),
+    %% The grant covers every URI that starts with its pattern, as a `prefix'
+    %% registration or subscription matches one (WAMP "Prefix Matching"). The
+    %% match does not stop at a URI component.
+    ?assertEqual(ok, Call(<<"com.app.order">>)),
+    ?assertEqual(ok, Call(<<"com.app.order.create">>)),
+    ?assertEqual(ok, Call(<<"com.app.orders.secret">>)),
+    ?assertEqual(ok, Call(<<"com.app.orders_admin.delete">>)),
+    ?assertEqual(not_authorized, Call(<<"com.app.orde">>)),
+    ?assertEqual(not_authorized, Call(<<"com.app.other">>)),
 
-    %% Sibling URIs sharing the byte prefix across a boundary must be DENIED.
-    ?assertError(
-        {not_authorized, _},
-        bondy_rbac:authorize(<<"wamp.call">>, <<"com.app.orders.secret">>, C)
-    ),
-    ?assertError(
-        {not_authorized, _},
-        bondy_rbac:authorize(
-            <<"wamp.call">>, <<"com.app.orders_admin.delete">>, C
-        )
-    ).
+    %% A pattern that ends with a dot covers the URIs below that component
+    %% only.
+    ?assertEqual(ok, Call(<<"com.app.invoice.create">>)),
+    ?assertEqual(not_authorized, Call(<<"com.app.invoices.create">>)),
+    ?assertEqual(not_authorized, Call(<<"com.app.invoice">>)).
 
 wildcard_match_grant(_) ->
     Uri = <<"com.test.wildcard_match">>,
@@ -1617,7 +1646,7 @@ externalize_grant_formats(_) ->
     ?assertMatch(
         #{
             <<"resource">> := #{
-                <<"uri">> := any,
+                <<"uri">> := <<>>,
                 <<"match">> := <<"prefix">>
             },
             <<"permissions">> := [<<"wamp.call">>]
@@ -1625,9 +1654,12 @@ externalize_grant_formats(_) ->
         Ext3
     ),
 
-    Ext4 = bondy_rbac:externalize_grant({any, [<<"wamp.call">>]}),
+    Ext4 = bondy_rbac:externalize_grant(
+        {{<<"group/all">>, {<<>>, <<"prefix">>}}, [<<"wamp.call">>]}
+    ),
     ?assertMatch(
         #{
+            <<"roles">> := [<<"group/all">>],
             <<"resource">> := #{
                 <<"uri">> := <<>>,
                 <<"match">> := <<"prefix">>
@@ -1666,60 +1698,6 @@ group_deletion_cascades_grants(_) ->
     ?assertError(
         {not_authorized, _},
         bondy_rbac:authorize(<<"wamp.call">>, <<"com.eph.x">>, C2)
-    ).
-
-grant_to_any_resource(_) ->
-    Uri = <<"com.test.any_resource">>,
-    _ = bondy_realm:create(#{
-        uri => Uri,
-        security_enabled => true,
-        authmethods => [?TRUST_AUTH],
-        groups => [#{name => <<"super">>}],
-        users => [#{username => <<"super_u">>, groups => [<<"super">>]}],
-        grants => [
-            #{
-                permissions => [<<"wamp.call">>],
-                resources => [#{uri => any}],
-                roles => [<<"super">>]
-            }
-        ]
-    }),
-
-    C = bondy_rbac:get_context(Uri, <<"super_u">>),
-
-    %% Grant on 'any' resource allows authorization when resource is the
-    %% atom 'any' (used internally by Bondy for blanket permission checks)
-    ?assertEqual(
-        ok,
-        bondy_rbac:authorize(<<"wamp.call">>, any, C)
-    ),
-
-    %% For matching arbitrary binary URIs, use empty-prefix grant instead
-    Uri2 = <<"com.test.any_resource2">>,
-    _ = bondy_realm:create(#{
-        uri => Uri2,
-        security_enabled => true,
-        authmethods => [?TRUST_AUTH],
-        groups => [#{name => <<"super2">>}],
-        users => [#{username => <<"super_u2">>, groups => [<<"super2">>]}],
-        grants => [
-            #{
-                permissions => [<<"wamp.call">>],
-                resources => [#{uri => <<"">>, match => <<"prefix">>}],
-                roles => [<<"super2">>]
-            }
-        ]
-    }),
-
-    C2 = bondy_rbac:get_context(Uri2, <<"super_u2">>),
-
-    ?assertEqual(
-        ok,
-        bondy_rbac:authorize(<<"wamp.call">>, <<"com.anything.here">>, C2)
-    ),
-    ?assertEqual(
-        ok,
-        bondy_rbac:authorize(<<"wamp.call">>, <<"totally.different">>, C2)
     ).
 
 %% =============================================================================
@@ -2038,3 +2016,1103 @@ claim_identities_are_subject_to_sources(_) ->
     after
         ok = bondy_rbac_source:remove(Uri, all, Cidr)
     end.
+
+%% An administration call that names a user, a group or a role that does not
+%% exist, gives a value of the wrong datatype or a wrong current password is
+%% answered with an error that names the cause. Each call goes through
+%% `bondy_wamp_api:handle_call/2`. Only two raises are converted, as
+%% `bondy_dealer:apply_static_callback/3` would: an `#error{}`, and the
+%% validation map `maps_utils:validate/2` raises. Any other raise fails the
+%% case.
+a_refusal_names_its_cause_over_wamp(Config) ->
+    RealmUri = ?config(realm_uri, Config),
+    User = ~"refusal_user",
+    Ghost = ~"refusal_ghost",
+    {ok, _} = bondy_rbac_user:add(
+        RealmUri,
+        bondy_rbac_user:new(#{username => User, password => ~"Password1!"})
+    ),
+    %% A group with the name of the user makes that name ambiguous in a grant.
+    {ok, _} = bondy_rbac_group:add(
+        RealmUri, bondy_rbac_group:new(#{name => User})
+    ),
+    Grant = fun(Roles) ->
+        [
+            RealmUri,
+            #{
+                ~"roles" => Roles,
+                ~"permissions" => [~"wamp.call"],
+                ~"resources" => [#{~"uri" => ~"", ~"match" => ~"prefix"}]
+            }
+        ]
+    end,
+    Cases = [
+        {~"wamp.error.no_such_principal", ~"bondy.source.add", [
+            RealmUri,
+            #{
+                ~"usernames" => [~"refusal_ghost"],
+                ~"cidr" => ~"0.0.0.0/0",
+                ~"authmethod" => ~"password"
+            }
+        ]},
+        {~"wamp.error.no_such_role", ~"bondy.user.add", [
+            RealmUri,
+            #{~"username" => ~"refusal_user_2", ~"groups" => [~"refusal_ghost"]}
+        ]},
+        {~"bondy.error.not_found", ~"bondy.group.update", [
+            RealmUri, ~"refusal_ghost", #{}
+        ]},
+        {~"wamp.error.no_such_role", ~"bondy.grant.create", [
+            RealmUri,
+            #{
+                ~"roles" => [~"refusal_ghost"],
+                ~"permissions" => [~"wamp.call"],
+                ~"resources" => [#{~"uri" => ~"", ~"match" => ~"prefix"}]
+            }
+        ]},
+        {~"bondy.error.invalid_value", ~"bondy.grant.create", Grant([User])},
+        {
+            ~"wamp.error.no_such_role",
+            ~"bondy.grant.create",
+            Grant([User, ~"refusal_ghost"])
+        },
+        {~"bondy.error.invalid_credentials", ~"bondy.user.change_password", [
+            RealmUri, User, ~"Password2!", ~"not the password"
+        ]},
+        {~"bondy.error.invalid_value", ~"bondy.user.add", [
+            RealmUri, #{~"username" => 1}
+        ]},
+        {~"wamp.error.no_such_role", ~"bondy.group.add", [
+            RealmUri, #{~"name" => ~"refusal_group_2", ~"groups" => [Ghost]}
+        ]},
+        {~"wamp.error.no_such_role", ~"bondy.group.update", [
+            RealmUri, User, #{~"groups" => [Ghost]}
+        ]},
+        {~"bondy.error.not_found", ~"bondy.group.delete", [RealmUri, Ghost]},
+        {~"bondy.error.not_found", ~"bondy.group.add_group", [
+            RealmUri, Ghost, User
+        ]},
+        {~"wamp.error.no_such_role", ~"bondy.group.add_group", [
+            RealmUri, User, Ghost
+        ]},
+        {~"wamp.error.no_such_role", ~"bondy.group.add_groups", [
+            RealmUri, User, [Ghost]
+        ]},
+        {~"bondy.error.not_found", ~"bondy.group.remove_group", [
+            RealmUri, Ghost, User
+        ]},
+        {~"bondy.error.not_found", ~"bondy.group.remove_groups", [
+            RealmUri, Ghost, [User]
+        ]},
+        {~"wamp.error.no_such_role", ~"bondy.user.update", [
+            RealmUri, User, #{~"groups" => [Ghost]}
+        ]},
+        {~"wamp.error.no_such_role", ~"bondy.user.add_group", [
+            RealmUri, User, Ghost
+        ]},
+        {~"wamp.error.no_such_principal", ~"bondy.user.add_group", [
+            RealmUri, Ghost, User
+        ]},
+        {~"wamp.error.no_such_role", ~"bondy.grant.revoke", Grant([Ghost])}
+    ],
+    Ctxt = bondy_context:local_context(RealmUri),
+    Got = [
+        begin
+            M = bondy_wamp_message:call(1, #{}, Proc, Args),
+            Reply =
+                try bondy_wamp_api:handle_call(M, Ctxt) of
+                    {reply, R} -> R
+                catch
+                    error:#error{} = E ->
+                        E;
+                    %% `maps_utils:validate/2` raises its refusal as a map
+                    %% (`bondy.user.add` with a username of the wrong type).
+                    error:Reason when
+                        is_map(Reason), Proc =:= ~"bondy.user.add"
+                    ->
+                        bondy_wamp_api_utils:maybe_error({error, Reason}, M)
+                end,
+            {Proc, error_uri(Reply)}
+        end
+     || {_, Proc, Args} <- Cases
+    ],
+    ?assertEqual([{Proc, Uri} || {Uri, Proc, _} <- Cases], Got).
+
+%% @private
+error_uri(#error{error_uri = Uri}) -> Uri;
+error_uri(#result{} = Result) -> Result.
+
+%% `any` is refused as a grant resource with every match, in both request
+%% formats, by create and revoke, and in a configuration file applied as boot
+%% applies it.
+a_grant_on_any_is_refused(Config) ->
+    Realm = ~"com.test.any_refused",
+    ok = add_ops_realm(Realm),
+    Base = #{~"roles" => [~"ops"], ~"permissions" => [~"wamp.call"]},
+    Resources = [
+        #{~"uri" => ~"any"}
+        | [
+            #{~"uri" => ~"any", ~"match" => M}
+         || M <- [~"exact", ~"prefix", ~"wildcard"]
+        ]
+    ],
+    Requests =
+        [Base#{~"resources" => [R]} || R <- Resources] ++
+            [maps:merge(Base, R) || R <- Resources],
+    Got = [
+        {Proc, Req, refusal(wamp_call(Proc, [Realm, Req]))}
+     || Proc <- [~"bondy.grant.create", ~"bondy.grant.revoke"],
+        Req <- Requests
+    ],
+    ?assertEqual(
+        [
+            {Proc, Req, {~"bondy.error.invalid_value", ~"uri"}}
+         || {Proc, Req, _} <- Got
+        ],
+        Got
+    ),
+    ?assertEqual([], listed(Realm, ~"bondy.group.grants", [~"ops"])),
+
+    BootRealm = ~"com.test.any_refused_at_boot",
+    File = filename:join(?config(priv_dir, Config), "any_grant.json"),
+    ok = file:write_file(
+        File,
+        bondy_wamp_json:encode([
+            #{
+                ~"uri" => BootRealm,
+                ~"security_enabled" => true,
+                ~"authmethods" => [~"trust"],
+                ~"groups" => [#{~"name" => ~"ops"}],
+                ~"grants" => [
+                    Base#{~"resources" => [#{~"uri" => ~"any"}]}
+                ]
+            }
+        ])
+    ),
+    ?assertError(
+        #{type := invalid_value, details := #{~"key" := ~"uri"}},
+        bondy_realm:from_file(File, #{declarative => true})
+    ),
+    ?assertNot(bondy_realm:exists(BootRealm)).
+
+%% A refused request answers its own reason, whichever format it is in, and
+%% the format before `resources` still grants.
+a_refused_grant_names_its_reason(_) ->
+    Realm = ~"com.test.refusal_reason",
+    ok = add_ops_realm(Realm),
+    Base = #{~"roles" => [~"ops"], ~"permissions" => [~"wamp.call"]},
+    ?assertEqual(
+        {~"bondy.error.invalid_value", ~"match"},
+        refusal(
+            wamp_call(~"bondy.grant.revoke", [
+                Realm,
+                Base#{
+                    ~"resources" => [
+                        #{~"uri" => ~"group/ops", ~"match" => ~"any"}
+                    ]
+                }
+            ])
+        )
+    ),
+    #result{} = wamp_call(~"bondy.grant.create", [
+        Realm, Base#{~"uri" => ~"com.b.", ~"match" => ~"prefix"}
+    ]),
+    ?assertMatch(
+        [#{~"resource" := #{~"uri" := ~"com.b.", ~"match" := ~"prefix"}}],
+        listed(Realm, ~"bondy.group.grants", [~"ops"])
+    ).
+
+%% Each grant a listing shows, sent back to `bondy.grant.revoke` as listed,
+%% revokes that grant and no other, for each match and for the empty URI.
+%% `all` and `anonymous` are covered by
+%% `a_listed_grant_of_all_or_anonymous_revokes_it`.
+a_listed_grant_revokes_that_grant(_) ->
+    Realm = ~"com.test.listed_grant_revoke",
+    ok = add_ops_realm(Realm),
+    Resources = [
+        #{~"uri" => ~"", ~"match" => ~"prefix"},
+        #{~"uri" => ~"com.a.", ~"match" => ~"prefix"},
+        #{~"uri" => ~"com.a.b", ~"match" => ~"exact"},
+        #{~"uri" => ~"com..x", ~"match" => ~"wildcard"}
+    ],
+    Request = fun(Roles, Rs) ->
+        [
+            Realm,
+            #{
+                ~"roles" => Roles,
+                ~"permissions" => [~"wamp.call"],
+                ~"resources" => Rs
+            }
+        ]
+    end,
+    %% A realm listing names the role of each grant; a role listing does not.
+    Rounds = [
+        {~"ops", ~"bondy.group.grants", [~"ops"], fun(_) -> [~"ops"] end},
+        {~"alice", ~"bondy.user.grants", [~"alice"], fun(_) -> [~"alice"] end},
+        {~"ops", ~"bondy.realm.grants", [], fun(#{~"roles" := R}) -> R end}
+    ],
+    lists:foreach(
+        fun({Role, Proc, Args, RolesOf}) ->
+            lists:foreach(
+                fun(N) ->
+                    #result{} = wamp_call(
+                        ~"bondy.grant.create", Request([Role], Resources)
+                    ),
+                    Entry = lists:nth(N, listed(Realm, Proc, Args)),
+                    #{~"resource" := Resource} = Entry,
+                    #result{} = wamp_call(
+                        ~"bondy.grant.revoke",
+                        Request(RolesOf(Entry), [Resource])
+                    ),
+                    Left = [
+                        R
+                     || #{~"resource" := R} <- listed(Realm, Proc, Args)
+                    ],
+                    ?assertEqual(
+                        {Proc, lists:sort(Resources -- [Resource])},
+                        {Proc, lists:sort(Left)}
+                    )
+                end,
+                lists:seq(1, length(Resources))
+            ),
+            #result{} = wamp_call(
+                ~"bondy.grant.revoke", Request([Role], Resources)
+            )
+        end,
+        Rounds
+    ).
+
+%% `all` in a list of roles, written in any case, alone or with other roles,
+%% grants to every user, and revokes the same way; a bare string is accepted
+%% only for `all`.
+a_grant_to_all_in_a_list_reaches_every_user(_) ->
+    Realm = ~"com.test.grant_to_all_list",
+    ok = add_ops_realm(Realm),
+    Request = fun(Roles) ->
+        [
+            Realm,
+            #{
+                ~"roles" => Roles,
+                ~"permissions" => [~"wamp.call"],
+                ~"resources" => [
+                    #{~"uri" => ~"com.all.", ~"match" => ~"prefix"}
+                ]
+            }
+        ]
+    end,
+    Authorized = fun() ->
+        #result{args = [Answer]} = wamp_call(~"bondy.rbac.authorize", [
+            Realm, ~"alice", ~"wamp.call", ~"com.all.x"
+        ]),
+        Answer
+    end,
+    lists:foreach(
+        fun(Roles) ->
+            #result{} = wamp_call(~"bondy.grant.create", Request(Roles)),
+            ?assertEqual({Roles, true}, {Roles, Authorized()}),
+            ?assertMatch(
+                [#{~"roles" := [~"group/all"]}],
+                listed(Realm, ~"bondy.realm.grants", [])
+            ),
+            #result{} = wamp_call(~"bondy.grant.revoke", Request(Roles)),
+            ?assertEqual({Roles, false}, {Roles, Authorized()})
+        end,
+        [[~"all"], [~"ALL"], ~"ALL", ~"group/all", [~"Group/All"]]
+    ),
+    #result{} = wamp_call(~"bondy.grant.create", Request([~"all", ~"ops"])),
+    ?assertEqual(
+        [[~"group/all"], [~"group/ops"]],
+        lists:sort([
+            R
+         || #{~"roles" := R} <- listed(Realm, ~"bondy.realm.grants", [])
+        ])
+    ),
+    #result{} = wamp_call(~"bondy.grant.revoke", Request([~"all", ~"ops"])),
+    ?assertEqual([], listed(Realm, ~"bondy.realm.grants", [])),
+    ?assertEqual(
+        [~"bondy.error.invalid_value", ~"bondy.error.invalid_value"],
+        [
+            error_uri(wamp_call(~"bondy.grant.create", Request(Roles)))
+         || Roles <- [~"anonymous", <<255, "ALL">>]
+        ]
+    ).
+
+%% The realm listing names the reserved groups `group/all` and
+%% `group/anonymous`; revoking with the listed role removes that grant and
+%% leaves the other.
+a_listed_grant_of_all_or_anonymous_revokes_it(_) ->
+    Realm = ~"com.test.listed_reserved_revoke",
+    ok = add_ops_realm(Realm),
+    Resource = #{~"uri" => ~"com.r.", ~"match" => ~"prefix"},
+    Request = fun(Roles) ->
+        [
+            Realm,
+            #{
+                ~"roles" => Roles,
+                ~"permissions" => [~"wamp.call"],
+                ~"resources" => [Resource]
+            }
+        ]
+    end,
+    Roles = [[~"group/all"], [~"group/anonymous"]],
+    lists:foreach(
+        fun(Listed) ->
+            #result{} = wamp_call(~"bondy.grant.create", Request([~"all"])),
+            #result{} = wamp_call(
+                ~"bondy.grant.create", Request([~"anonymous"])
+            ),
+            ?assertEqual(
+                Roles,
+                lists:sort([
+                    R
+                 || #{~"roles" := R} <- listed(
+                        Realm, ~"bondy.realm.grants", []
+                    )
+                ])
+            ),
+            #result{} = wamp_call(~"bondy.grant.revoke", Request(Listed)),
+            ?assertEqual(
+                {Listed, Roles -- [Listed]},
+                {Listed, [
+                    R
+                 || #{~"roles" := R} <- listed(
+                        Realm, ~"bondy.realm.grants", []
+                    )
+                ]}
+            )
+        end,
+        Roles
+    ).
+
+%% Deleting a group writes and announces only the groups that had it as a
+%% parent; the others keep their cell, and the deleted group is announced as
+%% deleted only.
+deleting_a_group_writes_only_its_children(_) ->
+    Realm = ~"com.test.group_delete_writes",
+    ok = add_ops_realm(Realm),
+    _ = [add_group(Realm, N, []) || N <- [~"a", ~"b", ~"probe"]],
+    ok = add_group(Realm, ~"c", [~"probe"]),
+    Before = #{N => group_hlc(Realm, N) || N <- [~"a", ~"b", ~"c"]},
+    Events = with_group_events(Realm, fun() ->
+        ok = bondy_rbac_group:remove(Realm, ~"probe")
+    end),
+    ?assertEqual(
+        [{deleted, ~"probe"}, {updated, ~"c"}], lists:sort(Events)
+    ),
+    ?assertEqual(maps:get(~"a", Before), group_hlc(Realm, ~"a")),
+    ?assertEqual(maps:get(~"b", Before), group_hlc(Realm, ~"b")),
+    ?assertNotEqual(maps:get(~"c", Before), group_hlc(Realm, ~"c")),
+    ?assertMatch(#{groups := []}, bondy_rbac_group:fetch(Realm, ~"c")).
+
+%% A parent or membership change that is refused answers the refusal instead of
+%% raising, so the dealer logs no crash. Calls the Erlang API directly: a raise
+%% fails the case. Case 6 refuses a delete twice, first in the member drain and
+%% then in the parent pass, each on a group only the prototype stored.
+a_refused_parent_change_answers_an_error(Config) ->
+    Realm = ?config(realm_uri, Config),
+    Ghost = ~"refused_change_ghost",
+    G = ~"refused_change_g",
+    ok = add_group(Realm, G, []),
+    ?assertEqual(
+        lists:duplicate(4, {error, unknown_group}),
+        [
+            bondy_rbac_group:add_group(Realm, Ghost, G),
+            bondy_rbac_group:add_groups(Realm, Ghost, [G]),
+            bondy_rbac_group:remove_group(Realm, Ghost, G),
+            bondy_rbac_group:remove_groups(Realm, Ghost, [G])
+        ]
+    ),
+    ?assertEqual(
+        {error, {no_such_groups, [Ghost]}},
+        bondy_rbac_group:add_group(Realm, G, Ghost)
+    ),
+    ?assertMatch(#{groups := []}, bondy_rbac_group:fetch(Realm, G)),
+    %% An unstored built-in has no parents: removing one changes nothing, and
+    %% adding one is an update, refused until `bondy.group.add` stores it.
+    Fresh = builtin_uri(~"refused_change"),
+    ok = add_trust_realm(Fresh, #{groups => [#{name => ~"g"}]}),
+    ?assertEqual(
+        {error, unknown_group},
+        bondy_rbac_group:add_group(Fresh, ~"api_clients", ~"g")
+    ),
+    ?assertEqual(
+        ok, bondy_rbac_group:remove_group(Fresh, ~"api_clients", ~"g")
+    ),
+    ?assertEqual(
+        lists:duplicate(4, {error, {no_such_user, Ghost}}),
+        [
+            bondy_rbac_user:add_group(Realm, Ghost, G),
+            bondy_rbac_user:add_groups(Realm, Ghost, [G]),
+            bondy_rbac_user:remove_group(Realm, Ghost, G),
+            bondy_rbac_user:remove_groups(Realm, Ghost, [G])
+        ]
+    ),
+    Proto = builtin_uri(~"refused_change_proto"),
+    ok = add_trust_realm(Proto, #{
+        is_prototype => true, groups => [#{name => ~"x"}]
+    }),
+    Child = builtin_uri(~"refused_change_child"),
+    ok = add_trust_realm(Child, #{
+        prototype_uri => Proto,
+        groups => [
+            #{name => ~"probe"}, #{name => ~"c", groups => [~"probe", ~"x"]}
+        ],
+        users => [
+            #{username => ~"refused_member", groups => [~"probe", ~"x"]}
+        ]
+    }),
+    ok = bondy_rbac_group:remove(Proto, ~"x"),
+    Refused = {error, {no_such_groups, [~"x"]}},
+    ?assertEqual(Refused, bondy_rbac_group:remove(Child, ~"probe")),
+    ok = bondy_rbac_user:remove(Child, ~"refused_member"),
+    ?assertEqual(Refused, bondy_rbac_group:remove(Child, ~"probe")).
+
+%% A parent change that leaves a group's parents as they would be stored
+%% writes and announces nothing; one that changes them does both. The group
+%% starts with parents `[y, x]`, an order a set union does not return.
+a_parent_change_that_changes_nothing_writes_nothing(_) ->
+    Realm = ~"com.test.group_noop_parent_change",
+    ok = add_ops_realm(Realm),
+    _ = [add_group(Realm, N, []) || N <- [~"x", ~"y", ~"z"]],
+    ok = add_group(Realm, ~"g", [~"y", ~"x"]),
+    ?assertMatch(
+        #{groups := [~"y", ~"x"]}, bondy_rbac_group:fetch(Realm, ~"g")
+    ),
+    ?assertNotEqual(
+        [~"y", ~"x"],
+        sets:to_list(
+            sets:union(sets:from_list([~"y", ~"x"]), sets:from_list([~"y"]))
+        )
+    ),
+    %% The HLC witnesses a write even when the value is the same: an explicit
+    %% update with the stored parents replaces it.
+    Hlc0 = group_hlc(Realm, ~"g"),
+    {ok, _} = bondy_rbac_group:update(Realm, ~"g", #{groups => [~"y", ~"x"]}),
+    ?assertNotEqual(Hlc0, group_hlc(Realm, ~"g")),
+    Hlc = group_hlc(Realm, ~"g"),
+    lists:foreach(
+        fun({Op, Arg}) ->
+            Events = with_group_events(Realm, fun() ->
+                ok = bondy_rbac_group:Op(Realm, ~"g", Arg)
+            end),
+            ?assertEqual({Op, Arg, []}, {Op, Arg, Events}),
+            ?assertEqual({Op, Arg, Hlc}, {Op, Arg, group_hlc(Realm, ~"g")})
+        end,
+        [{add_group, ~"y"}, {add_group, ~"Y"}, {remove_group, ~"z"}]
+    ),
+    Events = with_group_events(Realm, fun() ->
+        ok = bondy_rbac_group:add_group(Realm, ~"g", ~"z")
+    end),
+    ?assertEqual([{updated, ~"g"}], Events),
+    ?assertNotEqual(Hlc, group_hlc(Realm, ~"g")).
+
+%% Group, source (for `all`), user and grant adds on a URI with no realm are
+%% refused, and nothing is stored there.
+an_add_needs_its_realm(_) ->
+    Realm = ~"com.test.no_such_realm_adds",
+    false = bondy_realm:exists(Realm),
+    Calls = [
+        {~"bondy.group.add", [Realm, #{~"name" => ~"orphan"}]},
+        {~"bondy.source.add", [
+            Realm,
+            #{
+                ~"usernames" => ~"all",
+                ~"authmethod" => ~"trust",
+                ~"cidr" => ~"0.0.0.0/0"
+            }
+        ]},
+        {~"bondy.user.add", [Realm, #{~"username" => ~"orphan_user"}]},
+        {~"bondy.grant.create", [
+            Realm,
+            #{
+                ~"roles" => [~"orphan"],
+                ~"permissions" => [~"wamp.call"],
+                ~"resources" => [#{~"uri" => ~"com.a.", ~"match" => ~"prefix"}]
+            }
+        ]}
+    ],
+    ?assertEqual(
+        [{P, ~"wamp.error.no_such_realm"} || {P, _} <- Calls],
+        [{P, error_uri(wamp_call(P, A))} || {P, A} <- Calls]
+    ),
+    ?assertEqual({error, not_found}, bondy_rbac_group:lookup(Realm, ~"orphan")),
+    ?assertEqual(
+        {error, not_found}, bondy_rbac_user:lookup(Realm, ~"orphan_user")
+    ),
+    ?assertEqual([], bondy_rbac_source:list(Realm)).
+
+%% Grants to `all` and `anonymous` left under a URI with no realm (as a shed
+%% realm delete or 1.2.1 leaves them) are removed by `grant.revoke`; the list
+%% form reaches the named-role clause, which reads the realm's prototype.
+leftovers_can_be_removed_without_their_realm(_) ->
+    Realm = ~"com.test.leftover_grants",
+    false = bondy_realm:exists(Realm),
+    Table = bondy_rbac:grant_table(group),
+    Resource = {~"com.left.", ~"prefix"},
+    _ = [
+        ok = bondy_db:apply(
+            Table,
+            Realm,
+            bondy_rbac:encode_key({Role, Resource}),
+            {set, #{resource => Resource, permissions => [~"wamp.call"]}}
+        )
+     || Role <- [all, anonymous]
+    ],
+    _ = [
+        #result{} = wamp_call(~"bondy.grant.revoke", [
+            Realm,
+            #{
+                ~"roles" => [Name],
+                ~"permissions" => [~"wamp.call"],
+                ~"resources" => [
+                    #{~"uri" => ~"com.left.", ~"match" => ~"prefix"}
+                ]
+            }
+        ])
+     || Name <- [~"all", ~"anonymous"]
+    ],
+    ?assertEqual(
+        [undefined, undefined],
+        [
+            bondy_rbac:do_get(Table, Realm, {R, Resource})
+         || R <- [all, anonymous]
+        ]
+    ).
+
+%% For each kind of RBAC data left under a URI with no realm (made the way an
+%% unfinished realm delete leaves it: the realm cell cleared, its data kept),
+%% `realm.create` answers `bondy.error.conflict` naming the kind and creates
+%% nothing; once the data is removed through the API, the create succeeds.
+a_create_into_leftovers_is_refused(_) ->
+    Cidr = ~"10.0.0.0/8",
+    Cases = [
+        {groups, [groups], #{groups => [#{name => ~"g"}]}, fun(R) ->
+            #result{} = wamp_call(~"bondy.group.delete", [R, ~"g"])
+        end},
+        {users, [users], #{users => [#{username => ~"leftover"}]}, fun(R) ->
+            #result{} = wamp_call(~"bondy.user.delete", [R, ~"leftover"])
+        end},
+        {sources, [sources],
+            #{
+                sources => [
+                    #{usernames => ~"all", authmethod => ~"trust", cidr => Cidr}
+                ]
+            },
+            fun(R) ->
+                #result{} = wamp_call(~"bondy.source.delete", [R, ~"all", Cidr])
+            end},
+        {grants, [grants],
+            #{
+                grants => [
+                    #{
+                        roles => ~"all",
+                        permissions => [~"wamp.call"],
+                        uri => ~"com.left.",
+                        match => ~"prefix"
+                    }
+                ]
+            },
+            fun(R) ->
+                #result{} = wamp_call(~"bondy.grant.revoke", [
+                    R,
+                    #{
+                        ~"roles" => ~"all",
+                        ~"permissions" => [~"wamp.call"],
+                        ~"uri" => ~"com.left.",
+                        ~"match" => ~"prefix"
+                    }
+                ])
+            end},
+        %% A grant to a user is in the user grant table; deleting the user
+        %% revokes it.
+        {user_grants, [grants, users],
+            #{
+                users => [#{username => ~"granted"}],
+                grants => [
+                    #{
+                        roles => [~"granted"],
+                        permissions => [~"wamp.call"],
+                        uri => ~"com.left.",
+                        match => ~"prefix"
+                    }
+                ]
+            },
+            fun(R) ->
+                #result{} = wamp_call(~"bondy.user.delete", [R, ~"granted"])
+            end}
+    ],
+    lists:foreach(
+        fun({Name, Kinds, Data, Remove}) ->
+            R = <<"com.test.leftovers.", (atom_to_binary(Name))/binary>>,
+            _ = bondy_realm:create(Data#{
+                uri => R, security_enabled => true, authmethods => [?TRUST_AUTH]
+            }),
+            ok = bondy_db:apply(bondy_realm:table(), <<>>, R, clear),
+            false = bondy_realm:exists(R),
+            Refused = wamp_call(~"bondy.realm.create", [#{~"uri" => R}]),
+            ?assertEqual(
+                {Name, ~"bondy.error.conflict", Kinds},
+                {Name, error_uri(Refused), conflict_kinds(Refused)}
+            ),
+            ?assertNot(bondy_realm:exists(R)),
+            Remove(R),
+            #result{} = wamp_call(~"bondy.realm.create", [#{~"uri" => R}]),
+            ?assert(bondy_realm:exists(R))
+        end,
+        Cases
+    ),
+    %% A 1.2.1 grant on `any` authorizes nothing and no call revokes it, so
+    %% it does not refuse the create. Twenty of them sort before one readable
+    %% grant, more than one page of the read, which still finds that grant.
+    Any = ~"com.test.leftovers.any",
+    Table = bondy_rbac:grant_table(group),
+    Set = fun(Key, Resource) ->
+        ok = bondy_db:apply(
+            Table,
+            Any,
+            bondy_rbac:encode_key(Key),
+            {set, #{resource => Resource, permissions => [~"wamp.call"]}}
+        )
+    end,
+    _ = [
+        Set({<<"a", (integer_to_binary(N))/binary>>, any}, any)
+     || N <- lists:seq(10, 29)
+    ],
+    Readable = {~"zz", {~"com.left.", ~"prefix"}},
+    Set(Readable, element(2, Readable)),
+    ?assertEqual(
+        [grants],
+        conflict_kinds(wamp_call(~"bondy.realm.create", [#{~"uri" => Any}]))
+    ),
+    ok = bondy_db:apply(Table, Any, bondy_rbac:encode_key(Readable), clear),
+    #result{} = wamp_call(~"bondy.realm.create", [#{~"uri" => Any}]),
+    ?assert(bondy_realm:exists(Any)).
+
+%% A create refused in its RBAC phase leaves no realm, no key material, no
+%% RBAC data under its URI, and no SSO user it added; an SSO user that existed
+%% before stays. Each request holds valid data of the earlier phases before
+%% the refusal it names, so each removal is exercised.
+a_refused_create_leaves_nothing(_) ->
+    SSO = ~"com.test.refused.sso",
+    _ = bondy_realm:create(#{
+        uri => SSO,
+        is_sso_realm => true,
+        allow_connections => false,
+        security_enabled => true,
+        authmethods => [?PASSWORD_AUTH]
+    }),
+    SSOUser = fun(Name) ->
+        #{username => Name, password => ~"Passw0rd!", sso_realm_uri => SSO}
+    end,
+    %% An SSO user no realm links, so only the snapshot keeps the rollback
+    %% from removing it (a linked one would be kept by `remove/3`'s `in_use`).
+    {ok, _} = bondy_rbac_user:add(
+        SSO,
+        bondy_rbac_user:new(#{
+            username => ~"sso_existing", password => ~"Passw0rd!"
+        })
+    ),
+    true = bondy_rbac_user:exists(SSO, ~"sso_existing"),
+    Source = fun(Names) ->
+        #{
+            usernames => Names,
+            authmethod => ?PASSWORD_AUTH,
+            cidr => ~"10.0.0.0/8"
+        }
+    end,
+    Grant = fun(Roles) ->
+        #{
+            roles => Roles,
+            permissions => [~"wamp.call"],
+            uri => ~"com.refused.",
+            match => ~"prefix"
+        }
+    end,
+    Cases = [
+        %% Refused in the source phase, after a new SSO user.
+        {
+            ~"com.test.refused.source",
+            {no_such_users, [~"ghost"]},
+            [~"sso_new_1"],
+            #{
+                groups => [#{name => ~"g"}],
+                users => [SSOUser(~"sso_new_1")],
+                sources => [Source([~"ghost"])]
+            }
+        },
+        %% Refused in the grant phase, after a valid grant.
+        {~"com.test.refused.grant", {unknown_roles, [~"ghost"]}, [], #{
+            groups => [#{name => ~"g"}],
+            users => [#{username => ~"local"}],
+            sources => [Source([~"local"])],
+            grants => [Grant([~"g"]), Grant([~"ghost"])]
+        }},
+        %% An SSO user that existed before stays.
+        {~"com.test.refused.existing", {unknown_roles, [~"ghost"]}, [], #{
+            users => [SSOUser(~"sso_existing")],
+            grants => [Grant([~"ghost"])]
+        }},
+        %% A user refused before a user with a new SSO user.
+        {
+            ~"com.test.refused.early",
+            {no_such_groups, [~"no_such_group"]},
+            [~"sso_new_4"],
+            #{
+                users => [
+                    #{username => ~"bad", groups => [~"no_such_group"]},
+                    SSOUser(~"sso_new_4")
+                ]
+            }
+        }
+    ],
+    lists:foreach(
+        fun({Uri, Expected, NewSSO, Data}) ->
+            {Refusal, Uri} =
+                try
+                    bondy_realm:create(Data#{
+                        uri => Uri,
+                        sso_realm_uri => SSO,
+                        security_enabled => true,
+                        authmethods => [?PASSWORD_AUTH]
+                    })
+                catch
+                    error:{_, Uri} = Raised -> Raised
+                end,
+            ?assertEqual({Uri, Expected}, {Uri, Refusal}),
+            ?assertEqual(
+                {Uri, false, [], #{}, []},
+                {
+                    Uri,
+                    bondy_realm:exists(Uri),
+                    bondy_realm:leftover_kinds(Uri),
+                    bondy_realm:read_keys(Uri),
+                    [N || N <- NewSSO, bondy_rbac_user:exists(SSO, N)]
+                }
+            ),
+            _ = bondy_realm:create(#{uri => Uri}),
+            ?assert(bondy_realm:exists(Uri))
+        end,
+        Cases
+    ),
+    ?assert(bondy_rbac_user:exists(SSO, ~"sso_existing")).
+
+%% The grant on the empty URI with `prefix` is the one grant on every URI.
+the_empty_prefix_grant_covers_every_uri(_) ->
+    Realm = ~"com.test.empty_prefix_grant",
+    ok = add_ops_realm(Realm),
+    #result{} = wamp_call(~"bondy.grant.create", [
+        Realm,
+        #{
+            ~"roles" => [~"ops"],
+            ~"permissions" => [~"wamp.call"],
+            ~"resources" => [#{~"uri" => ~"", ~"match" => ~"prefix"}]
+        }
+    ]),
+    Authorize = fun(Permission, Uri) ->
+        #result{args = [Answer]} = wamp_call(~"bondy.rbac.authorize", [
+            Realm, ~"alice", Permission, Uri
+        ]),
+        Answer
+    end,
+    ?assertEqual(
+        [true, true, true],
+        [Authorize(~"wamp.call", U) || U <- [~"a", ~"a.b", ~"a.b.c.d.e"]]
+    ),
+    %% The grant names one permission only.
+    ?assertNot(Authorize(~"wamp.register", ~"a.b")).
+
+%% A grant on the atom `any`, as 1.2.1 and the legacy backup import stored it,
+%% is not read: no listing, context or token sees it, and deleting its role
+%% still clears it.
+a_stored_grant_on_any_is_not_read(_) ->
+    Realm = ~"com.test.stored_any_grant",
+    ok = add_ops_realm(Realm),
+    #result{} = wamp_call(~"bondy.grant.create", [
+        Realm,
+        #{
+            ~"roles" => [~"ops"],
+            ~"permissions" => [~"wamp.call"],
+            ~"resources" => [#{~"uri" => ~"com.a.", ~"match" => ~"prefix"}]
+        }
+    ]),
+    Table = bondy_rbac:grant_table(group),
+    Key = {~"ops", any},
+    ok = bondy_db:apply(
+        Table,
+        Realm,
+        bondy_rbac:encode_key(Key),
+        {set, #{resource => any, permissions => [~"wamp.register"]}}
+    ),
+    ?assertEqual([~"wamp.register"], bondy_rbac:do_get(Table, Realm, Key)),
+
+    Listed = #{
+        ~"resource" => #{~"uri" => ~"com.a.", ~"match" => ~"prefix"},
+        ~"permissions" => [~"wamp.call"]
+    },
+    ?assertEqual([Listed], listed(Realm, ~"bondy.group.grants", [~"ops"])),
+    ?assertEqual([Listed], listed(Realm, ~"bondy.user.grants", [~"alice"])),
+    ?assertEqual(
+        [Listed#{~"roles" => [~"group/ops"]}],
+        listed(Realm, ~"bondy.realm.grants", [])
+    ),
+    ?assertEqual(
+        [{{~"com.a.", ~"prefix"}, [~"wamp.call"]}],
+        bondy_rbac:user_grants(Realm, ~"alice")
+    ),
+    #result{args = [false]} = wamp_call(
+        ~"bondy.rbac.authorize",
+        [Realm, ~"alice", ~"wamp.register", ~"x.y"]
+    ),
+
+    ok = bondy_rbac_group:remove(Realm, ~"ops"),
+    ?assertEqual(undefined, bondy_rbac:do_get(Table, Realm, Key)).
+
+%% @private
+%% A realm with the group `ops` and its member `alice`.
+add_ops_realm(Realm) ->
+    _ = bondy_realm:create(#{
+        uri => Realm,
+        security_enabled => true,
+        authmethods => [?TRUST_AUTH],
+        groups => [#{name => ~"ops"}],
+        users => [#{username => ~"alice", groups => [~"ops"]}]
+    }),
+    ok.
+
+%% @private
+%% The reply of procedure `Proc` called by the master realm's operator, who
+%% may name any realm: the RESULT, or the ERROR a client would get. The
+%% caught shapes are the ones the grant cases reach; the dealer turns each
+%% into an ERROR the same way (`bondy_dealer:apply_static_callback/3`).
+wamp_call(Proc, Args) ->
+    M = bondy_wamp_message:call(1, #{}, Proc, Args),
+    Ctxt = bondy_context:local_context(~"com.leapsight.bondy"),
+    try bondy_wamp_api:handle_call(M, Ctxt) of
+        {reply, Reply} -> Reply
+    catch
+        error:#error{} = E ->
+            E;
+        error:Reason when is_map(Reason) ->
+            bondy_wamp_api_utils:maybe_error({error, Reason}, M)
+    end.
+
+%% @private
+%% The grants a listing procedure returns for `Realm`, in one page.
+listed(Realm, Proc, Args) ->
+    #result{args = [#{~"values" := Values, ~"has_more" := false}]} =
+        wamp_call(Proc, [Realm | Args]),
+    Values.
+
+%% @private
+%% The error URI of a refusal and the key its details name.
+refusal(#error{error_uri = Uri, kwargs = #{~"details" := #{~"key" := Key}}}) ->
+    {Uri, Key}.
+
+%% @private
+add_group(Realm, Name, Parents) ->
+    {ok, _} = bondy_rbac_group:add(
+        Realm, bondy_rbac_group:new(#{name => Name, groups => Parents})
+    ),
+    ok.
+
+%% @private
+%% The HLC of a group's cell, which every write of the cell replaces.
+group_hlc(Realm, Name) ->
+    {ok, {_, Hlc}} = bondy_db:read(bondy_rbac_group:table(), Realm, Name),
+    Hlc.
+
+%% @private
+%% The group lifecycle notifications `Fun` sends for `Realm`, as
+%% `{Kind, Name}`, in the order sent.
+with_group_events(Realm, Fun) ->
+    ok = meck:new(bondy_event_manager, [passthrough]),
+    try
+        Fun(),
+        [
+            {Kind, Name}
+         || {_,
+                {bondy_event_manager, notify, [
+                    {[bondy, rbac, group, Kind], R, Name}
+                ]},
+                _} <- meck:history(bondy_event_manager),
+            R =:= Realm
+        ]
+    after
+        ok = meck:unload(bondy_event_manager)
+    end.
+
+%% @private
+%% The kinds of leftover data a create's conflict names.
+conflict_kinds(#error{kwargs = #{~"details" := #{~"kinds" := Kinds}}}) ->
+    lists:sort([binary_to_existing_atom(bin(K)) || K <- Kinds]).
+
+%% @private
+bin(A) when is_atom(A) -> atom_to_binary(A);
+bin(B) when is_binary(B) -> B.
+
+%% =============================================================================
+%% BUILT-IN OAUTH2 GROUPS
+%% =============================================================================
+
+%% Every realm resolves `resource_owners` and `api_clients` with no stored
+%% group: users and OAuth2 clients join them, nothing is written for them, the
+%% listing does not show them, and `update/3` and `remove/3` see no stored group.
+%% A URI with no realm resolves them too (its prototype is read without
+%% raising).
+oauth2_groups_are_built_in(_) ->
+    Uri = builtin_uri(~"plain"),
+    ok = add_trust_realm(Uri, #{}),
+    Names = [~"resource_owners", ~"api_clients"],
+    _ = [
+        begin
+            ?assertMatch(
+                #{name := Name, groups := [], meta := #{~"description" := _}},
+                bondy_rbac_group:lookup(Uri, Name)
+            ),
+            ?assert(bondy_rbac_group:exists(Uri, Name))
+        end
+     || Name <- Names
+    ],
+    %% The 1.2.1 gateway's text: a member's metadata merges it.
+    ?assertEqual(
+        [
+            ~"A group of entities capable of granting access to a protected resource. When the resource owner is a person, it is referred to as an end-user.",
+            ~"A group of applications making protected resource requests through Bondy API Gateway by themselves or on behalf of a Resource Owner."
+        ],
+        [
+            maps:get(
+                ~"description",
+                bondy_rbac_group:meta(bondy_rbac_group:lookup(Uri, Name))
+            )
+         || Name <- Names
+        ]
+    ),
+    {ok, _} = bondy_rbac_user:add(
+        Uri,
+        bondy_rbac_user:new(#{
+            username => ~"member", groups => [~"api_clients"]
+        })
+    ),
+    {ok, _} = bondy_oauth2_client:add(Uri, #{
+        ~"client_id" => ~"builtin_client",
+        ~"client_secret" => ~"client-secret-0"
+    }),
+    Table = bondy_namespace_catalog:table(security_groups),
+    Listed = [bondy_rbac_group:name(G) || G <- bondy_rbac_group:list(Uri)],
+    _ = [
+        begin
+            ?assertEqual({error, not_found}, bondy_db:read(Table, Uri, Name)),
+            ?assertNot(lists:member(Name, Listed)),
+            ?assertEqual(
+                {error, unknown_group},
+                bondy_rbac_group:update(Uri, Name, #{meta => #{}})
+            ),
+            ?assertEqual(
+                {error, unknown_group}, bondy_rbac_group:remove(Uri, Name)
+            )
+        end
+     || Name <- Names
+    ],
+    NoRealm = builtin_uri(~"no_realm"),
+    ?assertMatch(
+        #{name := ~"api_clients"},
+        bondy_rbac_group:lookup(NoRealm, ~"api_clients")
+    ).
+
+%% A grant on the built-in `api_clients`, in a realm that stores no such group,
+%% authorizes its members and nobody else.
+a_grant_on_a_built_in_group_applies(_) ->
+    Uri = builtin_uri(~"grant"),
+    ok = add_trust_realm(Uri, #{
+        users => [
+            #{username => ~"member", groups => [~"api_clients"]},
+            #{username => ~"outsider"}
+        ]
+    }),
+    ok = bondy_rbac:grant(Uri, builtin_grant(~"api_clients")),
+    ?assertEqual(ok, authorize_call(Uri, ~"member")),
+    ?assertError({not_authorized, _}, authorize_call(Uri, ~"outsider")).
+
+%% A grant on the built-in `api_clients` made in a prototype that stores no such
+%% group reaches a member in a child realm that stores none either.
+a_prototype_grant_on_a_built_in_group_applies(_) ->
+    Proto = builtin_uri(~"proto_grant"),
+    ok = add_trust_realm(Proto, #{
+        is_prototype => true, grants => [builtin_grant(~"api_clients")]
+    }),
+    Child = builtin_uri(~"proto_grant_child"),
+    ok = add_trust_realm(Child, #{
+        prototype_uri => Proto,
+        users => [#{username => ~"member", groups => [~"api_clients"]}]
+    }),
+    ?assertEqual(ok, authorize_call(Child, ~"member")).
+
+%% A stored `api_clients` takes precedence over the built-in: its parent's grant
+%% reaches its members. Once it is removed, the built-in, with no parent,
+%% resolves again.
+a_stored_oauth2_group_wins(_) ->
+    Uri = builtin_uri(~"stored"),
+    ok = add_trust_realm(Uri, #{
+        groups => [
+            #{name => ~"parent"},
+            #{name => ~"api_clients", groups => [~"parent"]}
+        ],
+        users => [#{username => ~"member", groups => [~"api_clients"]}],
+        grants => [builtin_grant(~"parent")]
+    }),
+    ?assertEqual(ok, authorize_call(Uri, ~"member")),
+    ok = bondy_rbac_group:remove(Uri, ~"api_clients"),
+    ?assertMatch(
+        #{name := ~"api_clients", groups := []},
+        bondy_rbac_group:lookup(Uri, ~"api_clients")
+    ).
+
+%% A prototype's stored `api_clients` takes precedence over the built-in in a
+%% child realm: the prototype group's parent grant reaches the child's member.
+a_prototype_oauth2_group_wins(_) ->
+    Proto = builtin_uri(~"proto_stored"),
+    ok = add_trust_realm(Proto, #{
+        is_prototype => true,
+        groups => [
+            #{name => ~"parent"},
+            #{name => ~"api_clients", groups => [~"parent"]}
+        ],
+        grants => [builtin_grant(~"parent")]
+    }),
+    Child = builtin_uri(~"proto_stored_child"),
+    ok = add_trust_realm(Child, #{
+        prototype_uri => Proto,
+        users => [#{username => ~"member", groups => [~"api_clients"]}]
+    }),
+    ?assertEqual(ok, authorize_call(Child, ~"member")).
+
+%% @private
+%% A URI no earlier run used: the store is durable across runs.
+builtin_uri(Name) ->
+    N = integer_to_binary(erlang:unique_integer([positive])),
+    T = integer_to_binary(erlang:system_time(millisecond)),
+    <<"com.test.builtin.", Name/binary, ".", T/binary, ".", N/binary>>.
+
+%% @private
+%% `bondy_realm:create/1` raises on a refusal.
+add_trust_realm(Uri, Extra) ->
+    Base = #{
+        uri => Uri, security_enabled => true, authmethods => [?TRUST_AUTH]
+    },
+    _ = bondy_realm:create(maps:merge(Base, Extra)),
+    ok.
+
+%% @private
+builtin_grant(Role) ->
+    #{
+        permissions => [~"wamp.call"],
+        uri => ~"com.builtin.",
+        match => ~"prefix",
+        roles => [Role]
+    }.
+
+%% @private
+authorize_call(Uri, Username) ->
+    bondy_rbac:authorize(
+        ~"wamp.call", ~"com.builtin.op", bondy_rbac:get_context(Uri, Username)
+    ).

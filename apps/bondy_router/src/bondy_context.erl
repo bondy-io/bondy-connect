@@ -459,34 +459,46 @@ set_request_timeout(Ctxt, Timeout) when is_integer(Timeout), Timeout >= 0 ->
 -doc """
 Returns a copy of `Details` where the `disclose_caller` feature properties have
 been added from context `Ctxt`.
+
+`_caller_guid` is the session id that is unique in the cluster, the value of
+`authextra.session_guid` in the caller's WELCOME.
 """.
 -spec caller_details(Ctxt :: t(), Details :: map()) -> map().
 
 caller_details(#{authid := '$internal'}, Details) ->
     Details;
 caller_details(#{session := Session} = Ctxt, Details) ->
-    Details#{
+    with_authrole(caller_authrole, Session, Details#{
         caller => bondy_session:external_id(Session),
         caller_authid => name_to_binary(authid(Ctxt)),
-        caller_authrole => bondy_session:authrole(Session),
-        x_caller_guid => bondy_session:id(Session)
-    }.
+        '_caller_guid' => bondy_session:id(Session)
+    }).
 
 -doc """
 Returns a copy of `Details` where the `disclose_publisher` feature properties
 have been added from context `Ctxt`.
+
+`_publisher_guid` is the session id that is unique in the cluster, the value of
+`authextra.session_guid` in the publisher's WELCOME.
 """.
 -spec publisher_details(Ctxt :: t(), Details :: map()) -> map().
 
 publisher_details(#{authid := '$internal'}, Details) ->
     Details;
 publisher_details(#{session := Session} = Ctxt, Details) ->
-    Details#{
+    with_authrole(publisher_authrole, Session, Details#{
         publisher => bondy_session:external_id(Session),
         publisher_authid => name_to_binary(authid(Ctxt)),
-        publisher_authrole => bondy_session:authrole(Session),
-        x_publisher_guid => bondy_session:id(Session)
-    }.
+        '_publisher_guid' => bondy_session:id(Session)
+    }).
+
+%% @private
+%% A session with no role discloses none: the key is absent.
+with_authrole(Key, Session, Details) ->
+    case bondy_session:authrole(Session) of
+        undefined -> Details;
+        Role -> Details#{Key => Role}
+    end.
 
 -doc """
 Returns true if the user is anonymous. In that case `authid` would be a random

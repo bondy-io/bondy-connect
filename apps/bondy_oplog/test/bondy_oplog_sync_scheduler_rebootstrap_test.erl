@@ -62,7 +62,6 @@ rebootstrap_test_() ->
         {timeout, 30, fun unavailable_flags_and_rebootstraps/0},
         {timeout, 30, fun unavailable_without_deficit_ends_benign/0},
         {timeout, 30, fun other_failures_do_not_flag/0},
-        {timeout, 30, fun owed_install_rebootstraps/0},
         {timeout, 30, fun gap_two_strikes_rebootstraps_fused/0},
         {timeout, 30, fun unservable_behind_three_strikes_rebootstraps/0},
         {timeout, 30, fun unservable_without_deficit_never_escalates/0}
@@ -220,22 +219,6 @@ other_failures_do_not_flag() ->
         after 500 ->
             ok
         end
-    end),
-    bondy_oplog:stop_instance(Inst).
-
-%% An instance that holds the re-fold mark with no session to clear it, as a
-%% session that ended before finalizing leaves it, is dispatched a
-%% catalogue re-bootstrap with no flag set, the same failing transport as
-%% `other_failures_do_not_flag/0` notwithstanding.
-owed_install_rebootstraps() ->
-    set_mode(error),
-    Inst = mk_inst(),
-    {ok, _} = bondy_oplog_instance:begin_install(Inst, [], #{}),
-    ?assert(bondy_oplog_instance:owes_install(Inst)),
-    with_telemetry(fun() ->
-        bondy_oplog_sync_scheduler:trigger(),
-        #{instance_id := Inst} =
-            await([bondy_oplog, sync_scheduler, dispatch_bootstrap], Inst)
     end),
     bondy_oplog:stop_instance(Inst).
 

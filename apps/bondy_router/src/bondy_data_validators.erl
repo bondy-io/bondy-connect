@@ -268,32 +268,41 @@ rolename(_) ->
     false.
 
 -doc """
-Allows reserved names like `"all"`, `"anonymous"`, etc.
+Validates the `roles` of a grant: a list of role names, or the bare `all`.
+
+`all` and `anonymous` are reserved groups. In the list, `all`, `group/all`,
+`anonymous` and `group/anonymous`, written in any case, become the atoms their
+grants are stored under, so a role a realm listing names revokes as listed;
+every other name is checked by `rolename/1`. A bare string is accepted only
+when it names `all`, the one role a grant takes bare.
 """.
--spec rolenames(Term :: [binary()] | binary()) -> {ok, [binary()]} | false.
+-spec rolenames(Term :: [binary() | all | anonymous] | binary() | all) ->
+    {ok, all | [all | anonymous | binary()]} | false.
 
 rolenames(all) ->
     {ok, all};
-rolenames(<<"all">>) ->
-    {ok, all};
+rolenames(Bin) when is_binary(Bin) ->
+    case reserved_role(Bin) of
+        all ->
+            {ok, all};
+        anonymous ->
+            false;
+        Bin ->
+            false
+    end;
 rolenames(L) when is_list(L) ->
     try
         Valid = lists:foldl(
-            fun
-                (Keyword, _) when
-                    Keyword == all orelse Keyword == <<"all">>
-                ->
-                    %% "all" is not a role so it cannot be mixed in a roles list
-                    throw(abort);
-                (Term, Acc) ->
-                    case rolename(Term) of
-                        {ok, Value} ->
-                            [Value | Acc];
-                        true ->
-                            [Term | Acc];
-                        false ->
-                            throw(abort)
-                    end
+            fun(Term, Acc) ->
+                Name = reserved_role(Term),
+                case rolename(Name) of
+                    {ok, Value} ->
+                        [Value | Acc];
+                    true ->
+                        [Name | Acc];
+                    false ->
+                        throw(abort)
+                end
             end,
             [],
             L
@@ -305,6 +314,26 @@ rolenames(L) when is_list(L) ->
     end;
 rolenames(_) ->
     false.
+
+%% @private
+%% The reserved group a role name spells, or the name itself. Only valid UTF-8
+%% is casefolded: `string:casefold/1` raises on anything else.
+reserved_role(Bin) when is_binary(Bin) ->
+    case unicode:characters_to_binary(Bin) =:= Bin of
+        true ->
+            reserved_spelling(string:casefold(Bin), Bin);
+        false ->
+            Bin
+    end;
+reserved_role(Term) ->
+    Term.
+
+%% @private
+reserved_spelling(<<"all">>, _) -> all;
+reserved_spelling(<<"group/all">>, _) -> all;
+reserved_spelling(<<"anonymous">>, _) -> anonymous;
+reserved_spelling(<<"group/anonymous">>, _) -> anonymous;
+reserved_spelling(_, Bin) -> Bin.
 
 -spec password(Term :: binary() | fun(() -> binary()) | map()) ->
     {ok, bondy_password:future()} | boolean().

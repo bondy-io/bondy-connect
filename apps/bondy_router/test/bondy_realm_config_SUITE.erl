@@ -70,8 +70,8 @@ rate_limit_property_from_config_file(Config) ->
         })
     ]),
     ?assertEqual(
-        #{http => #{per_caller => #{rate => 1, capacity => 1}}},
-        bondy_realm:rate_limit(Uri)
+        {ok, #{http => #{per_caller => #{rate => 1, capacity => 1}}}},
+        bondy_realm:lookup_rate_limit(Uri)
     ),
     SavedNode = bondy_config:get([security, rate_limit], undefined),
     ok = bondy_config:set([security, rate_limit], #{enabled => false}),

@@ -399,3 +399,65 @@ no_partial_with_lists_test(_) ->
     ?assertNot(bondy_wamp_message:is_partial(M1)),
     ?assertEqual(Args, M1#result.args),
     ?assertEqual(KWArgs, M1#result.kwargs).
+
+%% =============================================================================
+%% EMPTY ARGUMENTS
+%% =============================================================================
+
+%% WAMP: a peer should not send an empty Arguments list or an empty
+%% ArgumentsKw dictionary. An EVENT that arrives in each of the three
+%% serializers and leaves in each of them carries the same payload, whether
+%% the router decoded the payload on the way or not: none when there is
+%% nothing to carry, the arguments alone when ArgumentsKw is empty, and an
+%% empty list only to hold the place before a dictionary that is not empty.
+%% The arguments that remain keep the bytes they arrived with when the two
+%% serializers are the same.
+an_empty_payload_is_not_sent_on_test(_) ->
+    Head = [36, 1, 2, #{}],
+    Encoders = #{
+        json => fun(L) -> iolist_to_binary(json:encode(L)) end,
+        cbor => fun(L) -> iolist_to_binary(bondy_cbor:encode(L)) end,
+        msgpack => fun(L) -> iolist_to_binary(bondy_msgpack:encode(L)) end
+    },
+    Decoders = #{
+        json => fun json:decode/1,
+        cbor => fun bondy_cbor:decode/1,
+        msgpack => fun bondy_msgpack:decode/1
+    },
+    Subprotocols = #{
+        json => {ws, text, json},
+        cbor => {ws, binary, cbor},
+        msgpack => {ws, binary, msgpack}
+    },
+    Cases = [
+        {[], []},
+        {[[]], []},
+        {[[], #{}], []},
+        {[[1, [], #{}]], [[1, [], #{}]]},
+        {[[1, [], #{}], #{}], [[1, [], #{}]]},
+        {[[], #{~"k" => []}], [[], #{~"k" => []}]},
+        {[[1], #{~"k" => #{}}], [[1], #{~"k" => #{}}]}
+    ],
+    [
+        begin
+            In = (maps:get(Src, Encoders))(Head ++ Payload),
+            {[M], <<>>} = bondy_wamp_encoding:decode(
+                maps:get(Src, Subprotocols), In
+            ),
+            Out = iolist_to_binary(bondy_wamp_encoding:encode(M, Dst)),
+            ?assertEqual(
+                {Src, Dst, Payload, Head ++ Expected},
+                {Src, Dst, Payload, (maps:get(Dst, Decoders))(Out)}
+            )
+        end
+     || Src <- [json, cbor, msgpack],
+        Dst <- [json, cbor, msgpack],
+        {Payload, Expected} <- Cases
+    ],
+    %% Same serializer: the arguments are the bytes that arrived.
+    Spaced = ~"[36,1,2,{},[1 , 2.50,\"]\"] , {} ]",
+    {[J], <<>>} = bondy_wamp_encoding:decode({ws, text, json}, Spaced),
+    ?assertEqual(
+        ~"[36,1,2,{},[1 , 2.50,\"]\"]]",
+        iolist_to_binary(bondy_wamp_encoding:encode(J, json))
+    ).

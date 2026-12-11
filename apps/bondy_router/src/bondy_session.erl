@@ -68,7 +68,10 @@ data will be lost.
     meta = #{} :: map(),
     %% Transport
     transport_type :: optional(transport_type()),
-    transport_id :: optional(binary())
+    transport_id :: optional(binary()),
+    %% The encoding the peer negotiated; `undefined` for a session that
+    %% `bondy_wamp_protocol` did not open
+    encoding :: optional(encoding())
 }).
 
 -type peer() :: {inet:ip_address(), inet:port_number()}.
@@ -94,7 +97,9 @@ data will be lost.
     authmethod => binary(),
     authprovider => binary(),
     authextra => #{
-        x_authroles => [binary()]
+        meta => map(),
+        session_guid => bondy_session_id:t(),
+        node => binary()
     },
     transport => #{
         agent => binary(),
@@ -122,7 +127,8 @@ data will be lost.
     roles => peer(),
     type => bondy_ref:ref_type(),
     transport_type => transport_type(),
-    transport_id => binary()
+    transport_id => binary(),
+    encoding => encoding()
 }.
 -type match_opts() :: #{
     limit => pos_integer(),
@@ -207,6 +213,7 @@ stays opaque.
 -export([to_external/1]).
 -export([transport_id/1]).
 -export([transport_type/1]).
+-export([encoding/1]).
 -export([type/1]).
 -export([update/1]).
 -export([update_authmethod_details/2]).
@@ -313,6 +320,22 @@ transport_id(#session{transport_id = Val}) ->
     Val;
 transport_id(Id) when is_binary(Id) ->
     lookup_field(Id, #session.transport_id).
+
+-doc """
+Returns the encoding the session's peer negotiated, or `undefined` when
+the session was not opened by `bondy_wamp_protocol`, when no session with
+`Id` exists (a publication's fan-out can outlive a subscriber's session),
+or for `undefined` (an internal subscriber's ref has no session id).
+""".
+-spec encoding(t() | optional(bondy_session_id:t())) -> optional(encoding()).
+
+encoding(#session{encoding = Val}) ->
+    Val;
+encoding(undefined) ->
+    undefined;
+encoding(Id) when is_binary(Id) ->
+    Tab = tuplespace:locate_table(?SESSION_SPACE, Id),
+    ets:lookup_element(Tab, Id, #session.encoding, undefined).
 
 -doc """
 Creates a new session provided the RealmUri exists or can be dynamically
@@ -545,10 +568,16 @@ authrealm(Session) ->
 authid(Session) ->
     lookup_field(Session, #session.authid).
 
--spec authrole(t()) -> binary().
+-doc """
+Returns the role of the session as WAMP reports it, one string: the role the
+client asked for, or the groups of the user joined with a comma. Returns
+`undefined` for a session with no role, which a user that is a member of no
+group opens.
+""".
+-spec authrole(t()) -> optional(binary()).
 
 authrole(#session{authrole = undefined, authroles = []}) ->
-    <<"undefined">>;
+    undefined;
 authrole(#session{authrole = undefined, authroles = [Role]}) ->
     Role;
 authrole(#session{authrole = undefined, authroles = Roles}) ->
@@ -882,6 +911,10 @@ parse_properties(transport_type, V, Session) when
     Session#session{transport_type = V};
 parse_properties(transport_id, V, Session) when is_binary(V) ->
     Session#session{transport_id = V};
+parse_properties(encoding, V, Session) when
+    V =:= json; V =:= cbor; V =:= msgpack; V =:= erl; V =:= bert
+->
+    Session#session{encoding = V};
 parse_properties(authmethod_details, V, Session) when is_map(V) ->
     Session#session{authmethod_details = V};
 parse_properties(_, _, Session) ->

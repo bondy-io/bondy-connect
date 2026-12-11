@@ -6,10 +6,26 @@
 -module(bondy_cluster_api).
 -moduledoc """
 `bondy_wamp_api` implementation exposing cluster operations as WAMP
-procedures: `bondy.cluster.{members,connections,info,leave}`. On a standalone
+procedures: `bondy.cluster.{members,connections,info,leave}` and
+`bondy.cluster.auth_fence.{get,set}`. On a standalone
 node (`bondy_cluster:enabled/0` is `false`) `leave` answers
 `bondy.error.cluster_disabled` and changes nothing
 (`bondy_cluster_standalone_SUITE`).
+
+## The authentication fence
+
+`auth_fence.get` reports whether this node's authentication freshness fence
+admits, the node's isolation policy, and the fence settings of each listener
+(`bondy.listener.auth_fence.get` reports one). `auth_fence.set` changes the
+isolation policy
+(`bondy_auth:set_fence_on_isolation/1`). Both act on the node that answers the
+call. The change is not written to `bondy.conf`, so a restart returns the node
+to the configured value.
+
+A session can only call these on a listener where it can still authenticate,
+or through a session that predates the closed fence. By default that is a
+listener serving the Admin API, where master realm authentications are not
+fenced (`bondy_listener_config`).
 
 ## Membership is the reclamation authority
 
@@ -89,6 +105,7 @@ covers forming and growing a cluster.
 %% single-node suite cannot produce through `handle_call/3`.
 -export([survey/1]).
 -export([survey/2]).
+-export([unsafe_error/1]).
 
 %% =============================================================================
 %% API
@@ -118,21 +135,33 @@ handle_call(?BONDY_CLUSTER_LEAVE, #call{} = M, Ctxt) ->
     %% first argument — a value that matches no member and is refused below.
     [Name] = bondy_wamp_api_utils:admin_call_args(M, Ctxt, 1),
     {reply, leave(M, Name)};
+handle_call(?BONDY_CLUSTER_AUTH_FENCE_GET, #call{} = M, Ctxt) ->
+    [] = bondy_wamp_api_utils:admin_call_args(M, Ctxt, 0),
+    R = bondy_wamp_message:result(M#call.request_id, #{}, [auth_fence()]),
+    {reply, R};
+handle_call(?BONDY_CLUSTER_AUTH_FENCE_SET, #call{} = M, Ctxt) ->
+    [Policy] = bondy_wamp_api_utils:admin_call_args(M, Ctxt, 1),
+    {reply, set_auth_fence(M, Policy)};
 handle_call(?BONDY_CLUSTER_CONNECTIONS, #call{} = M, Ctxt) ->
     [] = bondy_wamp_api_utils:admin_call_args(M, Ctxt, 0),
-    Conns = bondy_cluster:connections(),
-    Result = #{
-        ~"node" => nodestring(partisan:node()),
-        ~"connections" => [connection(C) || C <- Conns]
-    },
-    R = bondy_wamp_message:result(M#call.request_id, #{}, [Result]),
-    {reply, R};
+    bondy_wamp_api_utils:keyset_reply(M, ?BONDY_CLUSTER_CONNECTIONS, fun() ->
+        %% Partisan opens several connections on one channel to one node, and
+        %% they render alike. Nothing updates a rendered connection, so its
+        %% whole value is its identity for `numbered/2`.
+        Conns = [
+            {C, C}
+         || C <- [connection(X) || X <- bondy_cluster:connections()]
+        ],
+        {
+            bondy_pagination:numbered(fun(C) -> C end, Conns),
+            #{~"node" => nodestring(partisan:node())}
+        }
+    end);
 handle_call(?BONDY_CLUSTER_MEMBERS, #call{} = M, Ctxt) ->
     [] = bondy_wamp_api_utils:admin_call_args(M, Ctxt, 0),
-    R = bondy_wamp_message:result(M#call.request_id, #{}, [
-        bondy_cluster:members()
-    ]),
-    {reply, R};
+    bondy_wamp_api_utils:keyset_reply(M, ?BONDY_CLUSTER_MEMBERS, fun() ->
+        {[{nodestring(N), N} || N <- bondy_cluster:members()], #{}}
+    end);
 handle_call(?BONDY_CLUSTER_INFO, #call{} = M, Ctxt) ->
     [] = bondy_wamp_api_utils:admin_call_args(M, Ctxt, 0),
     Info = #{
@@ -167,6 +196,46 @@ local_readiness() ->
 %% =============================================================================
 
 %% @private
+%% The state `auth_fence.get` reports and `auth_fence.set` answers with.
+auth_fence() ->
+    #{
+        ~"node" => nodestring(partisan:node()),
+        ~"admits" => bondy_auth:security_fence() =:= ok,
+        ~"on_isolation" => atom_to_binary(bondy_auth:fence_on_isolation()),
+        ~"listeners" =>
+            #{
+                atom_to_binary(Name) =>
+                    bondy_listener_wamp_api:auth_fence(Name)
+             || #{name := Name, enabled := true} <-
+                    bondy_listener_manager:listeners()
+            }
+    }.
+
+%% @private
+set_auth_fence(#call{} = M, Policy) ->
+    Valid = lists:member(Policy, [~"refuse", ~"proceed", ~"quorum"]),
+    case {Valid, bondy_cluster:enabled()} of
+        {true, true} ->
+            Previous = bondy_auth:fence_on_isolation(),
+            ok = bondy_auth:set_fence_on_isolation(
+                binary_to_existing_atom(Policy)
+            ),
+            ?LOG_NOTICE(#{
+                description =>
+                    "Authentication fence isolation policy changed at runtime",
+                on_isolation => Policy,
+                previous => Previous
+            }),
+            bondy_wamp_message:result(M#call.request_id, #{}, [auth_fence()]);
+        {true, false} ->
+            bondy_wamp_api_utils:error(cluster_disabled, M);
+        {false, _} ->
+            bondy_wamp_api_utils:error(
+                {invalid_value, ~"on_isolation", Policy}, M
+            )
+    end.
+
+%% @private
 leave(#call{} = M, Name) when is_binary(Name) ->
     case bondy_cluster:enabled() of
         true -> leave_member(M, Name);
@@ -179,9 +248,11 @@ leave(#call{} = M, _) ->
 leave_member(#call{} = M, Name) ->
     case member(Name) of
         error ->
-            bondy_wamp_api_utils:error(
-                {not_a_member, Name}, M
-            );
+            Error = bondy_connect_error:new(not_found, #{
+                message => ~"The node is not a member of the cluster.",
+                details => #{node => Name}
+            }),
+            bondy_wamp_api_utils:error(Error, M);
         {ok, Node} ->
             Remaining = remaining_members(Name),
             %% The survey is the only wait on this path, so the caller's
@@ -217,9 +288,7 @@ do_leave(#call{} = M, Name, Node, Survey) ->
                         M#call.request_id, #{}, [render_survey(Name, Survey)]
                     );
                 #{} ->
-                    bondy_wamp_api_utils:error(
-                        {unsafe_to_leave, unsafe_reason(Survey)}, M
-                    )
+                    bondy_wamp_api_utils:error(unsafe_error(Survey), M)
             end
     end.
 
@@ -334,11 +403,31 @@ render_survey(Name, #{
         ~"not_ready" => [nodestring(N) || N <- NotReady]
     }.
 
+-doc """
+The error `bondy.cluster.leave` answers for a survey that is not safe. It is
+transient: the same call can succeed when every remaining member answers and
+is ready.
+""".
+-spec unsafe_error(map()) -> bondy_connect_error:t().
+
+unsafe_error(#{silent := [_ | _] = Silent}) ->
+    unsafe_error(members_silent, Silent);
+unsafe_error(#{not_ready := [_ | _] = NotReady}) ->
+    unsafe_error(members_not_ready, NotReady).
+
 %% @private
-unsafe_reason(#{silent := [_ | _] = Silent}) ->
-    {members_silent, [nodestring(N) || N <- Silent]};
-unsafe_reason(#{not_ready := [_ | _] = NotReady}) ->
-    {members_not_ready, [nodestring(N) || N <- NotReady]}.
+unsafe_error(Reason, Members) ->
+    bondy_connect_error:new(unavailable, #{
+        message => ~"It is not safe to remove the node now.",
+        description =>
+            <<
+                "A member that stays in the cluster did not answer or is not "
+                "ready. Retry when every member is ready."
+            >>,
+        details => #{
+            reason => Reason, members => [nodestring(N) || N <- Members]
+        }
+    }).
 
 %% @private
 member(Name) ->

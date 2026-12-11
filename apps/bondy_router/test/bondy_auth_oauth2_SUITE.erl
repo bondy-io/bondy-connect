@@ -347,7 +347,7 @@ aae_fence_certifies_only_with_clustering_disabled(Config) ->
     ?assertMatch({ok, _, _}, do_authenticate(RealmUri, JWT)),
 
     ok = application:set_env(bondy_oplog, aae_enabled, true),
-    ok = application:set_env(bondy_oplog, aae_fence_on_isolation, refuse),
+    ok = application:set_env(bondy_router, auth_fence_on_isolation, refuse),
     try
         %% Start from maximally-stale shards and drive the scheduler's no-peer
         %% seam directly.
@@ -364,55 +364,64 @@ aae_fence_certifies_only_with_clustering_disabled(Config) ->
         ?assertMatch({ok, _, _}, do_authenticate(RealmUri, JWT))
     after
         ok = application:set_env(bondy_cluster, enabled, true),
-        ok = application:set_env(bondy_oplog, aae_fence_on_isolation, refuse),
+        ok = application:set_env(bondy_router, auth_fence_on_isolation, refuse),
         ok = application:set_env(bondy_oplog, aae_enabled, false)
     end,
 
     %% Restored to the default — the gate is dormant again and auth resumes.
     ?assertMatch({ok, _, _}, do_authenticate(RealmUri, JWT)).
 
+%% `db.oplog.aae.fence.on_isolation` is applied where the fence is read
+%% (`bondy_auth:security_fence/0`). The node is one of two expected members
+%% and is connected to no peer: the membership is mocked to hold an
+%% unreachable one, and `partisan:nodes/0` is really empty.
+%%
+%% With a stale view: `refuse` and `quorum` refuse, `proceed` admits. The
+%% scheduler's no-peer step (`maybe_bump_ae_isolated/1`) leaves the view stale
+%% under every policy, so the storage layer certifies nothing by itself.
+%%
+%% With a fresh view: `refuse` and `proceed` admit, and `quorum` still
+%% refuses, because one of two members is not a strict majority.
+%%
+%% Not covered: `quorum` admitting with a majority, and `proceed` refusing a
+%% stale node that is connected to a peer. Both need a second node.
 aae_fence_isolation_policy(Config) ->
-    %% The `db.oplog.aae.fence.on_isolation` policy governs a node that is part
-    %% of a multi-node cluster but cannot reach a peer this round.
-    %% We simulate that on a single test node by mocking the Partisan membership
-    %% to include an unreachable peer;
-    %% `bondy_oplog_sync_session:maybe_bump_ae_isolated/1` (the exact function
-    %% the scheduler invokes at its no-peer seam) is then driven directly so the
-    %% assertion is deterministic.
     RealmUri = ?config(realm_uri, Config),
     JWT = issue_jwt(RealmUri, ?U1, [<<"group_1">>]),
+    Refused = {error, temporarily_unavailable},
+    Under = fun(Policy) ->
+        ok = application:set_env(bondy_router, auth_fence_on_isolation, Policy),
+        case do_authenticate(RealmUri, JWT) of
+            {ok, _, _} -> admitted;
+            Refused -> refused
+        end
+    end,
     ok = application:set_env(bondy_oplog, aae_enabled, true),
     ok = bondy_ct:aae_mock_unreachable_peer(),
     try
-        %% refuse (the secure default): an isolated bump on a member is a
-        %% strict no-op, the security shards stay stale, and the fence refuses.
         ok = bondy_ct:aae_reset_all_stale(),
-        ok = application:set_env(bondy_oplog, aae_fence_on_isolation, refuse),
         ok = bondy_ct:aae_bump_isolated_all(),
+        ?assertMatch({stale, [_ | _]}, bondy_auth:fence_freshness()),
         ?assertEqual(
-            {error, temporarily_unavailable},
-            do_authenticate(RealmUri, JWT)
+            [{refuse, refused}, {proceed, admitted}, {quorum, refused}],
+            [{P, Under(P)} || P <- [refuse, proceed, quorum]]
         ),
+        ?assertMatch({stale, [_ | _]}, bondy_auth:fence_freshness()),
 
-        %% proceed: the unreachable peer is treated as vacuously fresh, so the
-        %% isolated bump certifies freshness and the fence passes.
-        ok = bondy_ct:aae_reset_all_stale(),
-        ok = application:set_env(bondy_oplog, aae_fence_on_isolation, proceed),
+        %% A node with clustering disabled is stamped at the no-peer step,
+        %% which gives a fresh view to read with clustering enabled again.
+        ok = application:set_env(bondy_cluster, enabled, false),
         ok = bondy_ct:aae_bump_isolated_all(),
-        ?assertMatch({ok, _, _}, do_authenticate(RealmUri, JWT)),
-
-        %% quorum: connected to 1 of 2 expected members is a minority, so the
-        %% isolated bump does NOT certify and the fence refuses.
-        ok = bondy_ct:aae_reset_all_stale(),
-        ok = application:set_env(bondy_oplog, aae_fence_on_isolation, quorum),
-        ok = bondy_ct:aae_bump_isolated_all(),
+        ok = application:set_env(bondy_cluster, enabled, true),
+        ?assertEqual(ok, bondy_auth:fence_freshness()),
         ?assertEqual(
-            {error, temporarily_unavailable},
-            do_authenticate(RealmUri, JWT)
+            [{refuse, admitted}, {proceed, admitted}, {quorum, refused}],
+            [{P, Under(P)} || P <- [refuse, proceed, quorum]]
         )
     after
+        ok = application:set_env(bondy_cluster, enabled, true),
         ok = bondy_ct:aae_unmock_unreachable_peer(),
-        ok = application:set_env(bondy_oplog, aae_fence_on_isolation, refuse),
+        ok = application:set_env(bondy_router, auth_fence_on_isolation, refuse),
         ok = application:set_env(bondy_oplog, aae_enabled, false)
     end.
 

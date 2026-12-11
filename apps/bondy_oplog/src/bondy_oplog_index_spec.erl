@@ -49,7 +49,7 @@ Navigates `extract` into `Value` and normalises the leaf:
 
 `normalize => canonical` maps *any* term to its deterministic binary
 encoding (`term_to_binary/2` with `[deterministic]`), so a structured
-column — an RBAC resource (`any | {Uri, Strategy}`), a CIDR tuple — becomes
+column — an RBAC resource (`{Uri, Strategy}`), a CIDR tuple — becomes
 a single binary index term suitable for **equality** lookups (the same
 canonicalisation runs on the query term via `normalize_term/2`, so they
 match byte-for-byte). It is deterministic, not order-preserving, so it

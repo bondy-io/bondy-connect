@@ -77,7 +77,7 @@ Results land under `store/<test-name>/<timestamp>/` in this directory;
 
 | Workload | Writes | Final read | Checker | What a failure means |
 |---|---|---|---|---|
-| `users` | `POST /realms/:r/users {"username": "u<N>"}` on a random node | `GET /realms/:r/users` from every worker (so ≥ 3 per node) | `every-replica` (ours) + `checker/set-full {:linearizable? false}` | An acknowledged user is missing from some replica's final read: durable data did not converge within the recovery wait |
+| `users` | `POST /realms/:r/users {"username": "u<N>"}` on a random node | `GET /realms/:r/users`, page by page with `_cursor`, from every worker (so ≥ 3 per node) | `every-replica` (ours) + `checker/set-full {:linearizable? false}` | An acknowledged user is missing from some replica's final read: durable data did not converge within the recovery wait |
 
 Reading the verdict. The claim is per replica, and the `every-replica`
 checker states it directly: after the heal and the recovery wait, **every**

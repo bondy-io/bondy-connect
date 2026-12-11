@@ -10,6 +10,7 @@
 
 -include_lib("common_test/include/ct.hrl").
 -include_lib("kernel/include/file.hrl").
+-include_lib("public_key/include/public_key.hrl").
 -include_lib("stdlib/include/assert.hrl").
 
 -export([all/0]).
@@ -17,6 +18,16 @@
 -export([end_per_suite/1]).
 -export([tcp_listener_accepts/1]).
 -export([suspend_refuses_new_connections/1]).
+-export([a_refused_rotation_keeps_the_previous_certificate/1]).
+-export([boot_refuses_material_it_cannot_serve/1]).
+-export([client_certificates_are_checked_against_the_client_cas_only/1]).
+-export([set_client_auth_reaches_new_connections/1]).
+-export([rotation_reaches_clients_without_sni/1]).
+-export([a_suspended_listener_takes_a_change_and_stays_suspended/1]).
+-export([a_change_survives_its_caller/1]).
+-export([a_change_before_start_applies_at_start/1]).
+-export([verify_peer_alone_refuses_a_client_without_a_certificate/1]).
+-export([no_key_material_reaches_logs_or_child_specs/1]).
 -export([stop_releases_the_port/1]).
 -export([uds_listener_accepts/1]).
 -export([manager_resolves_and_starts_by_phase/1]).
@@ -31,6 +42,8 @@
 -export([ws_max_frame_size_is_enforced_per_listener/1]).
 -export([new_style_tls_listener_binds/1]).
 -export([http_versions_decide_alpn/1]).
+-export([websocket_is_served_over_http2/1]).
+-export([http2_header_list_size_is_configurable/1]).
 -export([splat_merges_into_an_existing_transport_block/1]).
 -export([new_style_tls_material_is_visible_to_rotation/1]).
 -export([new_style_mtls_material_is_visible_to_rotation/1]).
@@ -45,6 +58,7 @@
 -export([partial_proxy_protocol_reaches_the_http_consumer/1]).
 -export([partial_proxy_protocol_survives_a_real_connection/1]).
 -export([drain_spares_the_early_phase/1]).
+-export([listener_changes_run_one_at_a_time/1]).
 -export([await_closed_ends_with_the_last_connection/1]).
 -export([virtual_hosts_are_routed_independently/1]).
 -export([max_cookies_is_enforced_per_listener/1]).
@@ -78,6 +92,8 @@ all() ->
         ws_max_frame_size_is_enforced_per_listener,
         new_style_tls_listener_binds,
         http_versions_decide_alpn,
+        websocket_is_served_over_http2,
+        http2_header_list_size_is_configurable,
         splat_merges_into_an_existing_transport_block,
         new_style_tls_material_is_visible_to_rotation,
         new_style_mtls_material_is_visible_to_rotation,
@@ -94,9 +110,20 @@ all() ->
         partial_proxy_protocol_reaches_the_http_consumer,
         partial_proxy_protocol_survives_a_real_connection,
         drain_spares_the_early_phase,
+        listener_changes_run_one_at_a_time,
         await_closed_ends_with_the_last_connection,
         virtual_hosts_are_routed_independently,
-        max_cookies_is_enforced_per_listener
+        max_cookies_is_enforced_per_listener,
+        a_refused_rotation_keeps_the_previous_certificate,
+        boot_refuses_material_it_cannot_serve,
+        client_certificates_are_checked_against_the_client_cas_only,
+        set_client_auth_reaches_new_connections,
+        rotation_reaches_clients_without_sni,
+        a_suspended_listener_takes_a_change_and_stays_suspended,
+        a_change_survives_its_caller,
+        a_change_before_start_applies_at_start,
+        verify_peer_alone_refuses_a_client_without_a_certificate,
+        no_key_material_reaches_logs_or_child_specs
     ].
 
 init_per_suite(Config) ->
@@ -147,10 +174,30 @@ init_per_suite(Config) ->
     %% and `admin_local` sockets, and a later suite finds `econnrefused` on
     %% 18081. Recorded here so `end_per_suite/1` can put back what was bound.
     Bound = maps:keys(ranch:info()),
+    %% `start/1`, `stop/1`, `suspend/1` and `resume/1` call the manager's
+    %% process, which `bondy_router_sup` starts. When this suite runs without
+    %% a booted router, it starts one, unlinked so it outlives this process,
+    %% as the last step: a failure earlier here cannot leave a registered
+    %% manager that a later `bondy_ct:start_bondy/0` would meet as
+    %% `already_started`.
+    Manager =
+        case whereis(bondy_listener_manager) of
+            undefined ->
+                {ok, Pid} = gen_server:start(
+                    {local, bondy_listener_manager},
+                    bondy_listener_manager,
+                    [],
+                    []
+                ),
+                Pid;
+            Pid when is_pid(Pid) ->
+                router
+        end,
     [
         {original_listeners, Original},
         {original_runtime_dir, OriginalRuntimeDir},
-        {bound_listeners, Bound}
+        {bound_listeners, Bound},
+        {listener_manager, Manager}
         | Config
     ].
 
@@ -174,6 +221,10 @@ end_per_suite(Config) ->
      || #{name := Name} = L <- bondy_listener_manager:listeners(),
         lists:member(Name, Missing)
     ],
+    case ?config(listener_manager, Config) of
+        router -> ok;
+        Pid when is_pid(Pid) -> ok = gen_server:stop(Pid)
+    end,
     Config.
 
 %% `bondy_config:set/2` has no unset; an absent original stays as this suite
@@ -739,6 +790,7 @@ new_style_tls_listener_binds(_Config) ->
         }}
     ]),
     ok = bondy_listener_manager:init(),
+    ok = bondy_cert_manager:init(),
     ok = bondy_listener_manager:start(normal),
     {ok, L} = bondy_listener_manager:listener(ct_new_tls),
     ?assertMatch(#{transport := tls}, L),
@@ -781,6 +833,7 @@ http_versions_decide_alpn(_Config) ->
         }}
     ]),
     ok = bondy_listener_manager:init(),
+    ok = bondy_cert_manager:init(),
     ok = bondy_listener_manager:start(normal),
 
     Connect = fun(Name, AlpnOpts) ->
@@ -828,6 +881,164 @@ http_versions_decide_alpn(_Config) ->
         ServedH1([]),
         "a no-ALPN client is an h1 client (RFC 7540 requires ALPN for h2)"
     ),
+
+    ok = bondy_listener_manager:stop(all).
+
+%% A listener that offers HTTP/2 and has a WebSocket service serves it on
+%% HTTP/2 and on HTTP/1.1, with nothing but `http_versions` set. Each client
+%% is held to one HTTP version and opens a WebSocket with the WAMP
+%% subprotocol.
+%%
+%% - `ct_ws_h2`: the WebSocket opens on both versions. A request to open one
+%%   on `/ping`, which is not a WebSocket path, gets 405.
+%% - `ct_ws_h2_off` sets Cowboy's `enable_connect_protocol` to `false`: the
+%%   operator's value is kept, and the HTTP/2 stream is reset.
+%% - `ct_no_ws_h2` has no WebSocket service: it does not accept the stream.
+%%
+%% Not covered: any WAMP message on the WebSocket (this suite runs the
+%% listeners without the router behind them), and HTTP/2 on a plaintext
+%% listener.
+websocket_is_served_over_http2(_Config) ->
+    {ok, _} = application:ensure_all_started(gun),
+    Listener = fun(Services, ProtocolOpts) ->
+        #{
+            transport => tls,
+            protocol => http,
+            port => 0,
+            services => Services,
+            http_versions => [http2, http],
+            protocol_opts => ProtocolOpts,
+            tls => #{
+                certfile => "./etc/ssl/server/keycert.pem",
+                keyfile => "./etc/ssl/server/key.pem",
+                cacertfile => "./etc/ssl/server/cacert.pem"
+            }
+        }
+    end,
+    ok = bondy_config:set(listeners, [
+        {ct_ws_h2, Listener([wamp_ws, admin], #{})},
+        {ct_ws_h2_off,
+            Listener([wamp_ws], #{enable_connect_protocol => false})},
+        {ct_no_ws_h2, Listener([admin], #{})}
+    ]),
+    ok = bondy_listener_manager:init(),
+    ok = bondy_cert_manager:init(),
+    ok = bondy_listener_manager:start(normal),
+
+    Upgrade = fun(Name, Version, Path) ->
+        {ok, Conn} = gun:open("127.0.0.1", ranch:get_port(Name), #{
+            transport => tls,
+            protocols => [Version],
+            tls_opts => [{verify, verify_none}],
+            http2_opts => #{notify_settings_changed => true}
+        }),
+        {ok, Version} = gun:await_up(Conn, 5000),
+        ok =
+            case Version of
+                http2 ->
+                    receive
+                        {gun_notify, Conn, settings_changed, _} -> ok
+                    after 5000 -> ct:fail(no_http2_settings)
+                    end;
+                http ->
+                    ok
+            end,
+        Ref = gun:ws_upgrade(Conn, Path, [], #{
+            protocols => [{~"wamp.2.json", gun_ws_h}]
+        }),
+        Result =
+            receive
+                {gun_upgrade, Conn, Ref, [~"websocket"], Headers} ->
+                    {upgraded,
+                        proplists:get_value(~"sec-websocket-protocol", Headers)};
+                {gun_response, Conn, Ref, _, Status, _} ->
+                    {response, Status};
+                {gun_error, Conn, Ref, {stream_error, Reason, _}} ->
+                    {stream_error, Reason}
+            after 5000 -> ct:fail(no_upgrade_result)
+            end,
+        ok = gun:close(Conn),
+        Result
+    end,
+
+    Upgraded = {upgraded, ~"wamp.2.json"},
+    Reset = {stream_error, protocol_error},
+    ?assertEqual(Upgraded, Upgrade(ct_ws_h2, http2, "/ws")),
+    ?assertEqual(Upgraded, Upgrade(ct_ws_h2, http, "/ws")),
+    ?assertEqual({response, 405}, Upgrade(ct_ws_h2, http2, "/ping")),
+    ?assertEqual(Reset, Upgrade(ct_ws_h2_off, http2, "/ws")),
+    ?assertEqual(Upgraded, Upgrade(ct_ws_h2_off, http, "/ws")),
+    ?assertEqual(Reset, Upgrade(ct_no_ws_h2, http2, "/ping")),
+
+    ok = bondy_listener_manager:stop(all).
+
+%% Covers: the HTTP/2 header list limit Cowboy applies when the listener sets
+%% none (32768), and that `max_header_list_size' in `protocol_opts' replaces
+%% it in both directions: a list over the default but under the configured
+%% value is served, and a list over the configured value is still refused.
+%%
+%% The request repeats one `link' header whose size is 4000 + 4 + 32 = 4036
+%% per RFC 9113 §6.5.2. cowlib's HPACK encoder indexes a field only under a
+%% fixed set of names (`cow_hpack:can_index/1'), `link' among them, so it
+%% sends the field once and then one byte per copy. The header block then
+%% stays within one HEADERS frame, which matters because gun 2.4.1 never splits
+%% a block into CONTINUATION frames, and a block over 16384 bytes is a frame
+%% size error before the list limit applies. Seven copies are 28252 bytes and
+%% nine are 36324, either side of 32768; fifteen and seventeen are either
+%% side of 65536. The margins cover the pseudo-headers.
+%%
+%% Not covered: HTTP/1.1, which this option does not govern.
+http2_header_list_size_is_configurable(_Config) ->
+    {ok, _} = application:ensure_all_started(gun),
+    Listener = fun(ProtocolOpts) ->
+        #{
+            transport => tls,
+            protocol => http,
+            port => 0,
+            services => [admin],
+            http_versions => [http2],
+            protocol_opts => ProtocolOpts,
+            tls => #{
+                certfile => "./etc/ssl/server/keycert.pem",
+                keyfile => "./etc/ssl/server/key.pem",
+                cacertfile => "./etc/ssl/server/cacert.pem"
+            }
+        }
+    end,
+    ok = bondy_config:set(listeners, [
+        {ct_h2_hls_default, Listener(#{})},
+        {ct_h2_hls_64k, Listener(#{max_header_list_size => 65536})}
+    ]),
+    ok = bondy_listener_manager:init(),
+    ok = bondy_cert_manager:init(),
+    ok = bondy_listener_manager:start(normal),
+
+    Get = fun(Name, N) ->
+        {ok, Conn} = gun:open("127.0.0.1", ranch:get_port(Name), #{
+            transport => tls,
+            protocols => [http2],
+            tls_opts => [{verify, verify_none}]
+        }),
+        {ok, http2} = gun:await_up(Conn, 5000),
+        Header = {~"link", binary:copy(~"a", 4000)},
+        Ref = gun:get(Conn, "/ping", lists:duplicate(N, Header)),
+        Result =
+            receive
+                {gun_response, Conn, Ref, _, Status, _} ->
+                    {response, Status};
+                {gun_error, Conn, Ref, {stream_error, Reason, _}} ->
+                    {stream_error, Reason}
+            after 5000 -> ct:fail({no_response, Name, N})
+            end,
+        ok = gun:close(Conn),
+        Result
+    end,
+
+    Refused = {stream_error, enhance_your_calm},
+    ?assertEqual({response, 204}, Get(ct_h2_hls_default, 7)),
+    ?assertEqual(Refused, Get(ct_h2_hls_default, 9)),
+    ?assertEqual({response, 204}, Get(ct_h2_hls_64k, 15)),
+    ?assertEqual(Refused, Get(ct_h2_hls_64k, 17)),
 
     ok = bondy_listener_manager:stop(all).
 
@@ -913,10 +1124,9 @@ new_style_mtls_material_is_visible_to_rotation(_Config) ->
     %% Same property as `new_style_tls_material_is_visible_to_rotation/1`, for
     %% mTLS instead of the server certificate: a listener whose `verify` and
     %% `cacertfile` live ONLY in its `tls` block must still be found by
-    %% `bondy_cert_manager`'s own mTLS bookkeeping (`get_client_auth/1`), or
-    %% an operator who adopts the new spelling silently loses it — even
-    %% though `verify_peer` is already enforced at the socket by the static
-    %% bind (`bondy_config:with_tls_material/2`), independently of this.
+    %% `bondy_cert_manager`'s own mTLS bookkeeping (`get_client_auth/1`):
+    %% a TLS listener starts with the stored client auth, so an operator who
+    %% adopts the new spelling would otherwise lose it at the socket too.
     ok = bondy_config:set(listeners, [
         {ct_rotate_mtls, #{
             transport => tls,
@@ -932,10 +1142,567 @@ new_style_mtls_material_is_visible_to_rotation(_Config) ->
     ]),
     ok = bondy_listener_manager:init(),
     ok = bondy_cert_manager:init(),
+    %% No `fail_if_no_peer_cert` is configured: the stored flag is ssl's server
+    %% default for `verify_peer` (`ssl_config.erl:714-715`, OTP 29.1.2).
     ?assertMatch(
-        {ok, #{verify := verify_peer, cacerts := [_ | _]}},
+        {ok, #{
+            verify := verify_peer,
+            fail_if_no_peer_cert := true,
+            cacerts := [_ | _]
+        }},
         bondy_cert_manager:get_client_auth(ct_rotate_mtls)
     ).
+
+-doc """
+`rotate_listener` checks the files before it stores anything: another pair's
+certificate over the listener's certificate file, and then a missing key file,
+are refused, and the listener keeps serving its previous certificate. Asserted
+with and without SNI. Copies of the certificate files: the booted node's
+listeners share `./etc/ssl/server/*.pem`.
+""".
+a_refused_rotation_keeps_the_previous_certificate(Config) ->
+    {ok, _} = application:ensure_all_started(ssl),
+    Dir = ?config(priv_dir, Config),
+    Cert = filename:join(Dir, "rotate_refused_cert.pem"),
+    Key = filename:join(Dir, "rotate_refused_key.pem"),
+    {ok, _} = file:copy("./etc/ssl/server/keycert.pem", Cert),
+    {ok, _} = file:copy("./etc/ssl/server/key.pem", Key),
+    ok = bondy_config:set(listeners, [
+        {ct_rotate_refused, #{
+            transport => tls,
+            protocol => wamp_rawsocket,
+            port => 0,
+            tls => #{certfile => Cert, keyfile => Key}
+        }}
+    ]),
+    ok = bondy_listener_manager:init(),
+    ok = bondy_cert_manager:init(),
+    ok = bondy_listener_manager:start(normal),
+    try
+        Port = ranch:get_port(ct_rotate_refused),
+        Served = fun() -> [served_cert(Port, Sni) || Sni <- [true, false]] end,
+        Original = Served(),
+        ?assertMatch([Same, Same], Original),
+
+        {ok, _} = file:copy(cert_fixture("other_rsa.crt"), Cert),
+        ?assertMatch(
+            {error, {invalid_value, keyfile, _, _}},
+            bondy_cert_manager:rotate_listener(ct_rotate_refused)
+        ),
+        ?assertEqual(Original, Served()),
+
+        ok = file:delete(Key),
+        ?assertMatch(
+            {error,
+                {invalid_value, keyfile, _,
+                    <<"The file cannot be read", _/binary>>}},
+            bondy_cert_manager:rotate_listener(ct_rotate_refused)
+        ),
+        ?assertEqual(Original, Served())
+    after
+        ok = bondy_listener_manager:stop(all)
+    end.
+
+-doc """
+Boot refuses an enabled TLS listener whose certificate material would bind and
+then fail every handshake (a certificate with another pair's key) or refuse
+clients it was configured to trust (a client CA file holding a certificate that
+does not decode): `bondy_cert_manager:init/0` raises, where it used to log and
+continue. A disabled listener with the same material boots: it never binds.
+""".
+boot_refuses_material_it_cannot_serve(Config) ->
+    BadCA = filename:join(?config(priv_dir, Config), "undecodable_ca.pem"),
+    ok = file:write_file(
+        BadCA,
+        public_key:pem_encode([{'Certificate', <<1, 2, 3, 4>>, not_encrypted}])
+    ),
+    Mismatched = #{
+        certfile => cert_fixture("other_rsa.crt"),
+        keyfile => cert_fixture("rsa_trad.pem")
+    },
+    UndecodableCA = #{
+        certfile => cert_fixture("rsa_trad.crt"),
+        keyfile => cert_fixture("rsa_trad.pem"),
+        verify => verify_peer,
+        cacertfile => BadCA
+    },
+    Boot = fun(Tls, Enabled) ->
+        ok = bondy_config:set(listeners, [
+            {ct_boot_refused, #{
+                transport => tls,
+                protocol => wamp_rawsocket,
+                port => 0,
+                enabled => Enabled,
+                tls => Tls
+            }}
+        ]),
+        ok = bondy_listener_manager:init(),
+        bondy_cert_manager:init()
+    end,
+    ?assertError({invalid_value, keyfile, _, _}, Boot(Mismatched, true)),
+    ?assertError({invalid_value, cacertfile, _, _}, Boot(UndecodableCA, true)),
+    ?assertEqual(ok, Boot(Mismatched, false)),
+    ?assertEqual(ok, Boot(UndecodableCA, false)),
+    %% An RSA key with an RSA key-exchange suite configured, and its
+    %% neighbours: the same suite with an EC key, and the RSA key without it.
+    BootCiphers = fun(Cert, Key, Ciphers) ->
+        ok = bondy_config:set(listeners, [
+            {ct_boot_ciphers, #{
+                transport => tls,
+                protocol => wamp_rawsocket,
+                port => 0,
+                transport_opts => [
+                    {socket_opts, [{ciphers, C} || C <- Ciphers]}
+                ],
+                tls => #{
+                    certfile => cert_fixture(Cert), keyfile => cert_fixture(Key)
+                }
+            }}
+        ]),
+        ok = bondy_listener_manager:init(),
+        bondy_cert_manager:init()
+    end,
+    RSAKex = ["ECDHE-RSA-AES128-GCM-SHA256", "AES128-SHA"],
+    ?assertError(
+        {invalid_value, ciphers, RSAKex, _},
+        BootCiphers("rsa_trad.crt", "rsa_trad.pem", [RSAKex])
+    ),
+    ?assertEqual(ok, BootCiphers("ec.crt", "ec.pem", [RSAKex])),
+    ?assertEqual(
+        ok,
+        BootCiphers(
+            "rsa_trad.crt", "rsa_trad.pem", [["ECDHE-RSA-AES128-GCM-SHA256"]]
+        )
+    ),
+    %% ssl takes the last occurrence.
+    ?assertEqual(
+        ok,
+        BootCiphers(
+            "rsa_trad.crt",
+            "rsa_trad.pem",
+            [RSAKex, ["ECDHE-RSA-AES128-GCM-SHA256"]]
+        )
+    ).
+
+-doc """
+A listener whose certificate file holds a chain (leaf and intermediate) trusts
+its configured client CA (another root) only: a client certificate issued by
+the server's intermediate is refused, and one issued by the configured root is
+accepted, with and without SNI. The SNI leg covers the `sni_fun` of 1.2.1,
+which returned the server chain as `cacerts`.
+""".
+client_certificates_are_checked_against_the_client_cas_only(_Config) ->
+    {ok, _} = application:ensure_all_started(ssl),
+    ok = bondy_config:set(listeners, [
+        {ct_chain_mtls, #{
+            transport => tls,
+            protocol => wamp_rawsocket,
+            port => 0,
+            tls => #{
+                certfile => cert_fixture("chain_leaf.crt"),
+                keyfile => cert_fixture("chain_leaf.pem"),
+                cacertfile => cert_fixture("client_root.crt"),
+                verify => verify_peer,
+                fail_if_no_peer_cert => true
+            }
+        }}
+    ]),
+    ok = bondy_listener_manager:init(),
+    ok = bondy_cert_manager:init(),
+    ok = bondy_listener_manager:start(normal),
+    try
+        Port = ranch:get_port(ct_chain_mtls),
+        [
+            ?assertEqual(
+                {Client, Sni, Expected},
+                {Client, Sni, client_cert_answer(Port, Client, Sni)}
+            )
+         || {Client, Expected} <- [
+                {"client_by_int", refused}, {"client_good", accepted}
+            ],
+            Sni <- [true, false]
+        ]
+    after
+        ok = bondy_listener_manager:stop(all)
+    end.
+
+-doc """
+`set_client_auth` reaches new connections when it returns: a listener started
+with `verify_none` accepts a client without a certificate, and after the call
+refuses it, with and without SNI, while a client with a certificate from the
+new client CA is accepted. A connection opened before the call stays open and
+completes a rawsocket handshake after it.
+""".
+set_client_auth_reaches_new_connections(_Config) ->
+    Port = start_tls_listener(ct_mtls_change, #{
+        certfile => cert_fixture("ec.crt"), keyfile => cert_fixture("ec.pem")
+    }),
+    try
+        ?assertEqual(mtls_expected(accepted), mtls_answers(Port)),
+        {ok, Open} = ssl:connect(
+            "localhost",
+            Port,
+            [binary, {verify, verify_none}, {active, false}],
+            5000
+        ),
+        ?assertEqual(
+            ok,
+            bondy_cert_manager:set_client_auth(
+                ct_mtls_change, client_auth(verify_peer, true)
+            )
+        ),
+        ?assertEqual(
+            mtls_expected(refused),
+            mtls_answers(ranch:get_port(ct_mtls_change))
+        ),
+        ok = ssl:send(Open, <<16#7F, 15:4, 1:4, 0:16>>),
+        ?assertMatch({ok, <<16#7F, _:4, 1:4, 0:16>>}, ssl:recv(Open, 4, 5000)),
+        ok = ssl:close(Open)
+    after
+        ok = bondy_listener_manager:stop(all)
+    end.
+
+-doc """
+A listener serves the certificate it was given, not its files: after the
+files are replaced and ssl's PEM cache is cleared (`ssl:clear_pem_cache/0`,
+which makes a listener that holds file paths read them again on its next
+handshake), a client without SNI is still served the boot certificate. After
+`rotate_listener`, clients with and without SNI are served the new one, though
+the files keep the mtime they had at boot.
+""".
+rotation_reaches_clients_without_sni(Config) ->
+    Dir = ?config(priv_dir, Config),
+    Cert = filename:join(Dir, "rotate_sni_cert.pem"),
+    Key = filename:join(Dir, "rotate_sni_key.pem"),
+    {ok, _} = file:copy(cert_fixture("rsa_trad.crt"), Cert),
+    {ok, _} = file:copy(cert_fixture("rsa_trad.pem"), Key),
+    {ok, #file_info{mtime = CertTime}} = file:read_file_info(Cert),
+    {ok, #file_info{mtime = KeyTime}} = file:read_file_info(Key),
+    Port = start_tls_listener(ct_rotate_sni, #{certfile => Cert, keyfile => Key}),
+    try
+        Boot = fixture_cert("rsa_trad.crt"),
+        ?assertEqual(Boot, served_cert(Port, false)),
+        {ok, _} = file:copy(cert_fixture("pss.crt"), Cert),
+        {ok, _} = file:copy(cert_fixture("pss.pem"), Key),
+        ok = ssl:clear_pem_cache(),
+        ?assertEqual(Boot, served_cert(Port, false)),
+
+        {ok, _} = file:copy(cert_fixture("ec.crt"), Cert),
+        {ok, _} = file:copy(cert_fixture("ec.pem"), Key),
+        ok = file:change_time(Cert, CertTime),
+        ok = file:change_time(Key, KeyTime),
+        ?assertEqual(ok, bondy_cert_manager:rotate_listener(ct_rotate_sni)),
+        New = fixture_cert("ec.crt"),
+        NewPort = ranch:get_port(ct_rotate_sni),
+        ?assertEqual(
+            [{true, New}, {false, New}],
+            [{Sni, served_cert(NewPort, Sni)} || Sni <- [true, false]]
+        )
+    after
+        ok = bondy_listener_manager:stop(all)
+    end.
+
+-doc """
+A change to a suspended listener leaves it suspended; the resume opens with
+the new settings.
+""".
+a_suspended_listener_takes_a_change_and_stays_suspended(_Config) ->
+    Port = start_tls_listener(ct_mtls_suspended, #{
+        certfile => cert_fixture("ec.crt"), keyfile => cert_fixture("ec.pem")
+    }),
+    try
+        ok = bondy_listener_manager:suspend(normal),
+        ?assertEqual(
+            ok,
+            bondy_cert_manager:set_client_auth(
+                ct_mtls_suspended, client_auth(verify_peer, true)
+            )
+        ),
+        %% The status, not a refused connect: a reopened listener binds a
+        %% new port 0, so the old port refuses either way.
+        ?assertEqual(suspended, ranch:get_status(ct_mtls_suspended)),
+        ?assertEqual(
+            {error, econnrefused},
+            gen_tcp:connect({127, 0, 0, 1}, Port, [binary], 1000)
+        ),
+        ?assertEqual(ok, bondy_listener_manager:resume(normal)),
+        NewPort = ranch:get_port(ct_mtls_suspended),
+        ?assertEqual(mtls_expected(refused), mtls_answers(NewPort))
+    after
+        ok = bondy_listener_manager:stop(all)
+    end.
+
+-doc """
+A change runs to completion in the manager when its caller dies: the call is
+queued behind a suspended manager, the caller is killed, and once the manager
+runs the listener enforces the new settings.
+""".
+a_change_survives_its_caller(_Config) ->
+    _ = start_tls_listener(ct_mtls_orphan, #{
+        certfile => cert_fixture("ec.crt"), keyfile => cert_fixture("ec.pem")
+    }),
+    Manager = whereis(bondy_listener_manager),
+    try
+        ok = sys:suspend(Manager),
+        Caller = spawn(fun() ->
+            bondy_cert_manager:set_client_auth(
+                ct_mtls_orphan, client_auth(verify_peer, true)
+            )
+        end),
+        ok = await_queue_len(Manager, 1, 50),
+        true = exit(Caller, kill),
+        ok = sys:resume(Manager),
+        %% A system message, so answered after the queued call.
+        _ = sys:get_state(Manager),
+        ?assertEqual(
+            mtls_expected(refused),
+            mtls_answers(ranch:get_port(ct_mtls_orphan))
+        )
+    after
+        ok = bondy_listener_manager:stop(all)
+    end.
+
+-doc """
+A change to a listener that is not running is stored, and the listener
+enforces it when it starts.
+""".
+a_change_before_start_applies_at_start(_Config) ->
+    {ok, _} = application:ensure_all_started(ssl),
+    ok = bondy_config:set(listeners, [
+        {ct_mtls_later, #{
+            transport => tls,
+            protocol => wamp_rawsocket,
+            port => 0,
+            tls => #{
+                certfile => cert_fixture("ec.crt"),
+                keyfile => cert_fixture("ec.pem")
+            }
+        }}
+    ]),
+    ok = bondy_listener_manager:init(),
+    ok = bondy_cert_manager:init(),
+    ?assertEqual(
+        ok,
+        bondy_cert_manager:set_client_auth(
+            ct_mtls_later, client_auth(verify_peer, true)
+        )
+    ),
+    ok = bondy_listener_manager:start(normal),
+    try
+        ?assertEqual(
+            mtls_expected(refused), mtls_answers(ranch:get_port(ct_mtls_later))
+        )
+    after
+        ok = bondy_listener_manager:stop(all)
+    end.
+
+-doc """
+`tls.verify = verify_peer` with no `tls.fail_if_no_peer_cert` refuses a client
+without a certificate, after boot and after `rotate_listener`, and accepts one
+with a certificate from the configured client CA (ssl's server default).
+""".
+verify_peer_alone_refuses_a_client_without_a_certificate(_Config) ->
+    Port = start_tls_listener(ct_verify_peer_alone, #{
+        certfile => cert_fixture("ec.crt"),
+        keyfile => cert_fixture("ec.pem"),
+        cacertfile => cert_fixture("client_root.crt"),
+        verify => verify_peer
+    }),
+    try
+        ?assertEqual(mtls_expected(refused), mtls_answers(Port)),
+        ?assertEqual(
+            ok, bondy_cert_manager:rotate_listener(ct_verify_peer_alone)
+        ),
+        ?assertEqual(
+            mtls_expected(refused),
+            mtls_answers(ranch:get_port(ct_verify_peer_alone))
+        )
+    after
+        ok = bondy_listener_manager:stop(all)
+    end.
+
+-doc """
+No byte sequence of the private key appears in the log records of a TLS
+listener's start and rotation, in its `ranch_sup` child spec, or in the child
+specs `ranch_conns_sup_sup` builds from the rotated options when it restarts.
+""".
+no_key_material_reaches_logs_or_child_specs(_Config) ->
+    ok = logger:add_handler(
+        ct_key_capture, ?MODULE, #{config => #{capture => self()}}
+    ),
+    try
+        _ = start_tls_listener(ct_no_key, #{
+            certfile => cert_fixture("rsa_trad.crt"),
+            keyfile => cert_fixture("rsa_trad.pem")
+        }),
+        ?assertEqual(ok, bondy_cert_manager:rotate_listener(ct_no_key)),
+        {ok, RanchSpec} = supervisor:get_childspec(
+            ranch_sup, {ranch_listener_sup, ct_no_key}
+        ),
+        ListenerSup = ranch_server:get_listener_sup(ct_no_key),
+        {_, ConnsSupSup, _, _} = lists:keyfind(
+            ranch_conns_sup_sup, 1, supervisor:which_children(ListenerSup)
+        ),
+        true = exit(ConnsSupSup, kill),
+        ok = await_restarted(ListenerSup, ranch_conns_sup_sup, ConnsSupSup, 50),
+        {_, ConnsSupSup2, _, _} = lists:keyfind(
+            ranch_conns_sup_sup, 1, supervisor:which_children(ListenerSup)
+        ),
+        ConnsSpecs = [
+            Spec
+         || {Id, _, _, _} <- supervisor:which_children(ConnsSupSup2),
+            {ok, Spec} <- [supervisor:get_childspec(ConnsSupSup2, Id)]
+        ],
+        ?assertNotEqual([], ConnsSpecs),
+        %% The listener still serves after the restart.
+        _ = served_cert(ranch:get_port(ct_no_key), true),
+        ok = logger:remove_handler(ct_key_capture),
+        Logged = drain_logged([]),
+        ?assertNotEqual([], Logged),
+        Rendered = lists:flatten(
+            io_lib:format("~0p", [{Logged, RanchSpec, ConnsSpecs}])
+        ),
+        %% Slices of the private exponent and of the DER's last field (the
+        %% CRT coefficient): the modulus, at the front of the DER, is public
+        %% and the certificate carries it.
+        {ok, KeyPem} = file:read_file(cert_fixture("rsa_trad.pem")),
+        [{_, KeyDer, not_encrypted}] = public_key:pem_decode(KeyPem),
+        #'RSAPrivateKey'{privateExponent = D} =
+            public_key:der_decode('RSAPrivateKey', KeyDer),
+        Slices = [
+            decimal_bytes(binary:part(binary:encode_unsigned(D), 32, 24)),
+            decimal_bytes(binary:part(KeyDer, byte_size(KeyDer) - 24, 24)),
+            %% The exponent as a decoded `#'RSAPrivateKey'{}` prints it.
+            lists:sublist(integer_to_list(D), 20, 40)
+        ],
+        [?assertEqual(nomatch, string:find(Rendered, Slice)) || Slice <- Slices]
+    after
+        _ = logger:remove_handler(ct_key_capture),
+        ok = bondy_listener_manager:stop(all)
+    end.
+
+%% @private
+%% How `~0p` prints the bytes of a binary that is not text.
+decimal_bytes(Bin) ->
+    lists:flatten(lists:join(",", [integer_to_list(B) || <<B>> <= Bin])).
+
+%% @private
+await_restarted(Sup, Id, Old, Tries) ->
+    case lists:keyfind(Id, 1, supervisor:which_children(Sup)) of
+        {Id, Pid, _, _} when is_pid(Pid), Pid =/= Old ->
+            ok;
+        {Id, _, _, _} when Tries > 0 ->
+            timer:sleep(20),
+            await_restarted(Sup, Id, Old, Tries - 1)
+    end.
+
+%% @private
+drain_logged(Acc) ->
+    receive
+        {logged, Event} -> drain_logged([Event | Acc])
+    after 0 -> lists:reverse(Acc)
+    end.
+
+%% @private
+%% Whether the listener accepts a client presenting `Name`'s certificate, or
+%% none for `none`. A
+%% TLS 1.3 server refuses a client certificate after the client's handshake
+%% completes, so the refusal arrives as an alert on the first read; an
+%% accepted rawsocket client reads nothing, as the server waits for it.
+client_cert_answer(Port, Name, Sni) ->
+    Opts =
+        [{verify, verify_none}, {active, false}] ++
+            [
+                Opt
+             || Name =/= none,
+                Opt <- [
+                    {certfile, cert_fixture(Name ++ ".crt")},
+                    {keyfile, cert_fixture(Name ++ ".pem")}
+                ]
+            ] ++
+            [{server_name_indication, "localhost"} || Sni] ++
+            [{server_name_indication, disable} || not Sni],
+    case ssl:connect("localhost", Port, Opts, 5000) of
+        {error, {tls_alert, _}} ->
+            refused;
+        {ok, S} ->
+            Answer =
+                case ssl:recv(S, 0, 1000) of
+                    {error, timeout} -> accepted;
+                    {error, {tls_alert, _}} -> refused
+                end,
+            _ = ssl:close(S),
+            Answer
+    end.
+
+%% @private
+%% The certificate a client is served, with or without SNI.
+served_cert(Port, Sni) ->
+    {ok, S} = ssl:connect(
+        "localhost",
+        Port,
+        [{verify, verify_none}, {active, false}] ++
+            [{server_name_indication, "localhost"} || Sni] ++
+            [{server_name_indication, disable} || not Sni],
+        5000
+    ),
+    {ok, Der} = ssl:peercert(S),
+    ok = ssl:close(S),
+    Der.
+
+%% @private
+%% The leaf certificate of a fixture file.
+fixture_cert(File) ->
+    {ok, Pem} = file:read_file(cert_fixture(File)),
+    [{'Certificate', Der, not_encrypted} | _] = public_key:pem_decode(Pem),
+    Der.
+
+%% @private
+%% Starts one normal-phase TLS rawsocket listener with `Tls` as its `tls`
+%% block, through the manager, and answers its port.
+start_tls_listener(Name, Tls) ->
+    {ok, _} = application:ensure_all_started(ssl),
+    ok = bondy_config:set(listeners, [
+        {Name, #{
+            transport => tls,
+            protocol => wamp_rawsocket,
+            port => 0,
+            tls => Tls
+        }}
+    ]),
+    ok = bondy_listener_manager:init(),
+    ok = bondy_cert_manager:init(),
+    ok = bondy_listener_manager:start(normal),
+    ranch:get_port(Name).
+
+%% @private
+%% Every client of the mTLS cases: none, and one whose certificate the
+%% client CA `client_root.crt` issued; each with and without SNI.
+mtls_answers(Port) ->
+    [
+        {Client, Sni, client_cert_answer(Port, Client, Sni)}
+     || Client <- [none, "client_good"], Sni <- [true, false]
+    ].
+
+%% @private
+mtls_expected(NoCert) ->
+    [
+        {Client, Sni, Answer}
+     || {Client, Answer} <- [{none, NoCert}, {"client_good", accepted}],
+        Sni <- [true, false]
+    ].
+
+%% @private
+client_auth(Verify, Fail) ->
+    #{
+        verify => Verify,
+        fail_if_no_peer_cert => Fail,
+        cacertfile => cert_fixture("client_root.crt")
+    }.
+
+%% @private
+cert_fixture(File) ->
+    filename:join([filename:dirname(?FILE), "cert_fixtures", File]).
 
 splatted_cors_and_security_headers_reach_the_consumers(_Config) ->
     %% The render → splat → consumer boundary, which no other case spans: the
@@ -1285,6 +2052,9 @@ one_port_two_addresses(_Config) ->
 
 %% Logger handler. Matches on `alarm_name`, which only the connection-alarm
 %% reports carry, so the node's own logging does not reach the test process.
+log(Event, #{config := #{capture := Pid}}) ->
+    Pid ! {logged, Event},
+    ok;
 log(#{level := Level, msg := {report, #{alarm_name := Alarm}}}, Config) ->
     #{config := #{pid := Pid}} = Config,
     Pid ! {alarm_logged, Level, Alarm},
@@ -1472,6 +2242,58 @@ drain_spares_the_early_phase(_Config) ->
         {error, econnrefused},
         gen_tcp:connect({127, 0, 0, 1}, EarlyPort, [binary], 1000)
     ).
+
+listener_changes_run_one_at_a_time(_Config) ->
+    %% A `suspend/1` runs in the manager's process, so a busy manager holds
+    %% it: with the manager suspended the call waits in its queue and the
+    %% listener still accepts; once the manager runs, the call returns and
+    %% the listener refuses. A `suspend/1` that ran in the caller would
+    %% return at once and leave the queue empty.
+    ok = set_listener_env(ct_serial),
+    ok = bondy_config:set(listeners, [
+        {ct_serial, #{
+            transport => tcp, protocol => wamp_rawsocket, port => 0
+        }}
+    ]),
+    ok = bondy_listener_manager:init(),
+    {ok, L} = bondy_listener_manager:listener(ct_serial),
+    ok = bondy_listener:start(L),
+    Port = ranch:get_port(ct_serial),
+    Manager = whereis(bondy_listener_manager),
+    ok = sys:suspend(Manager),
+    Self = self(),
+    Caller = spawn_link(fun() ->
+        Self ! {suspended, self(), bondy_listener_manager:suspend(normal)}
+    end),
+    ok = await_queue_len(Manager, 1, 50),
+    receive
+        {suspended, Caller, Early} -> ct:fail({returned_early, Early})
+    after 200 -> ok
+    end,
+    {ok, Probe} = gen_tcp:connect({127, 0, 0, 1}, Port, [binary], 5000),
+    ok = gen_tcp:close(Probe),
+    ok = sys:resume(Manager),
+    receive
+        {suspended, Caller, Reply} -> ?assertEqual(ok, Reply)
+    after 5000 -> ct:fail(no_reply)
+    end,
+    ?assertMatch(
+        {error, econnrefused},
+        gen_tcp:connect({127, 0, 0, 1}, Port, [binary], 1000)
+    ),
+    ok = bondy_listener:stop(L).
+
+%% Polls until `Pid`'s queue holds `N` messages, every 20 ms.
+await_queue_len(Pid, N, Tries) ->
+    case erlang:process_info(Pid, message_queue_len) of
+        {message_queue_len, N} ->
+            ok;
+        {message_queue_len, _} when Tries > 0 ->
+            timer:sleep(20),
+            await_queue_len(Pid, N, Tries - 1);
+        {message_queue_len, Len} ->
+            {queue_len, Len}
+    end.
 
 await_closed_ends_with_the_last_connection(_Config) ->
     %% `bondy_router_app:prep_stop/1' waits on this after suspending `normal'.

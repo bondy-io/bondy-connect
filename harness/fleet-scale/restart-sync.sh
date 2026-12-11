@@ -77,7 +77,7 @@ evalf() {
     local IP; IP=$(ip_of "$M")
     local B64; B64=$(base64 < "$F" | tr -d '\n')
     fly ssh console -a $APP --machine "$M" \
-        -C "sh -c 'echo $B64 | base64 -d > /tmp/probe.erl; env BONDY_ERL_NODENAME=bondy@$IP /bondy/bin/bondy-connect eval \"\$(cat /tmp/probe.erl)\"'" \
+        -C "sh -c 'echo $B64 | base64 -d > /tmp/probe.erl; env HOME=/bondy BONDY_ERL_NODENAME=bondy@$IP /bondy/bin/bondy-connect eval \"\$(cat /tmp/probe.erl)\"'" \
         2>&1 < /dev/null | tr -d '\r' | grep -vE '^\s*$|^Connecting to'
 }
 sh_on() {

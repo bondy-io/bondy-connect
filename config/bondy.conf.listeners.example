@@ -214,16 +214,15 @@
 ##   - a comma separated list of: 1.2, 1.3
 # listeners.$name.tls.versions = 1.2, 1.3
 
-## TLS peer verification mode. Set to verify_peer to request client
-## certificates (mTLS). On its own verify_peer only REQUESTS one: a client
-## presenting none still connects. Set fail_if_no_peer_cert below as well to
-## require it.
+## TLS peer verification mode. Set to verify_peer to require client
+## certificates (mTLS), checked against tls.cacertfile. A client presenting
+## none is refused unless fail_if_no_peer_cert below is off.
 ## Acceptable values:
 ##   - one of: verify_peer, verify_none
 # listeners.$name.tls.verify = verify_none
 
-## Whether a client that presents no certificate is rejected. Only meaningful
-## together with tls.verify = verify_peer.
+## Whether a client that presents no certificate is rejected. Defaults to on
+## with tls.verify = verify_peer and off with verify_none.
 ## Acceptable values:
 ##   - on or off
 # listeners.$name.tls.fail_if_no_peer_cert = off
@@ -280,7 +279,8 @@
 # listeners.$name.http.max_authorization_header_value_length = 4096
 
 ## HTTP/2 only: maximum number of concurrent streams a single client
-## connection may have open.
+## connection may have open. A request is a stream, and so is a WebSocket,
+## so this is also the number of WAMP sessions one connection can carry.
 ## Acceptable values:
 ##   - an integer
 # listeners.$name.http.max_concurrent_streams = 100
@@ -300,6 +300,13 @@
 ## Acceptable values:
 ##   - an integer
 # listeners.$name.http.max_empty_lines = 5
+
+## HTTP/2 only: maximum size of a request's header list, in bytes, counted
+## as name + value + 32 per field. A larger header list resets the stream.
+## Raise it for clients that send large bearer tokens or cookies.
+## Acceptable values:
+##   - an integer between 1 and 4294967295
+# listeners.$name.http.max_header_list_size = 32768
 
 ## Maximum length of a header name, in bytes.
 ## Acceptable values:
@@ -352,6 +359,11 @@
 ## preference; on a plaintext listener listing 2 enables the HTTP/2
 ## prior-knowledge and Upgrade paths. SSE and long-poll behave identically
 ## on both versions. Set 1.1 alone to switch HTTP/2 off for a listener.
+## A listener that lists 2 and has a WebSocket service serves WebSocket on
+## HTTP/2 too. One HTTP/2 connection then carries up to
+## listeners.$name.http.max_concurrent_streams WebSockets, each a session of
+## its own, so listeners.$name.max_connections limits connections and not
+## sessions.
 ## Acceptable values:
 ##   - a comma separated list drawn from: 1.1, 2
 # listeners.$name.http.versions = 2, 1.1

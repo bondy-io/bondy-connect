@@ -244,6 +244,65 @@ funny_2_test(_) ->
     },
     200 = mops:eval(<<"{{defaults.foobar.value}}">>, Ctxt).
 
+%% `rename/2` moves a present key and leaves an absent key absent. So an API
+%% specification can forward an optional query parameter as an optional KWArg
+%% under another name.
+rename_moves_a_present_key_test(_) ->
+    Ctxt = #{~"q" => #{~"_limit" => ~"5", ~"_cursor" => ~"abc", ~"x" => 1}},
+    ?assertEqual(
+        #{~"limit" => ~"5", ~"cursor" => ~"abc"},
+        mops:eval(
+            ~"{{q |> with([_limit,_cursor]) |> rename(_limit, limit) |> rename(_cursor, cursor)}}",
+            Ctxt
+        )
+    ).
+
+rename_leaves_an_absent_key_absent_test(_) ->
+    ?assertEqual(
+        #{},
+        mops:eval(
+            ~"{{q |> with([_limit,_cursor]) |> rename(_limit, limit) |> rename(_cursor, cursor)}}",
+            #{~"q" => #{~"x" => 1}}
+        )
+    ).
+
+rename_replaces_the_new_key_test(_) ->
+    ?assertEqual(
+        #{~"b" => 1},
+        mops:eval(~"{{m |> rename(a, b)}}", #{~"m" => #{~"a" => 1, ~"b" => 2}})
+    ),
+    ?assertEqual(
+        #{~"a b" => 1},
+        mops:eval(~"{{m |> rename('a', 'a b')}}", #{~"m" => #{~"a" => 1}})
+    ).
+
+%% A map not known yet defers the rename with it.
+rename_defers_with_its_map_test(_) ->
+    Proxy = mops:eval(
+        ~"{{m |> rename(a, b)}}", #{~"m" => mops:proxy()}
+    ),
+    ?assert(mops:is_proxy(Proxy)),
+    ?assertEqual(#{~"b" => 1}, mops:eval(Proxy, #{~"m" => #{~"a" => 1}})).
+
+%% A key read from the context is refused: which entry moves must not depend
+%% on the request.
+rename_takes_literal_keys_only_test(_) ->
+    ?assertError(
+        {invalid_expression, _},
+        mops:eval(
+            ~"{{m |> rename(a)}}", #{~"m" => #{~"a" => 1}}
+        )
+    ),
+    [
+        ?assertError(
+            {invalid_expression, _},
+            mops:eval(~"{{m |> rename(a, {{k}})}}", #{
+                ~"m" => #{~"a" => 1}, ~"k" => K
+            })
+        )
+     || K <- [mops:proxy(), ~"z"]
+    ].
+
 with_1_test(_) ->
     Ctxt = #{
         <<"foo">> => #{

@@ -19,10 +19,9 @@ jepsen_release_name := "bondy_mst_jepsen_release"
 jepsen_release_vsn := "0.4.0"
 
 # Release knobs. Override per invocation (`just release profile=dev`) or, for
-# the node name and cookie, from the environment.
+# the node name, from the environment.
 profile := "prod"
 erl_nodename := env("BONDY_ERL_NODENAME", "bondy@127.0.0.1")
-erl_cookie := env("BONDY_ERL_DISTRIBUTED_COOKIE", "bondy")
 
 # EVERY rebar3 invocation goes through this. Both halves are load-bearing.
 #
@@ -54,7 +53,7 @@ erl_cookie := env("BONDY_ERL_DISTRIBUTED_COOKIE", "bondy")
 rebar := "env -u CFLAGS -u CXXFLAGS -u CPPFLAGS -u LDFLAGS -u LDLIBS CMAKE_POLICY_VERSION_MINIMUM=3.5 rebar3"
 
 # codespell arguments, shared by `spellcheck` and `spellfix`.
-spell_args := "-S _build -S doc -S .git -S '*.pdf,*.min.js,*/bench/deps,*/dag_cbor_fixtures,*/isabelle/afp,*/jepsen*/store,package-lock.json' -L applys,nd,accout,mattern,pres,fo,notin,alow,edn,ans,ane,queueus,caf,datas,abd,fpr,rever,refreshin,interm,statics,juxt,unparseable,disjointness,implementors,optin,unstalls,finall"
+spell_args := "-S _build -S doc -S .git -S '*.pdf,*.min.js,*/bench/deps,*/dag_cbor_fixtures,*/isabelle/afp,*/jepsen*/store,package-lock.json' -L applys,nd,accout,mattern,pres,fo,notin,alow,edn,ans,ane,queueus,caf,datas,abd,fpr,rever,refreshin,interm,statics,juxt,unparseable,disjointness,implementors,optin,unstalls,finall,timout,tru"
 
 # Show every recipe.
 default:
@@ -367,7 +366,6 @@ prodrun:
     {{rebar}} as prod release
     RELX_REPLACE_OS_VARS=true \
       BONDY_ERL_NODENAME={{erl_nodename}} \
-      BONDY_ERL_DISTRIBUTED_COOKIE={{erl_cookie}} \
       _build/prod/rel/bondy-connect/bin/bondy-connect console
 
 # Exercises the artefact operators actually receive, not the build tree.
@@ -375,7 +373,6 @@ prodrun:
 # Build the release tarball, unpack it, open a console on the unpacked copy.
 prodtarrun: release-tar
     BONDY_ERL_NODENAME={{erl_nodename}} \
-      BONDY_ERL_DISTRIBUTED_COOKIE={{erl_cookie}} \
       _build/tar/bin/bondy-connect console
 
 # -----------------------------------------------------------------------------
@@ -492,7 +489,6 @@ docker-run-prod:
     docker run \
       --rm \
       -e BONDY_ERL_NODENAME=bondy1@127.0.0.1 \
-      -e BONDY_ERL_DISTRIBUTED_COOKIE=bondy \
       -p 18080:18080 \
       -p 18081:18081 \
       -p 18082:18082 \
@@ -1205,8 +1201,8 @@ perf-lg-destroy:
     fly apps destroy bondy-perf-lg --yes
 
 
-# Delete every CT run in _build/test/logs but the newest, whether that is a
-# serial run (ct_run.<node>.<time>) or a sharded one (ct_shards.<time>)
+# A run is serial (ct_run.<node>.<time>) or sharded (ct_shards.<time>).
+# Delete every CT run in _build/test/logs but the newest
 purge:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -1218,3 +1214,60 @@ purge:
     for d in $old "${stale[@]}"; do rm -rf "$d"; done
     [ -L last ] && [ ! -e last ] && rm -f last
     echo "kept: $(for r in "${runs[@]}"; do echo "${r: -19} $r"; done | sort -r | head -1 | cut -d' ' -f2)"
+
+# Run every purge-* recipe, then purge (CT logs)
+purge-all: purge-jepsen purge-isabelle purge-quint purge-claude purge
+
+# Delete Jepsen build output and test scratch (runs jepsen-clean)
+purge-jepsen: jepsen-clean
+
+# Keeps etc/ and jedit/ (the user's settings); the next `isabelle build`
+# rebuilds the heaps.
+# Delete Isabelle session heaps and generated documents under ~/.isabelle
+purge-isabelle:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    shopt -s nullglob
+    for d in "$HOME"/.isabelle/Isabelle*/{heaps,browser_info}; do
+        echo "removing $d"; rm -rf "$d"
+    done
+
+# quint-tlc-* holds TLC's state queue and fingerprints (Quint's tlc.js);
+# quint-veil-* and quint-proof-audit-* hold veil runs. Refuses while a quint
+# or TLC process runs, because removing its directory breaks the run.
+# Delete proofs/quint/_apalache-out and Quint's directories under TMPDIR
+purge-quint:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # Not plain 'quint': this script's own path ends in purge-quint.
+    if pgrep -f 'quint (verify|run|test|compile)|tla2tools|apalache' >/dev/null; then
+        echo "a quint or TLC process is running; not purging" >&2; exit 1
+    fi
+    shopt -s nullglob
+    tmp="${TMPDIR:-/tmp}"
+    for d in proofs/quint/_apalache-out "${tmp%/}"/quint-{tlc,veil,proof-audit}-*; do
+        echo "removing $d"; rm -rf "$d"
+    done
+
+# They live under /tmp/claude-<uid>/<path with / as ->. Covers sessions
+# opened here and from ../bondy, the repository's former path. A session
+# directory with a file written in the last 60 minutes is kept, because a
+# running session still writes there. Transcripts and memory under ~/.claude
+# are not touched.
+# Delete Claude Code scratchpads and task output for this repository
+purge-claude:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    root="/tmp/claude-$(id -u)"
+    for p in "{{justfile_directory()}}" "$(dirname "{{justfile_directory()}}")/bondy"; do
+        key="$root/$(printf '%s' "$p" | sed 's|[^A-Za-z0-9]|-|g')"
+        [ -d "$key" ] || continue
+        for s in "$key"/*; do
+            [ -e "$s" ] || continue
+            if [ -n "$(find "$s" -mmin -60 -print -quit 2>/dev/null)" ]; then
+                echo "kept (active): $s"
+            else
+                echo "removing $s"; rm -rf "$s"
+            fi
+        done
+    done

@@ -18,6 +18,9 @@ outbound WAMP messages.
 -include("bondy_security.hrl").
 
 -define(SHUTDOWN_TIMEOUT, 5000).
+%% How long a connection may go without a session when its listener sets no
+%% `auth_timeout`, in milliseconds.
+-define(AUTH_TIMEOUT, 30000).
 -define(IS_TRANSPORT(X),
     (X =:= ws orelse X =:= raw orelse X =:= http_sse orelse X =:= http_longpoll)
 ).
@@ -30,15 +33,15 @@ outbound WAMP messages.
     auth_timestamp :: integer() | undefined,
     state_name :: state_name(),
     context :: bondy_context:t() | undefined,
-    %% per-session message-throttle bucket, created at session open when
-    %% message throttling is enabled (else `undefined`). Held here so the
-    %% per-message path never reads config.
-    msg_limiter :: bondy_rate_limit:session_limiter(),
+    %% The session's message limiter (`bondy_rate_limit:new_session_limiter/1`),
+    %% set when the session is established.
+    msg_limiter :: bondy_rate_limit:session_limiter() | undefined,
     %% The listener this connection arrived on (the ranch/cowboy ref),
     %% handed in through the init opts by the connection handlers — the
-    %% listener-scope dimension of the rate-limit chain. `undefined` for
-    %% transports that do not thread it (the HTTP transport session).
-    listener :: atom() | binary() | undefined,
+    %% listener-scope dimension of the rate-limit chain, and the listener
+    %% whose `auth_fence` setting applies (`bondy_auth:security_fence/2`).
+    %% `undefined` when the caller of `init/3` names none.
+    listener :: atom() | undefined,
     %% The largest encoded message the peer accepts, in octets: the LENGTH a
     %% RawSocket client announces in its handshake. `infinity` for carriers
     %% where the peer announces no limit (WebSocket, HTTP).
@@ -50,7 +53,13 @@ outbound WAMP messages.
     %% sends, so a chunk can arrive at any time after the call ended, and no
     %% message marks the last one. Call and invocation ids are separate
     %% number spaces, hence the tag.
-    abandoned = #{} :: #{{call | invocation, id()} => true}
+    abandoned = #{} :: #{{call | invocation, id()} => true},
+    %% The Erlang monotonic time, in milliseconds, by which the connection
+    %% must have a session: `init/3' sets it from the listener's
+    %% `auth_timeout', or takes it from its options (`auth_deadline/1'). `start_auth_timer/1' arms `auth_tref' for it, and the
+    %% WELCOME cancels it.
+    auth_deadline = infinity :: integer() | infinity,
+    auth_tref :: reference() | undefined
 }).
 
 -type state() :: #wamp_state{} | undefined.
@@ -79,8 +88,6 @@ the connection handler before this layer sees them, so no
 -ifdef(TEST).
 %% Exported for regression testing of the generic pre-auth ABORT.
 -export([abort_message/1]).
-%% Exported for testing the inbound throttle.
--export([throttle/2]).
 -endif.
 
 %% API
@@ -94,6 +101,10 @@ the connection handler before this layer sees them, so no
 -export([handle_inbound/2]).
 -export([handle_outbound/2]).
 -export([set_auth_claims/2]).
+-export([auth_deadline/1]).
+-export([auth_timer/1]).
+-export([start_auth_timer/1]).
+-export([handle_auth_timeout/2]).
 -export([terminate/1]).
 -export([validate_subprotocol/1]).
 -export([update_process_metadata/1]).
@@ -171,6 +182,73 @@ HELLO processing.
 set_auth_claims(Claims, #wamp_state{} = St) ->
     St#wamp_state{auth_claims = Claims}.
 
+-doc """
+The Erlang monotonic time, in milliseconds, by which a connection that starts
+now on `Listener` must have a session, from the listener's `auth_timeout`.
+`init/3` uses it unless its options carry `auth_deadline`: the RawSocket handler
+reads it once the socket is ready (after the TLS handshake and the PROXY header,
+which have their own limits) and before the RawSocket handshake.
+""".
+-spec auth_deadline(Listener :: atom()) -> integer() | infinity.
+
+auth_deadline(Listener) when is_atom(Listener) ->
+    %% A listener the manager does not hold (one a test started on its own)
+    %% and a connection that names none get the default.
+    Timeout =
+        case bondy_listener_manager:listener(Listener) of
+            {ok, #{auth_timeout := T}} -> T;
+            {ok, #{}} -> ?AUTH_TIMEOUT;
+            {error, not_found} -> ?AUTH_TIMEOUT
+        end,
+    case Timeout of
+        infinity -> infinity;
+        Ms when is_integer(Ms) -> erlang:monotonic_time(millisecond) + Ms
+    end.
+
+-doc """
+A timer that sends the calling process `{timeout, Ref, auth_timeout}` at
+`Deadline`, or `undefined` for no deadline.
+""".
+-spec auth_timer(integer() | infinity) -> reference() | undefined.
+
+auth_timer(infinity) ->
+    undefined;
+auth_timer(Deadline) when is_integer(Deadline) ->
+    erlang:start_timer(Deadline, self(), auth_timeout, [{abs, true}]).
+
+-doc """
+Arms the timer for the deadline `init/3` set. The calling process receives
+`{timeout, Ref, auth_timeout}` when the deadline passes, and hands `Ref` to
+`handle_auth_timeout/2`. Call it from the process that runs the connection:
+the WebSocket handler runs `init/3` in another process.
+""".
+-spec start_auth_timer(state()) -> state().
+
+start_auth_timer(#wamp_state{auth_deadline = Deadline} = St) ->
+    St#wamp_state{auth_tref = auth_timer(Deadline)}.
+
+-doc """
+Handles the timer `start_auth_timer/1` armed. While the connection has no
+session the result is the ABORT `wamp.error.timeout` to send before the
+connection closes. A timer the WELCOME cancelled can still have delivered its
+message; that `Ref` is not the current one and the result is `{noreply, _}`
+(`bondy_wamp_auth_timeout_SUITE`).
+""".
+-spec handle_auth_timeout(reference(), state()) ->
+    {noreply, state()} | {stop, Reason :: any(), [iodata()], state()}.
+
+handle_auth_timeout(Ref, #wamp_state{auth_tref = Ref} = St) when
+    is_reference(Ref)
+->
+    ?LOG_INFO(#{
+        description => "Closing a connection that has no session",
+        reason => auth_timeout,
+        state_name => St#wamp_state.state_name
+    }),
+    stop(auth_timeout, St#wamp_state{auth_tref = undefined});
+handle_auth_timeout(Ref, #wamp_state{} = St) when is_reference(Ref) ->
+    {noreply, St}.
+
 -spec terminate(state()) -> ok.
 
 terminate(#wamp_state{context = undefined}) ->
@@ -245,6 +323,11 @@ handle_inbound(Data, St) ->
             stop(Reason, St);
         _:badarg ->
             stop(decoding_error, St);
+        _:{invalid_uri, _, #{request_id := undefined}} ->
+            %% The message has no request id for an ERROR to answer, so the
+            %% invalid URI is a protocol error (WAMP §2.3.3). The ABORT omits
+            %% the URI: the session can be unauthenticated.
+            stop({protocol_violation, <<"An invalid URI was received.">>}, St);
         _:{invalid_uri, Uri, ReqInfo} ->
             #{request_type := ReqType, request_id := ReqId} = ReqInfo,
             Error = bondy_wamp_message:error(
@@ -256,10 +339,9 @@ handle_inbound(Data, St) ->
                 #{}
             ),
             Bin = bondy_wamp_encoding:encode(Error, encoding(St)),
-            %% TODO Shouldn't we stop here?
-            %% At the moment messages contain only one message as we do not yet
-            %% support batched encoding, when/if we enable support for batched
-            %% we need to continue processing the additional messages
+            %% The request has an id, so it gets an ERROR and the session
+            %% goes on. A frame holds one message (batched encoding is not
+            %% supported), so no later message is lost here.
             {reply, [Bin], St};
         _:{validation_failed, _, _} = Reason ->
             stop(Reason, St);
@@ -299,20 +381,17 @@ handle_outbound(
 ) ->
     Ctxt0 = St0#wamp_state.context,
     St1 = update_context(bondy_context:reset(Ctxt0), St0),
-    Bin = bondy_wamp_encoding:encode(M, encoding(St1)),
-    Size = erlang:iolist_size(Bin),
 
-    case fits(Size, St1) of
-        true ->
+    case sendable(M, St1) of
+        {ok, Bin, Size} ->
             ok = notify(M, Size, St1),
             {ok, Bin, St1};
-        false ->
+        {refused, Reason} ->
             %% The dealer ends the call, so no new chunk is sent, and
             %% `abandoned' drops the ones already on their way. The
             %% caller gets only the chunks before this one, then the ERROR.
-            ok = log_payload_size_exceeded(M, Size, St1),
             ok = bondy_dealer:abandon_call(CallId, St1#wamp_state.context),
-            Error = payload_size_exceeded_error(?CALL, CallId),
+            Error = refusal_error(Reason, ?CALL, CallId),
             ErrorBin = bondy_wamp_encoding:encode(Error, encoding(St1)),
             ok = notify(Error, erlang:iolist_size(ErrorBin), St1),
             St2 = abandon({call, CallId}, St1),
@@ -327,19 +406,12 @@ handle_outbound(#error{request_type = ?CALL, request_id = CallId} = M, St0) ->
     St1 = update_context(bondy_context:reset(Ctxt0), St0),
     encode_call_reply(M, CallId, St1);
 handle_outbound(#event{} = M, St) ->
-    Bin = bondy_wamp_encoding:encode(M, encoding(St)),
-    Size = erlang:iolist_size(Bin),
-
-    case fits(Size, St) of
-        true ->
+    case sendable(M, St) of
+        {ok, Bin, Size} ->
             ok = notify(M, Size, St),
             {ok, Bin, St};
-        false ->
-            %% WAMP RawSocket: a Router MUST NOT send a message larger than
-            %% the Client's LENGTH. The event is dropped for this subscriber
-            %% only.
-            ok = log_payload_size_exceeded(M, Size, St),
-            ok = bondy_telemetry:wamp_dropped(payload_size_exceeded, event),
+        {refused, _} ->
+            %% The event is dropped for this subscriber only.
             {ok, St}
     end;
 handle_outbound(#invocation{request_id = InvocationId}, St) when
@@ -347,14 +419,11 @@ handle_outbound(#invocation{request_id = InvocationId}, St) when
 ->
     {ok, St};
 handle_outbound(#invocation{request_id = InvocationId} = M, St) ->
-    Bin = bondy_wamp_encoding:encode(M, encoding(St)),
-    Size = erlang:iolist_size(Bin),
-
-    case fits(Size, St) of
-        true ->
+    case sendable(M, St) of
+        {ok, Bin, Size} ->
             ok = notify(M, Size, St),
             {ok, Bin, St};
-        false ->
+        {refused, Reason} ->
             %% The callee never sees this INVOCATION. Its session answers it
             %% with an ERROR, which the dealer returns to the caller the way
             %% it returns any callee ERROR, and drops the later chunks of a
@@ -362,8 +431,7 @@ handle_outbound(#invocation{request_id = InvocationId} = M, St) ->
             %% running the invocation, so it is interrupted; one that got
             %% none ignores the INTERRUPT, as it does any INTERRUPT for an
             %% invocation it has finished.
-            ok = log_payload_size_exceeded(M, Size, St),
-            Error = payload_size_exceeded_error(?INVOCATION, InvocationId),
+            Error = refusal_error(Reason, ?INVOCATION, InvocationId),
             {ok, Ctxt} = bondy_router:route(Error, St#wamp_state.context),
             St1 = abandon({invocation, InvocationId}, update_context(Ctxt, St)),
             Roles = bondy_context:roles(Ctxt),
@@ -561,28 +629,49 @@ handle_inbound_messages(
     Reason = <<"You need to establish a session first.">>,
     stop({protocol_violation, Reason}, St);
 handle_inbound_messages(
-    [H | T],
+    [M | _],
     #wamp_state{state_name = established, context = #{session := _}} = St,
+    _
+) when
+    is_record(M, welcome);
+    is_record(M, challenge);
+    is_record(M, published);
+    is_record(M, subscribed);
+    is_record(M, unsubscribed);
+    is_record(M, event);
+    is_record(M, result);
+    is_record(M, registered);
+    is_record(M, unregistered);
+    is_record(M, invocation);
+    is_record(M, interrupt)
+->
+    %% WAMP "Protocol Violations": a message that no client role sends.
+    Reason = <<"You've sent a message that only a router sends.">>,
+    stop({protocol_violation, Reason}, St);
+handle_inbound_messages(
+    [H | T],
+    #wamp_state{state_name = established, context = #{session := _}} = St0,
     Acc
 ) ->
     %% Opt-in: per-session throttle for flood-prone verbs before routing.
-    case msg_throttle(H, St) of
-        allow ->
+    case msg_throttle(H, St0) of
+        {allow, St} ->
             case bondy_router:forward(H, St#wamp_state.context) of
                 {ok, Ctxt} ->
                     handle_inbound_messages(T, update_context(Ctxt, St), Acc);
                 {reply, M, Ctxt} ->
                     Bin = bondy_wamp_encoding:encode(M, encoding(St)),
+                    ok = notify(M, erlang:iolist_size(Bin), St),
                     handle_inbound_messages(
                         T, update_context(Ctxt, St), [Bin | Acc]
                     );
                 {stop, #abort{} = M, Ctxt} ->
                     stop(M, Acc, update_context(Ctxt, St))
             end;
-        {throttled, ErrorMsg} ->
+        {throttled, ErrorMsg, St} ->
             Bin = bondy_wamp_encoding:encode(ErrorMsg, encoding(St)),
             handle_inbound_messages(T, St, [Bin | Acc]);
-        drop ->
+        {drop, St} ->
             handle_inbound_messages(T, St, Acc)
     end;
 handle_inbound_messages(_, #wamp_state{state_name = shutting_down} = St, _) ->
@@ -673,7 +762,8 @@ open_session(Extra, St0) when is_map(Extra) ->
             authrole => Authrole,
             authroles => Authroles,
             transport_type => maps:get(transport_type, Ctxt0, undefined),
-            transport_id => maps:get(transport_id, Ctxt0, undefined)
+            transport_id => maps:get(transport_id, Ctxt0, undefined),
+            encoding => encoding(St0)
         },
 
         Result = bondy_session_manager:open(SessionId0, RealmUri, Properties),
@@ -688,9 +778,17 @@ open_session(Extra, St0) when is_map(Extra) ->
 
         SessionInfo = bondy_session:to_external(Session),
 
+        %% `wamp-scram` returns the server signature as `verifier`, which the
+        %% client checks to authenticate the router. It is sent in this
+        %% WELCOME only and is not kept in the session.
+        AuthExtra = maps:merge(
+            maps:get(authextra, SessionInfo), maps:with([verifier], Extra)
+        ),
+
         Welcome = bondy_wamp_message:welcome(
             SessionId,
             SessionInfo#{
+                authextra => AuthExtra,
                 realm => RealmUri,
                 agent => bondy_router:agent(),
                 roles => bondy_router:roles()
@@ -715,11 +813,11 @@ open_session(Extra, St0) when is_map(Extra) ->
 
         ok = bondy_router_peer:set_process_metadata(Meta, LogKeys),
 
-        %% resolve the per-session message-throttle bucket chain ONCE,
-        %% now that the session is open (or `undefined` if message
-        %% throttling is off at every scope).
+        %% The session's message limiter, now that the session is open. It
+        %% re-reads its budgets every few seconds (`bondy_rate_limit`).
         {reply, [Bin], St1#wamp_state{
             state_name = established,
+            auth_tref = cancel_auth_timer(St1#wamp_state.auth_tref),
             msg_limiter = bondy_rate_limit:new_session_limiter(#{
                 listener => St1#wamp_state.listener,
                 realm => RealmUri
@@ -781,7 +879,7 @@ maybe_auth_challenge(
     Ctxt = bondy_context:set_authid(Ctxt1, Authid),
     St1 = update_context(Ctxt, St0),
 
-    Opts = #{claims => Claims},
+    Opts = #{claims => Claims, listener => St0#wamp_state.listener},
 
     case
         bondy_auth:init(
@@ -812,7 +910,9 @@ maybe_auth_challenge(enabled, #{authid := UserId} = Details, Realm, St0) ->
 
     ReqMethods = maps:get(authmethods, Details, []),
 
-    case bondy_auth:init(SessionId, Realm, UserId, Roles, SourceIP) of
+    Opts = #{listener => St1#wamp_state.listener},
+
+    case bondy_auth:init(SessionId, Realm, UserId, Roles, SourceIP, Opts) of
         {ok, AuthCtxt} ->
             St2 = St1#wamp_state{auth_context = AuthCtxt},
 
@@ -842,7 +942,9 @@ maybe_auth_challenge(_, Details, Realm, St0) ->
     Roles = [<<"anonymous">>],
     SourceIP = bondy_context:source_ip(Ctxt),
 
-    case bondy_auth:init(SessionId, Realm, anonymous, Roles, SourceIP) of
+    Opts = #{listener => St1#wamp_state.listener},
+
+    case bondy_auth:init(SessionId, Realm, anonymous, Roles, SourceIP, Opts) of
         {ok, AuthCtxt} ->
             St = St1#wamp_state{auth_context = AuthCtxt},
             auth_challenge(?WAMP_ANON_AUTH, St);
@@ -855,14 +957,13 @@ maybe_auth_challenge(_, Details, Realm, St0) ->
 %% the requested role, or without a source for the requested methods. The
 %% reply must be the one an existing user gets, so the reason is only logged.
 %% When the client asked for a password method the realm enables, the reply is
-%% a decoy challenge (`bondy_auth:decoy/5`); otherwise it is the generic ABORT.
+%% a decoy challenge (`bondy_auth:decoy/7`); otherwise it is the generic ABORT.
 %% A request naming no method the realm enables is refused the same way for
 %% every user, so that refusal keeps its specific message.
 refuse_user(Reason, Realm, St0) ->
     Ctxt = St0#wamp_state.context,
-    ReqMethods = maps:get(
-        authmethods, bondy_context:request_details(Ctxt), []
-    ),
+    Details = bondy_context:request_details(Ctxt),
+    ReqMethods = maps:get(authmethods, Details, []),
     RealmMethods = bondy_realm:authmethods(Realm),
     Enabled = [M || M <- ReqMethods, lists:member(M, RealmMethods)],
     Password = [
@@ -884,8 +985,10 @@ refuse_user(Reason, Realm, St0) ->
                 bondy_context:session_id(Ctxt),
                 Realm,
                 bondy_context:authid(Ctxt),
+                authroles(Details),
                 Method,
-                bondy_context:source_ip(Ctxt)
+                bondy_context:source_ip(Ctxt),
+                #{listener => St0#wamp_state.listener}
             ),
             auth_challenge(Method, St0#wamp_state{auth_context = Decoy});
         {_, []} ->
@@ -894,7 +997,7 @@ refuse_user(Reason, Realm, St0) ->
 
 %% @private
 authroles(Details) ->
-    case maps:get('x_authroles', Details, undefined) of
+    case maps:get('_authroles', Details, undefined) of
         undefined ->
             case maps:get(authrole, Details, undefined) of
                 undefined ->
@@ -910,7 +1013,7 @@ authroles(Details) ->
             List;
         _ ->
             Reason =
-                <<"The value for 'x_authroles' is invalid. It should be a list of groupnames.">>,
+                <<"The value for '_authroles' is invalid. It should be a list of groupnames.">>,
             throw({protocol_violation, Reason})
     end.
 
@@ -1016,11 +1119,11 @@ handle_hello(#hello{realm_uri = Uri} = M, St0) ->
 
 %% @private
 %% Per-source-IP inbound throttle for the handshake / auth classes. Delegates to
-%% the shared `bondy_rate_limit` policy (off by default; never raises).
+%% the shared `bondy_rate_limit` policy (off by default).
 %% The realm dimension is the context's realm where one has been named
 %% (`auth` fires after HELLO, so it carries one; `handshake` fires
 %% before, so it is `undefined` and the realm scope stays out of its
-%% chain — ruling R3).
+%% chain).
 throttle(Class, #wamp_state{} = St) ->
     {IP, _Port} = peer(St),
     bondy_rate_limit:throttle(Class, IP, #{
@@ -1030,11 +1133,11 @@ throttle(Class, #wamp_state{} = St) ->
 
 %% @private
 %% opt-in per-session throttle for the flood-prone verbs
-%% (CALL/PUBLISH/SUBSCRIBE/REGISTER), keyed by session id. Returns `allow`,
-%% `{throttled, ErrorMsg}` (a WAMP ERROR to return), or `drop` (throttled but the
-%% verb expects no reply — an unacknowledged PUBLISH). Non-throttled verbs (and
-%% the whole feature when disabled) short-circuit to `allow` with a single map
-%% read. Message throttling has its own opt-in flag on top of the master switch.
+%% (CALL/PUBLISH/SUBSCRIBE/REGISTER), keyed by session id. Returns
+%% `{allow, St}`, `{throttled, ErrorMsg, St}` (a WAMP ERROR to return), or
+%% `{drop, St}` (throttled but the verb expects no reply — an unacknowledged
+%% PUBLISH), with `St` holding the limiter `bondy_rate_limit:allow_session/1`
+%% returned. Other verbs are `{allow, St}` unchanged.
 msg_throttle(#call{} = M, St) ->
     do_msg_throttle(M, St, reply);
 msg_throttle(#subscribe{} = M, St) ->
@@ -1048,24 +1151,25 @@ msg_throttle(#publish{options = Opts} = M, St) ->
             _ -> noreply
         end,
     do_msg_throttle(M, St, Reply);
-msg_throttle(_M, _St) ->
-    allow.
+msg_throttle(_M, St) ->
+    {allow, St}.
 
 %% @private
-do_msg_throttle(M, #wamp_state{msg_limiter = Limiter}, Reply) ->
-    %% Hot path: a field read + (only when enabled) an atomics consume. No
-    %% config read per message — the bucket was resolved once at session open.
-    case bondy_rate_limit:allow_session(Limiter) of
+do_msg_throttle(M, #wamp_state{msg_limiter = Limiter0} = St0, Reply) ->
+    {Verdict, Limiter} = bondy_rate_limit:allow_session(Limiter0),
+    St = St0#wamp_state{msg_limiter = Limiter},
+    case Verdict of
         ok ->
-            allow;
+            {allow, St};
         throttled when Reply == reply ->
             Details = #{
                 message => <<"Rate limited. Please slow down and retry.">>
             },
             {throttled,
-                bondy_wamp_message:error_from(M, Details, ?WAMP_UNAVAILABLE)};
+                bondy_wamp_message:error_from(M, Details, ?WAMP_UNAVAILABLE),
+                St};
         throttled ->
-            drop
+            {drop, St}
     end.
 
 %% =============================================================================
@@ -1174,6 +1278,8 @@ abort_message({rate_limited, _Class}) ->
         service_unavailable,
         <<"Too many requests. Please slow down and retry later.">>
     );
+abort_message(auth_timeout) ->
+    abort(timeout, <<"The session was not established in time.">>);
 abort_message(no_such_realm) ->
     abort(no_such_realm, <<"Realm does not exist.">>);
 abort_message({no_such_realm, Realm}) ->
@@ -1226,7 +1332,7 @@ abort_message({authentication_failed, {no_such_groups, Groups}}) when
 ->
     Joined = lists:join(<<", ">>, Groups),
     Msg = iolist_to_binary([
-        <<"The following groups requested via 'authrole' or 'x_authroles' ">>,
+        <<"The following groups requested via 'authrole' or '_authroles' ">>,
         <<"do not exist: ">>,
         Joined
     ]),
@@ -1363,17 +1469,30 @@ encoding(#wamp_state{subprotocol = {_, _, Serializer}}) ->
 %% @private
 do_init({_, _, _} = Subprotocol, Peer, Opts) ->
     Ctxt = bondy_context:new(Peer, Subprotocol, Opts),
+    Listener = maps:get(listener, Opts, undefined),
     State = #wamp_state{
         state_name = closed,
         subprotocol = Subprotocol,
         context = Ctxt,
-        listener = maps:get(listener, Opts, undefined),
-        max_message_size = maps:get(max_message_size, Opts, infinity)
+        listener = Listener,
+        max_message_size = maps:get(max_message_size, Opts, infinity),
+        auth_deadline =
+            case maps:find(auth_deadline, Opts) of
+                {ok, Deadline} -> Deadline;
+                error -> auth_deadline(Listener)
+            end
     },
 
     ok = update_process_metadata(State),
 
     {ok, State}.
+
+%% @private
+cancel_auth_timer(undefined) ->
+    undefined;
+cancel_auth_timer(Ref) when is_reference(Ref) ->
+    ok = erlang:cancel_timer(Ref, [{async, true}, {info, false}]),
+    undefined.
 
 %% @private
 update_context(Ctxt, St) ->
@@ -1403,51 +1522,90 @@ abandon(Key, #wamp_state{abandoned = Abandoned} = St) ->
     St#wamp_state{abandoned = Abandoned#{Key => true}}.
 
 %% @private
-fits(_, #wamp_state{max_message_size = infinity}) ->
-    true;
-fits(Size, #wamp_state{max_message_size = Max}) ->
-    Size =< Max.
+%% Encodes an EVENT, INVOCATION, RESULT or call ERROR for this session's peer,
+%% or refuses it: the peer cannot receive a message larger than its maximum
+%% message size, nor a term its encoding cannot write. A refusal can fan out
+%% with a publication, so each is logged at debug and counted in
+%% `bondy_wamp_dropped_total`, which also shows an internal callee's reply the
+%% peer cannot receive; the caller chooses the reaction.
+sendable(M, #wamp_state{max_message_size = Max} = St) ->
+    case bondy_wamp_encoding:try_encode(M, encoding(St)) of
+        {ok, Bin} ->
+            Size = erlang:iolist_size(Bin),
+            case Max =:= infinity orelse Size =< Max of
+                true ->
+                    {ok, Bin, Size};
+                false ->
+                    refuse(M, payload_size_exceeded, St, #{
+                        description =>
+                            "Message exceeds the peer's maximum message size",
+                        message_size => Size,
+                        max_message_size => Max
+                    })
+            end;
+        {error, {unencodable, _}} ->
+            refuse(M, unencodable, St, #{
+                description =>
+                    "Message holds a term the peer's encoding cannot write"
+            })
+    end.
 
 %% @private
-%% Encodes the final RESULT or ERROR of a CALL. When it exceeds the peer's
-%% maximum message size the caller gets ERROR `wamp.error.payload_size_exceeded`
-%% for the same request instead, so the call is answered rather than left to
-%% time out.
-encode_call_reply(M, CallId, St) ->
-    Bin = bondy_wamp_encoding:encode(M, encoding(St)),
-    Size = erlang:iolist_size(Bin),
+refuse(M, Reason, St, Log) ->
+    Type = element(1, M),
+    ?LOG_DEBUG(Log#{
+        reason => Reason,
+        message_type => Type,
+        encoding => encoding(St),
+        id =>
+            case M of
+                #event{publication_id = Id} -> {publication_id, Id};
+                _ -> {request_id, bondy_wamp_message:request_id(M)}
+            end
+    }),
+    ok = bondy_telemetry:wamp_dropped(Reason, Type),
+    {refused, Reason}.
 
-    case fits(Size, St) of
-        true ->
+%% @private
+%% Encodes the final RESULT or ERROR of a CALL. When the caller's peer cannot
+%% receive it, the caller gets an ERROR for the same request instead, so the
+%% call is answered rather than left to time out.
+encode_call_reply(M, CallId, St) ->
+    case sendable(M, St) of
+        {ok, Bin, Size} ->
             ok = notify(M, Size, St),
             {ok, Bin, St};
-        false ->
-            ok = log_payload_size_exceeded(M, Size, St),
-            Error = payload_size_exceeded_error(?CALL, CallId),
+        {refused, Reason} ->
+            Error = refusal_error(Reason, ?CALL, CallId),
             ErrorBin = bondy_wamp_encoding:encode(Error, encoding(St)),
             ok = notify(Error, erlang:iolist_size(ErrorBin), St),
             {ok, ErrorBin, St}
     end.
 
 %% @private
-payload_size_exceeded_error(RequestType, RequestId) ->
+refusal_error(payload_size_exceeded, RequestType, RequestId) ->
+    refusal_error(
+        payload_size_exceeded,
+        ~"The message exceeds the peer's maximum message size.",
+        RequestType,
+        RequestId
+    );
+refusal_error(unencodable, RequestType, RequestId) ->
+    refusal_error(
+        invalid_payload,
+        ~"The message holds a term the peer's encoding cannot write.",
+        RequestType,
+        RequestId
+    ).
+
+%% @private
+refusal_error(Type, Description, RequestType, RequestId) ->
     bondy_wamp_error:to_wamp(
-        bondy_connect_error:new(payload_size_exceeded, #{
-            message => ~"payload_size_exceeded",
-            description =>
-                ~"The message exceeds the peer's maximum message size."
+        bondy_connect_error:new(Type, #{
+            message => atom_to_binary(Type),
+            description => Description
         }),
         RequestType,
         RequestId,
         #{}
     ).
-
-%% @private
-log_payload_size_exceeded(M, Size, St) ->
-    ?LOG_DEBUG(#{
-        description => "Message exceeds the peer's maximum message size",
-        reason => payload_size_exceeded,
-        message_type => element(1, M),
-        message_size => Size,
-        max_message_size => St#wamp_state.max_message_size
-    }).

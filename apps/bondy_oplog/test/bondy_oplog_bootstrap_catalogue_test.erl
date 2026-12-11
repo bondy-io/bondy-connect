@@ -11,8 +11,8 @@
 %%   - The local projection ends up with byte-identical V2 frames.
 %%   - finalize_catalogue_bootstrap marks the local instance `live`.
 %%   - When the peer reports `no_snapshot` (it has no projection) the
-%%     caller falls through to plain sync and the local instance is
-%%     left untouched.
+%%     caller falls through to plain sync, returns `{error, no_snapshot}`,
+%%     and leaves the local instance's lifecycle untouched.
 %% =============================================================================
 -module(bondy_oplog_bootstrap_catalogue_test).
 
@@ -331,7 +331,8 @@ bootstrap_marks_local_live() ->
 
 no_snapshot_falls_through_to_sync() ->
     %% A peer whose shard has left the core registry answers `no_snapshot`;
-    %% the bootstrap then runs the plain pull, which still ships its events.
+    %% the bootstrap then runs the plain pull, which still ships its events,
+    %% and reports `no_snapshot` because it installed nothing.
     {Peer, PeerNS, _, _} = setup_instance(),
     {Local, _, _, _} = setup_instance(),
     _ = bondy_oplog:append(
@@ -345,8 +346,8 @@ no_snapshot_falls_through_to_sync() ->
             Peer, Local, get_catalogue_snapshot_init, #{}
         )
     ),
-    ?assertMatch(
-        {ok, _},
+    ?assertEqual(
+        {error, no_snapshot},
         bondy_oplog_sync_session:bootstrap_catalogue(Local, Peer, #{})
     ),
     ?assertEqual(1, bondy_oplog:size(Local)),

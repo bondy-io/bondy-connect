@@ -52,7 +52,12 @@ values it happens to see in today's rows — a catalogue that never lists a
 
 handle_call(?BONDY_TASK_CATALOGUE, #call{} = M, Ctxt) ->
     [] = bondy_wamp_api_utils:admin_call_args(M, Ctxt, 0),
-    {reply, result(M, [catalogue()])};
+    bondy_wamp_api_utils:keyset_reply(M, ?BONDY_TASK_CATALOGUE, fun() ->
+        {
+            [{Id, render(E)} || #{id := Id} = E <- bondy_task_catalogue:list()],
+            catalogue_extras()
+        }
+    end);
 handle_call(?BONDY_TASK_DESCRIBE, #call{} = M, Ctxt) ->
     [Uri] = bondy_wamp_api_utils:admin_call_args(M, Ctxt, 1),
     %% A miss is an empty `tasks` list rather than an error: "is this procedure
@@ -78,9 +83,8 @@ render(Entry) ->
 %% =============================================================================
 
 %% @private
-catalogue() ->
+catalogue_extras() ->
     #{
-        ~"tasks" => [render(E) || E <- bondy_task_catalogue:list()],
         ~"vocabularies" => #{
             ~"impact" => [
                 atom_to_binary(I, utf8)

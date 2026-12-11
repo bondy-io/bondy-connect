@@ -48,7 +48,7 @@ EVENT that session is sent. `match/4` answers one page and a continuation;
     details :: map(),
     args :: list() | undefined,
     kwargs :: map() | undefined,
-    partial :: bondy_wamp_message:partial(),
+    partial :: bondy_wamp_message:external_partial() | undefined,
     %% Encoded payload
     payload :: binary() | undefined
 }).
@@ -196,11 +196,15 @@ match(#bondy_retained_continuation{} = Cont) ->
 Returns the first page of retained messages that session `SessionId` should
 receive on subscribing to `Topic` under matching policy `Strategy`, at most 100
 per page. Equivalent to `match/5` with that limit.
+
+`SessionId` is the WAMP session id of the subscriber, which the `eligible` and
+`exclude` lists of a message hold, or `undefined` for a subscriber that has no
+session: no list names it.
 """.
 -spec match(
     Realm :: uri(),
     Topic :: uri(),
-    SessionId :: id(),
+    SessionId :: id() | undefined,
     Strategy :: binary()
 ) ->
     {[t()], continuation()} | eot().
@@ -225,7 +229,7 @@ raises `{invalid_wildcard_pattern, Topic}`.
 -spec match(
     Realm :: uri(),
     Topic :: uri(),
-    SessionId :: id(),
+    SessionId :: id() | undefined,
     Strategy :: binary(),
     Opts :: scan_opts()
 ) ->
@@ -339,19 +343,26 @@ Returns the WAMP EVENT to send to a subscriber for `Retained`, under
 The event's details carry `retained => true`, which is how a subscriber tells a
 replayed message from one published while it was subscribed. The publication id
 is the original publisher's, not a fresh one.
+
+A payload stored as it arrived is checked as WAMP ingress checks one
+(`bondy_wamp_message:from_external/1`), including the Payload Passthru rule;
+a stored payload that fails the check returns `{error, malformed}`. A
+corrupted record holds one, and so does a passthru message that a release
+before 1.3.0 stored from a JSON or CBOR publisher without that rule.
 """.
--spec to_event(Retained :: t(), SubscriptionId :: id()) -> wamp_event().
+-spec to_event(Retained :: t(), SubscriptionId :: id()) ->
+    {ok, wamp_event()} | {error, malformed}.
 
 to_event(Retained, SubscriptionId) ->
     Details = maps:put(retained, true, Retained#bondy_retained_message.details),
-    #event{
+    bondy_wamp_message:from_external(#event{
         subscription_id = SubscriptionId,
         publication_id = Retained#bondy_retained_message.publication_id,
         details = Details,
         args = Retained#bondy_retained_message.args,
         kwargs = Retained#bondy_retained_message.kwargs,
         partial = Retained#bondy_retained_message.partial
-    }.
+    }).
 
 -doc """
 Removes the expired retained messages of every realm and returns how many were
@@ -440,7 +451,9 @@ new(#event{} = Event, MatchOps, TTL) when
         details = Event#event.details,
         args = Event#event.args,
         kwargs = Event#event.kwargs,
-        partial = Event#event.partial
+        %% Stored in the shape every release reads (no CBOR item count), so
+        %% a rollback or an export reads the record as it is.
+        partial = bondy_wamp_message:external_partial(Event#event.partial)
     }.
 
 %% @private

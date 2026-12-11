@@ -540,14 +540,6 @@ note_spec_change(
 -spec do_apply_config() -> ok | no_return().
 
 do_apply_config() ->
-    %% The built-in admin API's declarative half: the two RBAC groups its
-    %% spec authorises against, ensured on its realm on every boot that takes
-    %% the durable path (`bondy_router_app:configure_services/0` calls
-    %% `apply_config/0` before any listener starts). A durable write, so it
-    %% belongs here and NOT in `admin_api_routes/1`, which the early
-    %% listeners build on a degraded boot as well.
-    AdminSpec = bondy_http_gateway_api_spec_parser:parse(admin_spec()),
-    ok = init_groups(maps:get(~"realm_uri", AdminSpec)),
     case bondy_config:get([api_gateway, config_file], undefined) of
         undefined -> ok;
         FName -> do_apply_config(FName)
@@ -628,9 +620,8 @@ load_spec(MapOrFName) ->
 %% A runtime load (no flag) always writes.
 load_spec(Map, Opts) when is_map(Map) ->
     case validate_spec(Map) of
-        {ok, #{~"id" := Id} = Spec} ->
+        {ok, #{~"id" := Id}} ->
             %% We store the source specification, see add/2 for an explanation
-            ok = init_groups(maps:get(~"realm_uri", Spec)),
             store_spec(Id, Map, Opts);
         {error, Reason} ->
             ?LOG_ERROR(#{
@@ -843,42 +834,6 @@ admin_spec() ->
 %% @private
 scheme(tls) -> ~"https";
 scheme(_) -> ~"http".
-
-%% @private
-%% Ensures the two RBAC groups every gateway spec's authorisation refers to
-%% exist on `RealmUri`. Idempotent (lookup, then add). Writes the durable
-%% store, so every caller is on a path where `main` is open: `do_apply_config/0`
-%% (boot, durable path) and `load_spec/2` (a runtime spec load, which writes
-%% the spec itself right after).
-init_groups(RealmUri) ->
-    Gs = [
-        #{
-            ~"name" => <<"resource_owners">>,
-            <<"meta">> => #{
-                <<"description">> =>
-                    <<"A group of entities capable of granting access to a protected resource. When the resource owner is a person, it is referred to as an end-user.">>
-            }
-        },
-        #{
-            ~"name" => <<"api_clients">>,
-            <<"meta">> => #{
-                <<"description">> =>
-                    <<"A group of applications making protected resource requests through Bondy API Gateway by themselves or on behalf of a Resource Owner.">>
-            }
-        }
-    ],
-    _ = [
-        begin
-            case bondy_rbac_group:lookup(RealmUri, maps:get(~"name", G)) of
-                {error, not_found} ->
-                    bondy_rbac_group:add(RealmUri, bondy_rbac_group:new(G));
-                _ ->
-                    ok
-            end
-        end
-     || G <- Gs
-    ],
-    ok.
 
 %% @private
 %% A spec's routes are installed only while its realm exists, so a rebuild

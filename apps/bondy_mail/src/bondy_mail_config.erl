@@ -288,6 +288,7 @@ declaration cannot take the others down with it.
 -export([is_master_realm/1]).
 -export([master_realm/0]).
 -export([prototype_uri/1]).
+-export([rate_limit_opts/1]).
 -export([relay/1]).
 -export([relay_names/0]).
 -export([relays/0]).
@@ -362,6 +363,19 @@ relay(Name) when is_binary(Name) ->
         error ->
             {error, no_such_relay}
     end.
+
+-doc """
+Return the token-bucket options of the relay's rate limit, or `undefined` when
+its `rate_limit_rate` is 0 (no limit). The rate is in messages per second, the
+bucket's unit (`bondy_mail_send_SUITE:rate_limit_rate_is_per_second`).
+""".
+-spec rate_limit_opts(relay()) ->
+    bondy_regulator_rate_limit:opts() | undefined.
+
+rate_limit_opts(#bondy_mail_relay{rate_limit_rate = Rate}) when Rate == 0 ->
+    undefined;
+rate_limit_opts(#bondy_mail_relay{rate_limit_rate = Rate} = Relay) ->
+    #{rate => Rate, capacity => Relay#bondy_mail_relay.rate_limit_burst}.
 
 -doc """
 Return the name of the default relay.
@@ -505,7 +519,7 @@ build_relay(Map0, Acc) when is_map(Map0) ->
         Map ->
             case resolve_secret(Name, Map) of
                 {ok, Secret} ->
-                    maps:put(Name, to_record(Map, Secret), Acc);
+                    add_relay(Name, to_record(Map, Secret), Acc);
                 {error, Reason} ->
                     ?LOG_ERROR(#{
                         description =>
@@ -533,6 +547,29 @@ build_relay(Other, Acc) ->
         value => Other
     }),
     Acc.
+
+%% @private
+%% A rate limit the token bucket rejects would raise on every send, so the relay
+%% is dropped here like any other invalid one.
+add_relay(Name, Relay, Acc) ->
+    case rate_limit_opts(Relay) of
+        undefined ->
+            maps:put(Name, Relay, Acc);
+        #{} = Opts ->
+            case bondy_regulator_rate_limit:check(Opts) of
+                ok ->
+                    maps:put(Name, Relay, Acc);
+                {error, Reason} ->
+                    ?LOG_ERROR(#{
+                        description =>
+                            "Invalid mail relay rate limit, relay disabled",
+                        relay => Name,
+                        rate_limit => Opts,
+                        reason => Reason
+                    }),
+                    Acc
+            end
+    end.
 
 %% @private
 resolve_secret(_Name, #{secret := undefined}) ->

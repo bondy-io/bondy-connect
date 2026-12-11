@@ -66,6 +66,7 @@ all() ->
         an_alarm_carries_its_catalogue_join_key,
         every_procedure_requires_the_master_realm,
         replies_encode_with_a_non_encodable_detail,
+        replies_encode_with_bytes_that_are_not_text,
         no_subscriber_means_no_demand,
         raise_and_clear_reach_a_subscriber,
         only_a_real_change_publishes_an_update
@@ -93,7 +94,7 @@ end_per_testcase(_, Config) ->
 %% "this node did not answer" once the fan-out lands.
 list_returns_the_envelope(_) ->
     ok = raise(<<"relay is down">>),
-    #{<<"alarms">> := Alarms, <<"nodes">> := Nodes} = call(
+    #{<<"values">> := Alarms, <<"nodes">> := Nodes} = call(
         ?MASTER_REALM_URI, list
     ),
 
@@ -316,7 +317,8 @@ a_stream_with_time_left_runs_to_the_end(_) ->
 %% The catalogue is served whole. An operator writing alert rules needs it
 %% BEFORE an alarm has ever fired, which is the point of declaring it.
 catalogue_lists_every_declared_entry(_) ->
-    #{<<"entries">> := Entries} = call(?MASTER_REALM_URI, catalogue),
+    #{<<"values">> := Entries, <<"has_more">> := false} =
+        call(?MASTER_REALM_URI, catalogue),
     ?assertEqual(length(bondy_alarm_catalogue:list()), length(Entries)),
     [Relay] = [
         E
@@ -330,7 +332,8 @@ catalogue_lists_every_declared_entry(_) ->
 %% survive rendering — `observe_with` is a list of maps mixing binary and atom refs,
 %% which is exactly the shape a renderer flattens by accident.
 catalogue_entries_carry_their_runbook(_) ->
-    #{<<"entries">> := Entries} = call(?MASTER_REALM_URI, catalogue),
+    #{<<"values">> := Entries, <<"has_more">> := false} =
+        call(?MASTER_REALM_URI, catalogue),
     [Relay] = [
         E
      || #{<<"id_pattern">> := [<<"mail_relay_down">> | _]} = E <- Entries
@@ -364,7 +367,8 @@ an_alarm_carries_its_catalogue_join_key(_) ->
     ok = raise(<<"relay is down">>),
     #{<<"alarms">> := [A]} = call(?MASTER_REALM_URI, get, [wire_id()]),
     Key = maps:get(<<"catalogue_id">>, A),
-    #{<<"entries">> := Entries} = call(?MASTER_REALM_URI, catalogue),
+    #{<<"values">> := Entries, <<"has_more">> := false} =
+        call(?MASTER_REALM_URI, catalogue),
     [Entry] = [E || #{<<"id_pattern">> := P} = E <- Entries, P == Key],
     %% End to end: alarm -> its entry -> the task -> that task's own record.
     [Task] = maps:get(<<"tasks">>, Entry),
@@ -399,7 +403,7 @@ replies_encode_with_a_non_encodable_detail(_) ->
     Envelope = call(?MASTER_REALM_URI, list),
     [A] = [
         X
-     || X <- maps:get(<<"alarms">>, Envelope),
+     || X <- maps:get(<<"values">>, Envelope),
         maps:get(<<"id">>, X) == wire_id()
     ],
     ?assertEqual(
@@ -407,6 +411,34 @@ replies_encode_with_a_non_encodable_detail(_) ->
         maps:get(<<"reason">>, maps:get(<<"description">>, A))
     ),
     ?assert(is_binary(iolist_to_binary(json:encode(Envelope)))).
+
+%% An alarm whose details hold bytes that are not valid UTF-8, as a value and
+%% as a map key, still answers `list` and `get` with a reply that the strict
+%% `json` encoder accepts. The key is a raw 16-byte origin id: an alarm raised
+%% with one made every JSON caller of these procedures lose its connection.
+replies_encode_with_bytes_that_are_not_text(_) ->
+    Origin = <<16#C3, 16#28, 255, 254, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 200>>,
+    ok = alarm_handler:set_alarm(
+        {?ALARM_ID, ~"bytes", #{
+            details => #{origins => #{Origin => #{prefix => 3}}, raw => Origin}
+        }}
+    ),
+    try
+        Envelope = call(?MASTER_REALM_URI, list),
+        [A] = [
+            X
+         || X <- maps:get(<<"values">>, Envelope),
+            maps:get(<<"id">>, X) == wire_id()
+        ],
+        Hex = ~"c328fffe0102030405060708090a0bc8",
+        ?assertEqual(
+            #{~"origins" => #{Hex => #{~"prefix" => 3}}, ~"raw" => Hex},
+            maps:get(<<"details">>, A)
+        ),
+        ?assert(is_binary(iolist_to_binary(json:encode(Envelope))))
+    after
+        ok = alarm_handler:clear_alarm(?ALARM_ID)
+    end.
 
 %% The predicate the gate reads, in both directions. With nothing subscribed
 %% an alarm transition costs one registry probe and stops.
@@ -658,7 +690,12 @@ next_event(Timeout) ->
 %% than being restated, so this keeps working — and keeps meaning the same
 %% thing — when `?HISTORY_FP` is bumped or the payload grows a field.
 reroute(Page, Nodes) ->
-    C = binary_to_term(base64:decode(maps:get(<<"cursor">>, Page)), [safe]),
+    C = binary_to_term(
+        base64:decode(
+            maps:get(<<"cursor">>, Page), #{mode => urlsafe, padding => false}
+        ),
+        [safe]
+    ),
     bondy_pagination:encode_cursor(
         bondy_pagination:new_cursor(
             bondy_pagination:fingerprint(C),

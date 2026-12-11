@@ -165,10 +165,7 @@ end#{
     session_meta_api => true,
     subscription_meta_api => true,
     %% wamp.reflection.topic.* read the same bondy_interface store.
-    reflection => true,
-    %% Non-standard
-    acknowledge_event_received => false,
-    acknowledge_subscriber_received => false
+    reflection => true
 }).
 
 -define(SUBSCRIBER_FEATURES, begin
@@ -178,7 +175,9 @@ end#{
     pattern_based_subscription => true,
     event_history => false,
     subscription_revocation => false,
-    %% Non-standard
+    %% Not a WAMP feature, and Bondy does not implement it. This `false' turns
+    %% it off for a client that requests it, because
+    %% `bondy_session:merge_feature_flags/2' keeps a value this table omits.
     acknowledge_subscriber_received => false
 }).
 
@@ -187,7 +186,7 @@ end#{
 end#{
     subscriber_blackwhite_listing => true,
     publisher_exclusion => true,
-    %% Non-standard
+    %% See `acknowledge_subscriber_received' in `?SUBSCRIBER_FEATURES'.
     acknowledge_event_received => false
 }).
 

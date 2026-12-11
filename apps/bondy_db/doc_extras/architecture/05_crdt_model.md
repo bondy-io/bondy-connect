@@ -76,13 +76,13 @@ classDiagram
       +encode_state(state) binary
       +decode_state(binary) state
       +removal_op() op °
-      +stabilize(stable_hlc, state) keep | {keep, state} | discard °
+      +stabilize(stable_hlc, state) discard | keep | keep(reduced) °
       +value_equals_state() bool °
       +order_independent() bool °
       +state_to_op(state) op °
       +context_of(state) context °
       +dotted_context() bool °
-      +reap_origins(state, retired) {state, reaped} °
+      +reap_origins(state, retired) tuple~state, reaped~ °
     }
     class bondy_oplog_crdt_commutative {
       <<behaviour>>
@@ -104,7 +104,7 @@ classDiagram
 
 | Callback | Meaning |
 |---|---|
-| `removal_op/0` | The operation `bondy_db:delete/3` uses to remove the whole cell (`clear` for registers, `disable` for flags). Collection types return `undefined`. |
+| `removal_op/0` | The operation `bondy_db:delete/3` uses to remove the whole cell. `lww_register` returns `clear`, and `ew_flag` and `dw_flag` return `disable`. A table whose CRDT module does not export it has no whole-cell removal, and `delete/3` returns `{error, {no_removal_op, Module}}`. |
 | `stabilize/2` | What remains of a state once an HLC is causally stable: `discard`, `keep`, or `{keep, Reduced}`. |
 | `value_equals_state/0` | `to_value/1` is the identity, so the frame stores no separate value. Default `false`. |
 | `order_independent/0` | Selects the eager write path. Default `false`. |
@@ -168,7 +168,7 @@ flowchart LR
   the projection state.
 - **Compaction folds nothing.** The projection, maintained on write,
   is the materialised state
-  ([chapter 06](06_compaction_and_bootstrap.md#the-compaction-checkpoint)).
+  ([Causal stability, compaction and bootstrap](06_compaction_and_bootstrap.md#the-compaction-checkpoint)).
 
 ### The agreement obligation
 
@@ -227,7 +227,7 @@ The rules that make this correct:
   from the applier's single-cell scope and appends the event with it as
   `meta`. Before the read, the applier replays every peer event the
   instance has delivered, so the context reflects them
-  ([chapter 04](04_applier.md#tier_2-the-context-read-and-the-regression-guard)).
+  ([The applier](04_applier.md#tier_2-the-context-read-and-the-regression-guard)).
 - **Remote events keep their stamp.** A receiving replica applies a
   peer's event with the `meta` it carries and never stamps it again.
 - **Each event carries its own observed context.** `interpret_cog/2`
@@ -315,7 +315,7 @@ without the callback, and the sweep then reclaims nothing.
 | `min_register` | 0 | ✓ | no | no | minimum of every integer written |
 | `two_p_set` | 0 | ✓ | no | yes | two-phase set: an add-set and a remove-set; **removal is permanent** |
 | `owned_reading` | 0 | ✓ | no | no | the latest `{Stamp, Count}` reading of a quantity measured by the one node named in the cell key |
-| `index_entry` | 0 | ✓ | **yes** | no | internal: one secondary-index entry, an LWW register over presence keyed by the primary HLC in the operation ([chapter 03](03_bondy_db.md#secondary-indexes)) |
+| `index_entry` | 0 | ✓ | **yes** | no | internal: one secondary-index entry, an LWW register over presence keyed by the primary HLC in the operation ([bondy_db: the read side](03_bondy_db.md#secondary-indexes)) |
 | `mv_register` | **2** | ✓ | no | no | multi-value register on `bondy_dvvset`; concurrent writes survive as siblings and `to_value` returns all of them |
 | `aw_map` | **2** | ✓ | no | yes | add-wins map; a key resolves to its concurrent sibling values, or to a nested tier_0 sub-CRDT's value |
 | `rw_map` | **2** | ✓ | no | yes | remove-wins map; the causal dual of `aw_map` |
@@ -400,7 +400,7 @@ value; `bondy_oplog_cell_kernel:decode_value_bytes/2` handles both cases.
 The state bytes are a replica-local materialisation. Anti-entropy ships
 events, not states. Bootstrap is the one path that transfers frames: a
 new replica installs a peer's projection frames from the catalogue
-snapshot ([chapter 06](06_compaction_and_bootstrap.md#bootstrap-how-a-new-replica-joins)),
+snapshot ([Causal stability, compaction and bootstrap](06_compaction_and_bootstrap.md#bootstrap-how-a-new-replica-joins)),
 so `decode_state/1` has to read what a peer's `encode_state/1` wrote.
 
 ## Batched operations (packing many commands)
@@ -495,7 +495,7 @@ Prefer tier_0 when the semantics allow it. A tier_2 write pays for the
 context read before the append, and a tier_2 cell carries one entry
 per origin. When concurrent writes violate an invariant, use
 `mv_register`: its siblings are the conflict signal. See
-[chapter 07](07_app_developers_tour.md) for worked examples.
+[Designing tables on bondy_db](07_designing_tables.md) for worked examples.
 
 ## Testing a custom CRDT
 
@@ -574,7 +574,7 @@ Implementation:
 
 Related:
 
-- [Chapter 04](04_applier.md) — how the applier and the fused instance
+- [The applier](04_applier.md) — how the applier and the fused instance
   drive `bondy_oplog_cell_kernel:apply/6` per batch.
-- [Chapter 06](06_compaction_and_bootstrap.md) — stability,
+- [Causal stability, compaction and bootstrap](06_compaction_and_bootstrap.md) — stability,
   compaction, checkpoints and bootstrap.

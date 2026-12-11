@@ -18,6 +18,10 @@
 -export([prop_codec_roundtrip/0]).
 -export([prop_foreign_fingerprint_is_stale/0]).
 -export([prop_result_invariant/0]).
+-export([prop_wire_text_is_urlsafe/0]).
+-export([prop_wire_text_decodes/0]).
+-export([prop_arbitrary_bytes_never_raise/0]).
+-export([prop_keyset_walk_under_mutation/0]).
 
 %% =============================================================================
 %% GENERATORS
@@ -76,6 +80,111 @@ prop_foreign_fingerprint_is_stale() ->
         )
     ).
 
+%% Every encoded cursor is base64url text with no padding. So a query string
+%% needs no escaping for it, and every WAMP serializer carries the same text.
+prop_wire_text_is_urlsafe() ->
+    ?FORALL(
+        {FP, Payload},
+        {fingerprint(), payload()},
+        begin
+            Bin = bondy_pagination:encode_cursor(
+                bondy_pagination:new_cursor(FP, Payload)
+            ),
+            nomatch =/= re:run(Bin, "^[A-Za-z0-9_-]+\\z")
+        end
+    ).
+
+%% The text check of the decoder is narrower than `base64:decode/2`. Every text
+%% that it admits decodes without raising. So `decode_cursor/2` needs to catch
+%% only the `badarg` of `[safe]`.
+prop_wire_text_decodes() ->
+    ?FORALL(
+        Text,
+        ?SUCHTHAT(T, b64url_text(), byte_size(T) rem 4 =/= 1),
+        is_binary(base64:decode(Text, #{mode => urlsafe, padding => false}))
+    ).
+
+%% Any bytes at all answer `{ok, _}` or `{error, stale | malformed}` and never
+%% raise: the cursor is wire input.
+prop_arbitrary_bytes_never_raise() ->
+    ?FORALL(
+        Bin,
+        oneof([binary(), b64url_text(), std_b64_text()]),
+        case bondy_pagination:decode_cursor(<<"fp">>, Bin) of
+            {ok, _} -> true;
+            {error, stale} -> true;
+            {error, malformed} -> true
+        end
+    ).
+
+%% A walk of `keyset/4` to the end, with entries deleted and added between
+%% every two pages:
+%% - sees every key that was present for the whole walk exactly once;
+%% - sees no key twice;
+%% - sees keys in ascending order.
+%% An offset pager fails this property, because a delete before the offset
+%% skips an entry.
+prop_keyset_walk_under_mutation() ->
+    ?FORALL(
+        {Initial, Limit, Mutations},
+        {
+            unique_keys(),
+            range(1, 6),
+            list({list(integer(0, 40)), list(integer(0, 40))})
+        },
+        begin
+            {Seen, Survivors} = walk_keyset(Initial, Limit, Mutations),
+            Keys = [K || {K, _} <- Seen],
+            lists:sort(Keys) =:= Keys andalso
+                lists:usort(Keys) =:= Keys andalso
+                (Survivors -- Keys) =:= []
+        end
+    ).
+
+unique_keys() ->
+    ?LET(Ks, list(integer(0, 40)), [{K, K} || K <- lists:usort(Ks)]).
+
+%% Pages to the end, applying the next `{Deletes, Adds}` before each page
+%% after the first. Returns every entry seen, and the keys present on every
+%% page's read.
+walk_keyset(Entries, Limit, Mutations) ->
+    walk_keyset(
+        Entries, Limit, Mutations, undefined, [], [K || {K, _} <- Entries]
+    ).
+
+walk_keyset(Entries, Limit, Mutations, Cursor, Seen, Survivors0) ->
+    Survivors = [K || K <- Survivors0, lists:keymember(K, 1, Entries)],
+    {ok, #{values := Values, next := Next, has_more := HasMore}} =
+        bondy_pagination:keyset(<<"fp">>, Entries, Limit, Cursor),
+    Seen1 = Seen ++ [{V, V} || V <- Values],
+    case HasMore of
+        false ->
+            {Seen1, Survivors};
+        true ->
+            {{Deletes, Adds}, Rest} =
+                case Mutations of
+                    [M | Ms] -> {M, Ms};
+                    [] -> {{[], []}, []}
+                end,
+            Kept = [E || {K, _} = E <- Entries, not lists:member(K, Deletes)],
+            Added = [
+                {K, K}
+             || K <- lists:usort(Adds), not lists:keymember(K, 1, Kept)
+            ],
+            walk_keyset(Kept ++ Added, Limit, Rest, Next, Seen1, Survivors)
+    end.
+
+b64url_text() ->
+    ?LET(
+        Cs,
+        list(oneof([range($A, $Z), range($a, $z), range($0, $9), $-, $_])),
+        list_to_binary(Cs)
+    ).
+
+%% The standard alphabet, padded, as an old-release cursor was.
+std_b64_text() ->
+    ?LET(B, binary(), base64:encode(B)).
+
 prop_result_invariant() ->
     ?FORALL(
         {Values, MaybeNext},
@@ -98,6 +207,10 @@ properties_test_() ->
         Props = [
             prop_codec_roundtrip(),
             prop_foreign_fingerprint_is_stale(),
+            prop_wire_text_is_urlsafe(),
+            prop_wire_text_decodes(),
+            prop_arbitrary_bytes_never_raise(),
+            prop_keyset_walk_under_mutation(),
             prop_result_invariant()
         ],
         lists:foreach(

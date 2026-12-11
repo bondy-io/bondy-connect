@@ -6,7 +6,11 @@
 -module(bondy_export_SUITE).
 -include_lib("common_test/include/ct.hrl").
 -include_lib("stdlib/include/assert.hrl").
+-include_lib("kernel/include/file.hrl").
 -include("bondy_db_tables.hrl").
+-include("bondy_uris.hrl").
+-include("bondy.hrl").
+-include_lib("bondy_wamp/include/bondy_wamp.hrl").
 -compile([nowarn_export_all, export_all]).
 
 -define(REALM, <<"com.example.export_test">>).
@@ -28,7 +32,14 @@ all() ->
         dry_run_reports_without_writing,
         unimportable_entries_are_counted_as_skipped,
         status_reads_another_file_during_an_import,
-        importing_a_file_again_writes_the_same_records
+        importing_a_file_again_writes_the_same_records,
+        export_to_legacy_roundtrip,
+        export_to_legacy_mapping,
+        export_to_legacy_exit_status,
+        a_path_that_is_not_text_is_refused,
+        a_missing_file_status_is_not_found,
+        a_file_that_is_not_an_export_has_status_invalid_format,
+        topics_carry_the_path_as_a_string
     ].
 
 init_per_suite(Config) ->
@@ -736,6 +747,414 @@ importing_a_file_again_writes_the_same_records(Config) ->
     ],
     ?assertMatch([Same, Same], Reports).
 
+%% `scripts/export_to_legacy.escript' converts an export into the rc.65 backup
+%% format. Importing that file back on this release goes through the legacy
+%% import (`bondy_export:legacy_translate/4'), so the security model coming
+%% back unchanged shows the converter is the inverse of the forward
+%% translation for users, aliases, memberships (one of them retracted),
+%% groups, grants and sources. It does not show that rc.65 accepts the file,
+%% and cannot cover realms, which the legacy import skips.
+%%
+%% Other cases leave cells this converter refuses (a user cell with no `type'),
+%% so it runs with `--allow-skips', and asserts that refusal is the only skip;
+%% `export_to_legacy_exit_status/1' covers the refusal.
+export_to_legacy_roundtrip(Config) ->
+    Priv = ?config(priv_dir, Config),
+    Realm = <<"com.example.export_to_legacy">>,
+    ok = legacy_rollback_fixture(Realm),
+    Before = security_state(Realm),
+    %% The third group is the realm's own `anonymous'.
+    ?assertMatch(
+        #{users := [_, _, _], groups := [_, _, _], sources := [_, _]}, Before
+    ),
+
+    {ok, #{filename := Export}} = bondy_export:export(#{path => Priv}),
+    ok = wait_idle(100),
+    Converted = <<Export/binary, ".rc65">>,
+    _ = file:delete(Converted),
+    {0, Report} = export_to_legacy(
+        [
+            "convert",
+            "--allow-skips",
+            binary_to_list(Export),
+            binary_to_list(Converted)
+        ]
+    ),
+    ct:pal("export ~ts~nconverted ~ts~n~ts", [Export, Converted, Report]),
+    ?assertEqual(
+        [<<"{unexpected,security_users}">>],
+        maps:keys(report_section(<<"skipped">>, Report))
+    ),
+
+    ok = remove_security(Realm),
+    ?assertMatch(
+        #{users := [], groups := [#{name := anonymous}], sources := []},
+        security_state(Realm)
+    ),
+
+    {ok, _} = bondy_export:import(#{filename => Converted}),
+    ok = wait_idle(100),
+    ?assertEqual(Before, security_state(Realm)).
+
+%% What the converter writes for the entries the roundtrip cannot see, read
+%% back from the output file: realms (the legacy import skips them) and
+%% refresh tokens. The export is synthetic; each value has the shape this
+%% release stores, built from `bondy_realm:fetch/1' and the token map of
+%% `bondy_oauth_token'. It covers the key join, the dropped `rate_limit', a
+%% realm whose keys cell holds only encryption keys (keyless), the one-token
+%% set and its `token_version', which tokens are dropped, the membership
+%% join, and the output file's mode. It does not show that rc.65 reads any
+%% of it.
+export_to_legacy_mapping(Config) ->
+    Priv = ?config(priv_dir, Config),
+    Now = erlang:system_time(second),
+    Keyed = <<"com.example.legacy_keyed">>,
+    EncOnly = <<"com.example.legacy_enc_only">>,
+    %% As stored: the identity record holds no keys.
+    Stored = lists:foldl(
+        fun(Pos, R) -> setelement(Pos, R, #{}) end,
+        bondy_realm:fetch(?REALM),
+        [12, 13, 14]
+    ),
+    16 = tuple_size(Stored),
+    KeyedRec = setelement(16, setelement(2, Stored, Keyed), #{}),
+    EncOnlyRec = setelement(16, setelement(2, Stored, EncOnly), undefined),
+    Sign = jose_jwk:generate_key({namedCurve, secp256r1}),
+    Enc = jose_jwk:generate_key({namedCurve, secp256r1}),
+    Scope = #{realm => Keyed, client_id => all, device_id => all},
+    Token = fun(Id, Type, IssuedAt) ->
+        #{
+            type => bondy_oauth_token,
+            id => Id,
+            token_type => Type,
+            issued_at => IssuedAt,
+            refresh_expires_in => 3600,
+            authrealm => Keyed,
+            authid => <<"u1">>,
+            authscope => Scope,
+            token_version => 7
+        }
+    end,
+    Member = fun(Cols) -> bondy_oplog_index_key:encode_tuple(Cols) end,
+    Entries = [
+        {entry, bondy_realm, <<>>, Keyed, KeyedRec},
+        {entry, bondy_realm_keys, <<>>, Keyed, #{
+            <<"k1">> => [
+                #{private => Sign, public => jose_jwk:to_public(Sign)}
+            ],
+            <<"e1">> => [#{encryption => Enc}]
+        }},
+        {entry, bondy_realm, <<>>, EncOnly, EncOnlyRec},
+        {entry, bondy_realm_keys, <<>>, EncOnly, #{
+            <<"e2">> => [#{encryption => Enc}]
+        }},
+        {entry, security_users, Keyed, <<"u1">>, #{
+            type => user, username => <<"u1">>
+        }},
+        {entry, security_group_members, Keyed,
+            Member([<<"f">>, <<"u1">>, <<"g1">>]), true},
+        {entry, security_group_members, Keyed,
+            Member([<<"r">>, <<"g1">>, <<"u1">>]), true},
+        {entry, bondy_oauth_token, Keyed, <<"cell1">>,
+            Token(<<"t1">>, refresh, Now)},
+        {entry, bondy_oauth_token, Keyed, <<"cell2">>,
+            Token(<<"t2">>, refresh, Now)},
+        {entry, bondy_oauth_token, Keyed, <<"cell3">>,
+            Token(<<"t3">>, refresh, Now - 7200)},
+        {entry, bondy_oauth_token, Keyed, <<"cell4">>,
+            Token(<<"t4">>, access, Now)},
+        {entry, bondy_oauth_token, Keyed, <<"cell5">>, #{
+            type => legacy_refresh_pointer
+        }}
+    ],
+    In = write_log(
+        filename:join(Priv, "mapping.bondy"),
+        #{format => bondy_db_export, vsn => <<"2.0.0">>},
+        Entries
+    ),
+    Out = filename:join(Priv, "mapping.out"),
+    _ = file:delete(Out),
+    {0, Report} = export_to_legacy(["convert", In, Out]),
+    ct:pal("~ts", [Report]),
+
+    {ok, #file_info{mode = Mode}} = file:read_file_info(Out),
+    ?assertEqual(8#600, Mode band 8#777),
+    ?assertNot(filelib:is_file(Out ++ ".partial")),
+
+    Records = read_legacy(Out),
+    #{{bondy_realm, Keyed} := #{Keyed := KeyedOut}} = Records,
+    ?assertEqual(15, tuple_size(KeyedOut)),
+    ?assertEqual([<<"k1">>], maps:keys(element(12, KeyedOut))),
+    ?assertEqual([<<"k1">>], maps:keys(element(13, KeyedOut))),
+    ?assertEqual([<<"e1">>], maps:keys(element(14, KeyedOut))),
+    #{{bondy_realm, EncOnly} := #{EncOnly := EncOnlyOut}} = Records,
+    ?assertEqual(#{}, element(12, EncOnlyOut)),
+    ?assertEqual([<<"e2">>], maps:keys(element(14, EncOnlyOut))),
+    ?assertMatch(
+        #{<<"u1">> := #{groups := [<<"g1">>]}},
+        maps:get({security_users, Keyed}, Records)
+    ),
+    Sets = maps:get({bondy_oauth_token, Keyed}, Records),
+    ?assertEqual([<<"cell1">>, <<"cell2">>], lists:sort(maps:keys(Sets))),
+    #{
+        type := bondy_oauth_token_set,
+        size := 1,
+        index := #{<<"t1">> := Scope},
+        data := #{Scope := T1}
+    } = maps:get(<<"cell1">>, Sets),
+    ?assertEqual(maps:remove(token_version, Token(<<"t1">>, refresh, Now)), T1),
+
+    ?assertEqual(#{}, report_section(<<"skipped">>, Report)),
+    ?assertEqual(
+        #{
+            <<"access_token">> => 1,
+            <<"legacy_refresh_pointer">> => 1,
+            <<"membership_fact_joined">> => 1,
+            <<"membership_mirror">> => 1,
+            <<"realm_keys_joined">> => 2,
+            <<"refresh_token_expired">> => 1,
+            <<"{realm_field_dropped,rate_limit}">> => 1
+        },
+        report_section(<<"dropped">>, Report)
+    ),
+    ?assertMatch({_, _}, binary:match(Report, <<"up to 1 clients">>)),
+    [_, Action] = binary:split(Report, <<"action required">>),
+    ?assertMatch({_, _}, binary:match(Action, EncOnly)),
+    ?assertEqual(nomatch, binary:match(Action, Keyed)).
+
+%% Exit status 1 when an entry rc.65 could hold is not converted, 0 with
+%% `--allow-skips'; 2 for a file that is not a 1.2/1.3 export; escript's 127
+%% for an entry of a known table in a shape the converter does not know, even
+%% with `--allow-skips'. No output file and no partial one after 2 or 127: the
+%% crash happens in pass 2, after the partial file was opened.
+export_to_legacy_exit_status(Config) ->
+    Priv = ?config(priv_dir, Config),
+    Unexpected = {entry, security_users, <<"com.example.x">>, <<"u">>, #{}},
+    Good = write_log(
+        filename:join(Priv, "skip.bondy"),
+        #{format => bondy_db_export, vsn => <<"2.0.0">>},
+        [Unexpected]
+    ),
+    Out1 = filename:join(Priv, "skip.out1"),
+    Out2 = filename:join(Priv, "skip.out2"),
+    _ = [file:delete(F) || F <- [Out1, Out2]],
+    ?assertMatch({1, _}, export_to_legacy(["convert", Good, Out1])),
+    ?assertMatch(
+        {0, _}, export_to_legacy(["convert", "--allow-skips", Good, Out2])
+    ),
+    Legacy = write_log(
+        filename:join(Priv, "legacy_header.bondy"),
+        #{format => dvvset_log, vsn => <<"1.2.0">>},
+        []
+    ),
+    Out3 = filename:join(Priv, "legacy_header.out"),
+    _ = file:delete(Out3),
+    ?assertMatch({2, _}, export_to_legacy(["convert", Legacy, Out3])),
+    ?assertNot(filelib:is_file(Out3)),
+    BadGrant =
+        {entry, security_user_grants, <<"com.example.x">>, not_a_key, #{
+            permissions => [<<"wamp.call">>]
+        }},
+    Crash = write_log(
+        filename:join(Priv, "crash.bondy"),
+        #{format => bondy_db_export, vsn => <<"2.0.0">>},
+        [Unexpected, BadGrant]
+    ),
+    Out4 = filename:join(Priv, "crash.out"),
+    _ = file:delete(Out4),
+    ?assertMatch(
+        {127, _}, export_to_legacy(["convert", "--allow-skips", Crash, Out4])
+    ),
+    ?assertNot(filelib:is_file(Out4)),
+    ?assertNot(filelib:is_file(Out4 ++ ".partial")).
+
+%% @private
+legacy_rollback_fixture(Realm) ->
+    ok = ensure_realm(Realm),
+    [
+        {ok, _} = bondy_rbac_group:add(Realm, bondy_rbac_group:new(G))
+     || G <- [
+            #{name => <<"g_parent">>},
+            #{name => <<"g_child">>, groups => [<<"g_parent">>]}
+        ],
+        {error, not_found} =:=
+            bondy_rbac_group:lookup(Realm, maps:get(name, G))
+    ],
+    Cra = #{protocol => cra, params => #{kdf => pbkdf2, iterations => 4096}},
+    Scram = #{
+        protocol => scram, params => #{kdf => pbkdf2, iterations => 4096}
+    },
+    [
+        {ok, _} = bondy_rbac_user:add(
+            Realm,
+            bondy_rbac_user:new(
+                #{
+                    username => U,
+                    password => <<"secret-", U/binary>>,
+                    groups => Gs
+                },
+                #{password_opts => Opts}
+            )
+        )
+     || {U, Gs, Opts} <- [
+            {<<"u_cra">>, [<<"g_child">>], Cra},
+            {<<"u_scram">>, [<<"g_parent">>], Scram},
+            {<<"u_retracted">>, [<<"g_parent">>], Scram}
+        ],
+        {error, not_found} =:= bondy_rbac_user:lookup(Realm, U)
+    ],
+    %% A membership retracted on this release must not come back on rc.65.
+    ok = bondy_rbac_user:remove_group(Realm, <<"u_retracted">>, <<"g_parent">>),
+    ok = bondy_rbac_user:add_alias(Realm, <<"u_cra">>, <<"u_cra_alias">>),
+    ok = bondy_rbac:grant(Realm, #{
+        ~"permissions" => [~"wamp.call", ~"wamp.register"],
+        ~"uri" => ~"com.example.legacy.",
+        ~"match" => ~"prefix",
+        ~"roles" => [~"u_cra"]
+    }),
+    ok = bondy_rbac:grant(Realm, #{
+        ~"permissions" => [~"wamp.subscribe"],
+        ~"uri" => ~"com.example.legacy.topic",
+        ~"match" => ~"exact",
+        ~"roles" => [~"g_parent"]
+    }),
+    {ok, _} = bondy_rbac_source:add(Realm, #{
+        ~"usernames" => [~"u_cra", ~"u_scram"],
+        ~"authmethod" => ~"password",
+        ~"cidr" => ~"10.0.0.0/8",
+        ~"meta" => #{}
+    }),
+    ok.
+
+%% @private
+%% The realm's security model as its own modules read it back.
+security_state(Realm) ->
+    Users = lists:sort(bondy_rbac_user:list(Realm)),
+    Names = [maps:get(username, U) || U <- Users],
+    Groups = lists:sort(bondy_rbac_group:list(Realm)),
+    #{
+        users => Users,
+        alias => bondy_rbac_user:lookup(Realm, <<"u_cra_alias">>),
+        groups => Groups,
+        user_grants => [
+            {U, lists:sort(bondy_rbac:user_grants(Realm, U))}
+         || U <- Names
+        ],
+        group_grants => [
+            {G, lists:sort(bondy_rbac:group_grants(Realm, G))}
+         || #{name := G} <- Groups
+        ],
+        sources => lists:sort(bondy_rbac_source:list(Realm))
+    }.
+
+%% @private
+remove_security(Realm) ->
+    _ = [
+        ok = bondy_rbac_user:remove(Realm, maps:get(username, U))
+     || U <- bondy_rbac_user:list(Realm)
+    ],
+    _ = [
+        ok = bondy_rbac_group:remove(Realm, G)
+     || #{name := G} <- bondy_rbac_group:list(Realm),
+        G =/= anonymous
+    ],
+    ok.
+
+%% @private
+write_log(File, Head, Terms) ->
+    _ = file:delete(File),
+    {ok, Log} = disk_log:open([
+        {name, {?MODULE, File}},
+        {file, File},
+        {type, halt},
+        {size, infinity},
+        {head, Head}
+    ]),
+    ok = disk_log:log_terms(Log, Terms),
+    ok = disk_log:close(Log),
+    File.
+
+%% @private
+%% Runs the converter with this node's own escript and code, returning its
+%% exit status and output. The repository root is found lexically from the
+%% `_build/<profile>/lib/bondy_router' path: that entry is a symlink, so
+%% resolving `..' through it would land in `apps/'.
+export_to_legacy([Cmd | Args]) ->
+    LibDir = filename:dirname(code:lib_dir(bondy_router)),
+    Root = filename:join(
+        lists:sublist(
+            filename:split(LibDir), length(filename:split(LibDir)) - 3
+        )
+    ),
+    Script = filename:join([Root, "scripts", "export_to_legacy.escript"]),
+    Escript = filename:join([code:root_dir(), "bin", "escript"]),
+    Port = open_port({spawn_executable, Escript}, [
+        {args, [Script, Cmd, "--release", LibDir | Args]},
+        exit_status,
+        stderr_to_stdout,
+        binary
+    ]),
+    collect_port(Port, []).
+
+%% @private
+%% One section of the converter's report, `<Name>:' followed by indented
+%% `Reason Count' lines, as `#{Reason => Count}'; `#{}' when it is absent.
+report_section(Name, Report) ->
+    Lines = binary:split(Report, <<"\n">>, [global]),
+    case lists:dropwhile(fun(L) -> L =/= <<Name/binary, ":">> end, Lines) of
+        [] ->
+            #{};
+        [_ | Rest] ->
+            maps:from_list([
+                {Reason, binary_to_integer(Count)}
+             || <<"  ", Row/binary>> <- lists:takewhile(
+                    fun(L) -> binary:match(L, <<"  ">>) =:= {0, 2} end, Rest
+                ),
+                [Reason, Count] <- [
+                    binary:split(Row, <<" ">>, [global, trim_all])
+                ]
+            ])
+    end.
+
+%% @private
+%% The records of a converted file, as `#{Prefix => #{Key => Value}}', after
+%% checking each carries the converter's one-sibling `{0, 0, 0}' object.
+read_legacy(File) ->
+    {ok, Log} = disk_log:open([
+        {name, {?MODULE, File}}, {file, File}, {mode, read_only}
+    ]),
+    try
+        {_, [#{format := dvvset_log} | Terms]} = disk_log:chunk(Log, start),
+        lists:foldl(
+            fun(
+                {
+                    {Prefix, Key},
+                    {object, {[{_Actor, 1, [{V, {0, 0, 0}}]}], []}}
+                },
+                Acc
+            ) ->
+                maps:update_with(
+                    Prefix, fun(M) -> M#{Key => V} end, #{Key => V}, Acc
+                )
+            end,
+            #{},
+            Terms
+        )
+    after
+        ok = disk_log:close(Log)
+    end.
+
+%% @private
+collect_port(Port, Acc) ->
+    receive
+        {Port, {data, Data}} ->
+            collect_port(Port, [Data | Acc]);
+        {Port, {exit_status, Status}} ->
+            {Status, iolist_to_binary(lists:reverse(Acc))}
+    after 120000 ->
+        error(export_to_legacy_timeout)
+    end.
+
 %% @private
 %% Polls the (async) export/import worker until it returns to idle.
 wait_idle(0) ->
@@ -747,4 +1166,229 @@ wait_idle(N) ->
         {ok, _InProgress} ->
             timer:sleep(100),
             wait_idle(N - 1)
+    end.
+
+%% A path that is not Unicode text is refused by each call before it reaches
+%% the server: code points out of range or surrogates, a non-integer, an
+%% improper list, bytes that are not UTF-8. Text in either form is accepted.
+a_path_that_is_not_text_is_refused(_) ->
+    Bad = [[1114112], [55296], [foo], [97 | 98], <<255>>],
+    Calls = [
+        {~"path", fun(P) -> bondy_export:export(#{path => P}) end},
+        {~"filename", fun(P) -> bondy_export:import(#{filename => P}) end},
+        {~"filename", fun(P) -> bondy_export:status(#{filename => P}) end}
+    ],
+    _ = [
+        ?assertMatch(
+            {Key, P, {error, #{code := invalid_value, key := Key}}},
+            {Key, P, Call(P)}
+        )
+     || {Key, Call} <- Calls, P <- Bad
+    ],
+    Pid = whereis(bondy_export),
+    _ = [
+        ?assertEqual({error, not_found}, bondy_export:status(#{filename => P}))
+     || P <- [<<"/no/such/dir/file">>, "/no/such/dir/file"]
+    ],
+    ?assertEqual(Pid, whereis(bondy_export)).
+
+%% A status call for a file that does not exist answers `not_found`, permanent,
+%% through both procedures: a missing file, a path under a regular file, and
+%% the file of the last import once deleted (the clause that adds the import
+%% report). A directory answers `invalid_value`, permanent; any other file
+%% error passes through (a symlink loop). Not exercised: a log process that
+%% dies during the open, and `eacces` (CT may run as root).
+a_missing_file_status_is_not_found(Config) ->
+    Priv = ?config(priv_dir, Config),
+    Missing = filename:join(Priv, "no_such_file.bondy"),
+    _ = [
+        begin
+            M = bondy_wamp_message:call(
+                1, #{}, Proc, [#{~"filename" => list_to_binary(Missing)}], #{}
+            ),
+            {reply, #error{error_uri = Uri, kwargs = KWArgs}} =
+                bondy_wamp_api:handle_call(
+                    M, bondy_context:local_context(?MASTER_REALM_URI)
+                ),
+            ?assertEqual({Proc, ~"bondy.error.not_found"}, {Proc, Uri}),
+            ?assertMatch(#{~"nature" := ~"permanent"}, KWArgs)
+        end
+     || Proc <- [?BONDY_EXPORT_STATUS, ?BONDY_BACKUP_STATUS]
+    ],
+    Regular = filename:join(Priv, "regular_file"),
+    ok = file:write_file(Regular, <<>>),
+    ?assertEqual(
+        {error, not_found},
+        bondy_export:status(#{filename => filename:join(Regular, "x")})
+    ),
+    ?assertMatch(
+        {error, {invalid_value, filename, _, _}},
+        bondy_export:status(#{filename => Priv})
+    ),
+    DirCall = bondy_wamp_message:call(
+        1, #{}, ?BONDY_EXPORT_STATUS, [#{~"filename" => list_to_binary(Priv)}]
+    ),
+    {reply, #error{error_uri = DirUri, kwargs = DirKWArgs}} =
+        bondy_wamp_api:handle_call(
+            DirCall, bondy_context:local_context(?MASTER_REALM_URI)
+        ),
+    ?assertEqual(~"bondy.error.invalid_value", DirUri),
+    ?assertMatch(#{~"nature" := ~"permanent"}, DirKWArgs),
+    LoopA = filename:join(Priv, "loop_a"),
+    LoopB = filename:join(Priv, "loop_b"),
+    ok = file:make_symlink(LoopB, LoopA),
+    ok = file:make_symlink(LoopA, LoopB),
+    ?assertMatch(
+        {error, {file_error, _, eloop}},
+        bondy_export:status(#{filename => LoopA})
+    ),
+    {ok, #{filename := File}} = bondy_export:export(#{path => Priv}),
+    ok = wait_idle(100),
+    {ok, _} = bondy_export:import(#{filename => File, dry_run => true}),
+    ok = wait_idle(100),
+    ?assertMatch(
+        {ok, #{import := _}}, bondy_export:status(#{filename => File})
+    ),
+    ok = file:delete(File),
+    ?assertEqual({error, not_found}, bondy_export:status(#{filename => File})).
+
+%% A file that is not an export answers status `invalid_format`, never an
+%% error: a file that is not a disk log (empty, text), and disk logs whose
+%% first term import refuses (another format, not a map, an export header with
+%% no version). Status `ok` means import would accept the header, so the
+%% version-less header, which import refuses, is checked through both.
+a_file_that_is_not_an_export_has_status_invalid_format(Config) ->
+    Priv = ?config(priv_dir, Config),
+    Empty = filename:join(Priv, "empty_file"),
+    ok = file:write_file(Empty, <<>>),
+    Text = filename:join(Priv, "text_file"),
+    ok = file:write_file(Text, <<"hello\n">>),
+    WriteLog = fun(Name, Term) ->
+        F = filename:join(Priv, Name),
+        {ok, L} = disk_log:open([{name, make_ref()}, {file, F}, {type, halt}]),
+        ok = disk_log:log(L, Term),
+        ok = disk_log:close(L),
+        F
+    end,
+    Other = WriteLog("other_format.log", #{format => other}),
+    NotMap = WriteLog("not_a_map.log", {x, 1}),
+    NoVsn = WriteLog("no_vsn.log", #{format => bondy_db_export}),
+    %% Bytes after the header that are not a record: the first chunk reports
+    %% them (9 here), and an `invalid_format` answer carries that count.
+    Garbled = WriteLog("garbled.log", #{format => other}),
+    {ok, Logged} = file:read_file(Garbled),
+    ok = file:write_file(Garbled, <<Logged/binary, "garbage!garbage!">>),
+    _ = [
+        ?assertEqual(
+            {ok, #{filename => list_to_binary(F), status => invalid_format}},
+            bondy_export:status(#{filename => F})
+        )
+     || F <- [Empty, Text]
+    ],
+    _ = [
+        ?assertMatch(
+            {F, {ok, #{status := invalid_format, bad_bytes := 0}}},
+            {F, bondy_export:status(#{filename => F})}
+        )
+     || F <- [Other, NotMap, NoVsn]
+    ],
+    ?assertNot(
+        maps:is_key(
+            format, element(2, bondy_export:status(#{filename => NoVsn}))
+        )
+    ),
+    ?assertMatch(
+        {ok, #{status := invalid_format, bad_bytes := 9}},
+        bondy_export:status(#{filename => Garbled})
+    ),
+    M = bondy_wamp_message:call(
+        1, #{}, ?BONDY_EXPORT_STATUS, [#{~"filename" => list_to_binary(Text)}]
+    ),
+    ?assertMatch(
+        {reply, #result{args = [#{status := invalid_format}]}},
+        bondy_wamp_api:handle_call(
+            M, bondy_context:local_context(?MASTER_REALM_URI)
+        )
+    ),
+    ok = meck:new(bondy_event_manager, [passthrough, no_link]),
+    try
+        {ok, _} = bondy_export:import(#{filename => NoVsn, dry_run => true}),
+        ok = wait_idle(100),
+        Failures = [
+            Reason
+         || {_,
+                {bondy_event_manager, notify, [
+                    {[bondy, export, import, exception], #{reason := Reason}}
+                ]},
+                _} <- meck:history(bondy_event_manager)
+        ],
+        ?assertMatch([{invalid_header, #{format := bondy_db_export}}], Failures)
+    after
+        meck:unload(bondy_event_manager)
+    end.
+
+%% Each of the six export topics carries the path the call named, as a
+%% binary; encoded as JSON, it is a string. Events are matched
+%% by subscription, as the publisher does not keep their order.
+topics_carry_the_path_as_a_string(Config) ->
+    Priv = ?config(priv_dir, Config),
+    Master = ?MASTER_REALM_URI,
+    Topics = [
+        ?BONDY_EXPORT_STARTED,
+        ?BONDY_EXPORT_FINISHED,
+        ?BONDY_EXPORT_FAILED,
+        ?BONDY_EXPORT_IMPORT_STARTED,
+        ?BONDY_EXPORT_IMPORT_FINISHED,
+        ?BONDY_EXPORT_IMPORT_FAILED
+    ],
+    Ref = bondy_ref:new(internal, self(), bondy_session_id:new()),
+    Subs = [
+        {Topic,
+            element(
+                2, {ok, _} = bondy_broker:subscribe(Master, #{}, Topic, Ref)
+            )}
+     || Topic <- Topics
+    ],
+    try
+        Missing = filename:join(Priv, "no_such_dir"),
+        {ok, #{filename := Failed}} = bondy_export:export(#{path => Missing}),
+        ok = wait_idle(100),
+        {ok, #{filename := File}} = bondy_export:export(#{path => Priv}),
+        ok = wait_idle(100),
+        {ok, #{filename := File}} = bondy_export:import(#{filename => File}),
+        ok = wait_idle(100),
+        Absent = <<"/no/such/dir/import.bondy">>,
+        {ok, #{filename := Absent}} = bondy_export:import(#{filename => Absent}),
+        ok = wait_idle(100),
+        Expected = #{
+            ?BONDY_EXPORT_FAILED => Failed,
+            ?BONDY_EXPORT_STARTED => File,
+            ?BONDY_EXPORT_FINISHED => File,
+            ?BONDY_EXPORT_IMPORT_STARTED => File,
+            ?BONDY_EXPORT_IMPORT_FINISHED => File,
+            ?BONDY_EXPORT_IMPORT_FAILED => Absent
+        },
+        Received = maps:from_list([
+            receive
+                {?BONDY_REQ, _, Master, #event{subscription_id = SubId} = E} ->
+                    {Topic, E#event.args}
+            after 5000 -> error({no_event, Topic})
+            end
+         || {Topic, SubId} <- Subs
+        ]),
+        ?assertEqual(maps:map(fun(_, P) -> [P] end, Expected), Received),
+        {_, FinishedSub} = lists:keyfind(?BONDY_EXPORT_FINISHED, 1, Subs),
+        Wire = bondy_wamp_encoding:encode(
+            bondy_wamp_message:event(
+                FinishedSub, 1, #{}, maps:get(?BONDY_EXPORT_FINISHED, Received)
+            ),
+            json
+        ),
+        %% The text itself: a JSON string, not an array of integers.
+        ?assertNotEqual(
+            nomatch,
+            binary:match(iolist_to_binary(Wire), <<$", File/binary, $">>)
+        )
+    after
+        _ = [bondy_broker:unsubscribe(SubId, Master) || {_, SubId} <- Subs]
     end.

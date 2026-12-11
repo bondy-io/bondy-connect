@@ -2,6 +2,17 @@
 
 ## Unreleased
 ### Changes:
+- `bondy_connect_config:validate/1` refuses a `handler.rate` the token bucket
+  cannot hold with `{invalid_option, handler, rate, Value}`. It checked only
+  that the value was a map, so a bad rate raised `badarg` later, in the
+  connection process.
+- The `rate` of the `handler.rate` option is in tokens per second. It was in
+  tokens per millisecond, so multiply an existing value by 1000. The default,
+  5 a second, is unchanged.
+  The tutorial's load-regulation section documents both keys and their units.
+- The `rate` of the `handler.rate` option is at most 1,000,000 a second,
+  where it was 1,000,000,000: a faster rate was enforced up to 43% away from
+  its value.
 - A callee answers an INTERRUPT with `ERROR` for the INVOCATION, as the WAMP
   spec requires, instead of `ERROR` for the INTERRUPT. A `kill` cancel now
   settles the call at the router.

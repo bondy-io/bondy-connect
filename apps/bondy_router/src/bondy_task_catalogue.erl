@@ -416,6 +416,75 @@ list() ->
                 #{kind => procedure, ref => ~"bondy.mail.relay.list"}
             ]
         },
+        %% `bondy.listener.auth_fence.set` is its own inverse: a call with the
+        %% previous value, or with `null` for the configured one, restores the
+        %% listener. `idempotent` is pinned by
+        %% `bondy_listener_api_SUITE:auth_fence_set_changes_one_listener`.
+        #{
+            id => ~"bondy.listener.auth_fence.set",
+            title => ~"Turn the authentication fence of a listener on or off",
+            summary =>
+                <<
+                    "Set whether the authentication freshness fence applies on "
+                    "one listener of this node. Off lets the node authenticate "
+                    "on that listener against a view that may miss a change "
+                    "made elsewhere. The change is local to the node and is "
+                    "lost on restart."
+                >>,
+            impact => recoverable,
+            blast_radius => node,
+            idempotent => true,
+            dry_run => false,
+            args => [
+                #{
+                    ~"type" => ~"string",
+                    ~"description" => ~"The listener name."
+                },
+                #{
+                    ~"type" => [~"boolean", ~"null"],
+                    ~"description" =>
+                        <<
+                            "true for on, false for off, null for the "
+                            "listener's configured setting."
+                        >>
+                }
+            ],
+            reverses => ~"bondy.listener.auth_fence.set",
+            observe_with => [
+                #{kind => procedure, ref => ~"bondy.listener.auth_fence.get"}
+            ]
+        },
+        %% `auth_fence.set` is its own inverse: calling it with the previous
+        %% policy restores the node. `idempotent` is pinned by
+        %% `bondy_cluster_api_SUITE:auth_fence_set_changes_the_policy`.
+        #{
+            id => ~"bondy.cluster.auth_fence.set",
+            title => ~"Set the authentication fence isolation policy",
+            summary =>
+                <<
+                    "Set what this node's authentication freshness fence does "
+                    "while the node cannot confirm its users and grants with a "
+                    "peer. `proceed` lets a node that reaches no peer keep "
+                    "authenticating against a view that may miss a change made "
+                    "elsewhere. The change is local to the node and is lost on "
+                    "restart."
+                >>,
+            impact => recoverable,
+            blast_radius => node,
+            idempotent => true,
+            dry_run => false,
+            args => [
+                #{
+                    ~"type" => ~"string",
+                    ~"enum" => [~"refuse", ~"proceed", ~"quorum"],
+                    ~"description" => ~"The isolation policy."
+                }
+            ],
+            reverses => ~"bondy.cluster.auth_fence.set",
+            observe_with => [
+                #{kind => procedure, ref => ~"bondy.cluster.auth_fence.get"}
+            ]
+        },
         %% The only `destructive` entry: the grade is about what the removal
         %% RELEASES. Membership is the reclamation authority
         %% (`bondy_oplog_instance:reclamation_members/0`), so once a node is

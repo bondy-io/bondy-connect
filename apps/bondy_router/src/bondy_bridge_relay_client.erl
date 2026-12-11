@@ -1443,10 +1443,23 @@ proxy_entry(#{id := SessionId}, State, Entry) ->
 
 %% @private
 send_session_message(SessionId, Msg, State) ->
-    send_message({session_message, SessionId, Msg}, State).
+    Payload = bondy_bridge_relay:session_message_to_external(Msg),
+    send_message({session_message, SessionId, Payload}, State).
 
-forward_remote_message(Msg, To, Opts, SessionId, State) ->
-    #{realm_uri := RealmUri, ref := MyRef} = session(SessionId, State),
-
-    SendOpts = bondy_router_peer:add_via(MyRef, Opts),
-    bondy_router:forward(Msg, To, SendOpts#{realm_uri => RealmUri}).
+%% A relayed message whose payload fails the WAMP ingress check is dropped;
+%% the connection stays up.
+forward_remote_message(Msg0, To, Opts, SessionId, State) ->
+    case bondy_wamp_message:from_external(Msg0) of
+        {ok, Msg} ->
+            #{realm_uri := RealmUri, ref := MyRef} = session(SessionId, State),
+            SendOpts = bondy_router_peer:add_via(MyRef, Opts),
+            bondy_router:forward(Msg, To, SendOpts#{realm_uri => RealmUri});
+        {error, malformed} ->
+            ?LOG_WARNING(#{
+                description =>
+                    "Dropped a relayed message whose payload fails the "
+                    "WAMP ingress check",
+                session_id => SessionId,
+                message_type => element(1, Msg0)
+            })
+    end.

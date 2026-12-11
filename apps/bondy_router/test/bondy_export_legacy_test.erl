@@ -276,3 +276,45 @@ obj(Entries) ->
 
 dot(N) ->
     {1, list_to_atom("node" ++ integer_to_list(N))}.
+
+%% =============================================================================
+%% scripts/export_to_legacy.escript — the release functions it requires
+%% =============================================================================
+
+%% Every function the converter requires of a release is exported by a build
+%% without `TEST', the build a release ships. The test profile defines `TEST',
+%% so loading the modules here would not show an export guarded by it; each
+%% module is compiled again from its source without it.
+converter_requirements_are_exported_without_test_test() ->
+    Src = proplists:get_value(source, bondy_rbac:module_info(compile)),
+    Root = filename:dirname(
+        filename:dirname(filename:dirname(filename:dirname(Src)))
+    ),
+    {ok, Script} = file:read_file(
+        filename:join([Root, "scripts", "export_to_legacy.escript"])
+    ),
+    [_, Rest] = binary:split(Script, <<"-define(REQUIRED, ">>),
+    [List | _] = binary:split(Rest, <<").">>),
+    {ok, Tokens, _} = erl_scan:string(binary_to_list(List) ++ "."),
+    {ok, Required} = erl_parse:parse_term(Tokens),
+    ?assertMatch([_ | _], Required),
+    ?assertEqual(
+        [],
+        [
+            MFA
+         || {M, F, A} = MFA <- Required,
+            not lists:member({F, A}, exports_without_test(M))
+        ]
+    ).
+
+exports_without_test(Mod) ->
+    Src = proplists:get_value(source, Mod:module_info(compile)),
+    AppDir = filename:dirname(filename:dirname(Src)),
+    {ok, Mod, Beam} = compile:file(Src, [
+        binary,
+        return_errors,
+        {i, filename:join(AppDir, "include")},
+        {i, filename:join(AppDir, "src")}
+    ]),
+    {ok, {Mod, [{exports, Exports}]}} = beam_lib:chunks(Beam, [exports]),
+    Exports.

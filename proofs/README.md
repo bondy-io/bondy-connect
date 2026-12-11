@@ -60,6 +60,7 @@ cd proofs/quint && quint verify --backend=tlc --main <Model>_<Name> --invariant 
 | `RibReading.qnt` | Does the same RIB reading policy hold under the real HLC, and how far may the wall clock step back across a reboot? |
 | `ReadCache.qnt` | Can a read-cache fill that raced a projection write and its invalidation outlive that write? |
 | `AuthFence.qnt` | Which events may confirm the authentication fence, so that no node authenticates on a security view that misses a revocation? |
+| `BootstrapDispatch.qnt` | Does every instance that needs a catalogue bootstrap get one? Can a reply other than a snapshot drop a re-bootstrap that was asked for? |
 
 ## Scope
 
@@ -828,6 +829,40 @@ than `MaxLag`, a node whose fence passes has seen it. `MaxLag = 1`,
 node that syncs after the revocation. Matching test:
 `bondy_db_bookie_restart_test` (`assert_ae_targets_kept/3`). Not modelled:
 more than two nodes or one revocation, and `quorum`.
+
+### `BootstrapDispatch.qnt` — does every instance that needs a bootstrap get one
+
+One requesting instance, two peers, one gap that only an install repairs.
+A peer answers `init` with a snapshot, `busy`, an error or `no_snapshot`.
+Invariant `requestKept`: a flagged re-bootstrap stays flagged until an
+install. Temporal property `live`: under fairness, the instance ends `live`
+with no gap.
+
+| Config | Rule | Result |
+|---|---|---|
+| `_Shipped` | `no_snapshot` is a success, every exit but `busy` drops the flag, `first` | **violated** in 4 steps — a starting peer's `no_snapshot` drops the flag; `live` holds only because a later round flags again |
+| `_Fixed` | `no_snapshot` is an error, only an install drops the flag | clean (46 states), with `live` |
+| `_Shipped_NoProjection` | head peer can never serve | **violated**, `live` — every dispatch asks the head peer |
+| `_Fixed_NoProjection` | the fix, same peers | **violated**, `live` — the reply rule alone does not move to another peer |
+| `_Fixed_NoProjection_RoundRobin` | the fix with `round_robin` | clean (40 states), with `live` |
+| `_Fixed_Live_NoProjection` | the fix; a live instance whose gap `p1` (no projection) flags | **violated**, `live` — the kept flag asks `p1` forever while `p2` could serve |
+| `_FixedRotate_Live_NoProjection` | the fix, and a refusal moves the flag to the next peer | clean (60 states), with `live` |
+| `_FixedRotate_Live_NoProjection3` | as above, three peers, two with no projection | clean (216 states), with `live` |
+| `_FixedRotate` | the rotation, every peer can serve | clean (62 states), with `live` |
+| `_FixedRotate_NoProjection` | the rotation; a `pre_bootstrap` or owed instance, no flag, head with no projection | clean (56 states), with `live` |
+| `_FixedRotate_RoundRobin_NoProjection3` | the rotation applies under `first` only; `round_robin`, three peers, only `p2` can serve | clean (180 states), with `live`; rotating under `round_robin` too is **violated**, `live` — `p2` is never asked |
+
+The code follows `FixedRotate` for every bootstrap dispatch, with the
+rotation under `first` only
+(`bondy_oplog_sync_scheduler_SUITE`: `round_robin_asks_every_peer_after_refusals`): a flagged
+re-bootstrap, an owed install and a `pre_bootstrap` instance
+(`bondy_oplog_compaction_cluster_SUITE`: `rebootstrap_request_survives_a_refused_session`,
+`rebootstrap_moves_past_a_refusing_peer`, `owed_install_moves_past_a_refusing_peer`).
+
+Not modelled: the strike counts of the real detectors, `random`, more than
+three peers, `bondy_oplog_registry:owes_install/1`, and a crashing session.
+`live` is not vacuous: the probe `fairness implies false` is violated on every
+instance where `live` holds.
 
 ## Implementation status: proved vs built
 

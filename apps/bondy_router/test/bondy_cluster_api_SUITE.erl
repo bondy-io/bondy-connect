@@ -40,6 +40,9 @@ all() ->
         members_lists_this_node,
         connections_answers_an_envelope,
         info_answers_this_node_spec,
+        auth_fence_get_reports_the_node,
+        auth_fence_set_changes_the_policy,
+        auth_fence_set_is_refused_on_a_standalone_node,
         leave_of_a_non_member_is_refused,
         leave_of_an_unknown_atom_creates_no_atom,
         a_silent_peer_makes_a_leave_unsafe,
@@ -66,7 +69,7 @@ end_per_suite(Config) ->
 %% =============================================================================
 
 members_lists_this_node(_) ->
-    Members = call(?BONDY_CLUSTER_MEMBERS, []),
+    #{<<"values">> := Members} = call(?BONDY_CLUSTER_MEMBERS, []),
     ?assert(lists:member(partisan:node(), Members)).
 
 connections_answers_an_envelope(_) ->
@@ -74,7 +77,7 @@ connections_answers_an_envelope(_) ->
     ?assertEqual(
         atom_to_binary(partisan:node()), maps:get(<<"node">>, Reply)
     ),
-    Conns = maps:get(<<"connections">>, Reply),
+    Conns = maps:get(<<"values">>, Reply),
     ?assert(is_list(Conns)),
     %% Shape, not count: a single-node suite has no peer connections, and the
     %% envelope must still be well formed rather than absent.
@@ -87,6 +90,73 @@ connections_answers_an_envelope(_) ->
     ).
 
 %% =============================================================================
+%% CASES — the authentication fence
+%% =============================================================================
+
+%% The reply names this node, says whether the fence admits, gives the policy
+%% and gives the fence settings of each enabled listener, as
+%% `bondy.listener.auth_fence.get` replies them. They are compared with the
+%% inventory, not with literals, so the case follows the suite's configuration.
+auth_fence_get_reports_the_node(_) ->
+    Reply = call(?BONDY_CLUSTER_AUTH_FENCE_GET, []),
+    ?assertEqual(atom_to_binary(partisan:node()), maps:get(~"node", Reply)),
+    ?assertEqual(
+        bondy_auth:security_fence() =:= ok, maps:get(~"admits", Reply)
+    ),
+    ?assertEqual(~"refuse", maps:get(~"on_isolation", Reply)),
+    Expected =
+        #{
+            atom_to_binary(N) => bondy_listener_wamp_api:auth_fence(N)
+         || #{name := N, enabled := true} <-
+                bondy_listener_manager:listeners()
+        },
+    ?assert(map_size(Expected) >= 2),
+    ?assertEqual(Expected, maps:get(~"listeners", Reply)).
+
+%% `set` changes what the fence reads (`bondy_auth:fence_on_isolation/0`) and
+%% answers with the new state. Calling it twice with one value gives the same
+%% state, which is the catalogue's `idempotent` claim. A value outside the
+%% three policies is refused and changes nothing, and it creates no atom.
+auth_fence_set_changes_the_policy(_) ->
+    ?assertEqual(refuse, bondy_auth:fence_on_isolation()),
+    try
+        First = call(?BONDY_CLUSTER_AUTH_FENCE_SET, [~"proceed"]),
+        ?assertEqual(~"proceed", maps:get(~"on_isolation", First)),
+        ?assertEqual(proceed, bondy_auth:fence_on_isolation()),
+        ?assertEqual(First, call(?BONDY_CLUSTER_AUTH_FENCE_SET, [~"proceed"])),
+        ?assertEqual(First, call(?BONDY_CLUSTER_AUTH_FENCE_GET, [])),
+
+        Bogus = ~"bondy_cluster_api_suite_never_a_policy",
+        lists:foreach(
+            fun(Value) ->
+                E = call_error(?BONDY_CLUSTER_AUTH_FENCE_SET, [Value]),
+                ?assertEqual(~"bondy.error.invalid_value", E#error.error_uri),
+                ?assertEqual(proceed, bondy_auth:fence_on_isolation())
+            end,
+            [Bogus, 1, #{}]
+        ),
+        ?assertError(badarg, binary_to_existing_atom(Bogus, utf8)),
+
+        Last = call(?BONDY_CLUSTER_AUTH_FENCE_SET, [~"quorum"]),
+        ?assertEqual(~"quorum", maps:get(~"on_isolation", Last)),
+        ?assertEqual(quorum, bondy_auth:fence_on_isolation())
+    after
+        ok = bondy_auth:set_fence_on_isolation(refuse)
+    end.
+
+%% With clustering disabled the fence admits whatever the policy, so `set`
+%% answers `bondy.error.cluster_disabled` and changes nothing, as `leave` does.
+auth_fence_set_is_refused_on_a_standalone_node(_) ->
+    ok = application:set_env(bondy_cluster, enabled, false),
+    try
+        E = call_error(?BONDY_CLUSTER_AUTH_FENCE_SET, [~"proceed"]),
+        ?assertEqual(~"bondy.error.cluster_disabled", E#error.error_uri),
+        ?assertEqual(refuse, bondy_auth:fence_on_isolation())
+    after
+        ok = application:set_env(bondy_cluster, enabled, true)
+    end.
+
+%% =============================================================================
 %% CASES — leave refusals
 %% =============================================================================
 
@@ -96,7 +166,7 @@ connections_answers_an_envelope(_) ->
 leave_of_a_non_member_is_refused(_) ->
     {ok, Before} = partisan_peer_service:members(),
     E = call_error(?BONDY_CLUSTER_LEAVE, [<<"nosuch@nowhere">>]),
-    ?assertMatch(#error{}, E),
+    ?assertEqual(~"bondy.error.not_found", E#error.error_uri),
     {ok, After} = partisan_peer_service:members(),
     ?assertEqual(lists:sort(Before), lists:sort(After)).
 
@@ -126,7 +196,18 @@ a_silent_peer_makes_a_leave_unsafe(_) ->
     Survey = bondy_cluster_api:survey([Silent]),
     ?assertEqual(false, maps:get(safe, Survey)),
     ?assertEqual([Silent], maps:get(silent, Survey)),
-    ?assertEqual([], maps:get(answered, Survey)).
+    ?assertEqual([], maps:get(answered, Survey)),
+    %% The refusal is transient and names the members.
+    ?assertMatch(
+        #{
+            type := unavailable,
+            details := #{
+                ~"reason" := ~"members_silent",
+                ~"members" := [~"bondy_cluster_api_suite_silent@127.0.0.1"]
+            }
+        },
+        bondy_cluster_api:unsafe_error(Survey)
+    ).
 
 %% The other side of the same hazard: a member that answers but is NOT READY
 %% is up without being fully started, which is the under-advertising case — it
@@ -144,7 +225,14 @@ a_not_ready_peer_makes_a_leave_unsafe(_) ->
         Survey = bondy_cluster_api:survey([Self]),
         ?assertEqual(false, maps:get(safe, Survey)),
         ?assertEqual([Self], maps:get(not_ready, Survey)),
-        ?assertEqual([], maps:get(silent, Survey))
+        ?assertEqual([], maps:get(silent, Survey)),
+        ?assertMatch(
+            #{
+                type := unavailable,
+                details := #{~"reason" := ~"members_not_ready"}
+            },
+            bondy_cluster_api:unsafe_error(Survey)
+        )
     after
         ok = bondy_config:set(status, Saved)
     end.
@@ -210,6 +298,8 @@ procedures() ->
         {?BONDY_CLUSTER_CONNECTIONS, [], master_realm},
         {?BONDY_CLUSTER_MEMBERS, [], master_realm},
         {?BONDY_CLUSTER_INFO, [], master_realm},
+        {?BONDY_CLUSTER_AUTH_FENCE_GET, [], master_realm},
+        {?BONDY_CLUSTER_AUTH_FENCE_SET, [~"proceed"], master_realm},
         {?BONDY_CLUSTER_JOIN, [], refused}
     ].
 

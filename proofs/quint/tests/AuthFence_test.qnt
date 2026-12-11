@@ -37,14 +37,15 @@ module AuthFence_Refuse_test {
       .then(revoke)
       .then(tick)
       .then(tick)
-      .expect(fenceSafe and not(passes(views.get("r2"), now)))
+      .expect(fenceSafe and not(passes("r2")))
       .then(heal)
       .then(sync("r2", "r1"))
       .expect(fenceSafe and views.get("r2").sawRevocation)
 }
 
-/// Under `Proceed` an isolated node confirms itself and passes without the
-/// revocation.
+/// Under `Proceed` a node that reaches no peer passes without the revocation.
+/// The policy is applied where the fence is read, so the node stops passing
+/// as soon as it reaches a peer again, and passes again once it has synced.
 module AuthFence_Proceed_test {
   import AuthFenceTypes.* from "../specs/AuthFence"
   import AuthFenceConfigs.* from "../configs/AuthFence.configs"
@@ -60,6 +61,9 @@ module AuthFence_Proceed_test {
       .then(revoke)
       .then(tick)
       .then(tick)
-      .then(isolated("r2"))
-      .expect(not(fenceSafe))
+      .expect(passes("r2") and not(fenceSafe))
+      .then(heal)
+      .expect(fenceSafe and not(passes("r2")))
+      .then(sync("r2", "r1"))
+      .expect(fenceSafe and passes("r2") and views.get("r2").sawRevocation)
 }

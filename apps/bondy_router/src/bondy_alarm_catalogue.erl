@@ -369,16 +369,27 @@ list() ->
             affects_ready => false,
             summary =>
                 <<
-                    "The node has refused every new authentication for longer "
+                    "The authentication freshness fence has refused new "
+                    "authentication on the node's fenced listeners for longer "
                     "than the alarm threshold"
                 >>,
             detail_keys => [namespaces, threshold_ms],
-            observe_with => [],
-            tasks => [],
+            observe_with => [
+                #{
+                    kind => procedure,
+                    ref => <<"bondy.cluster.auth_fence.get">>
+                },
+                #{kind => procedure, ref => <<"bondy.cluster.connections">>}
+            ],
+            tasks => [
+                <<"bondy.cluster.auth_fence.set">>,
+                <<"bondy.listener.auth_fence.set">>
+            ],
             config_keys => [
                 <<"db.oplog.aae.fence.alarm">>,
                 <<"db.oplog.aae.fence.max_lag">>,
-                <<"db.oplog.aae.fence.on_isolation">>
+                <<"db.oplog.aae.fence.on_isolation">>,
+                <<"listeners.$name.auth_fence">>
             ]
         },
         %% Raised by `bondy_oplog_instance`, once at

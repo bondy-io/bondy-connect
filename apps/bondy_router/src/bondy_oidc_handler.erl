@@ -34,8 +34,7 @@ init(Req0, State) ->
     Req = bondy_http_utils:set_all_headers(Req1),
     case cowboy_req:method(Req) of
         <<"OPTIONS">> ->
-            Req1 = cowboy_req:reply(?HTTP_OK, #{}, <<>>, Req),
-            {ok, Req1, State};
+            {ok, cowboy_req:reply(?HTTP_OK, #{}, <<>>, Req), State};
         _ ->
             dispatch(Req, State)
     end.
@@ -463,7 +462,10 @@ check_login(Req, RealmUri, Authid, Authroles) ->
                     Authid,
                     Authroles,
                     SourceIP,
-                    #{claims => #{authmethod => ?OIDCRP_AUTH}}
+                    #{
+                        claims => #{authmethod => ?OIDCRP_AUTH},
+                        listener => maps:get(ref, Req)
+                    }
                 )
             of
                 {ok, Ctxt} ->

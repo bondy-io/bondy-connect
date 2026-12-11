@@ -22,6 +22,7 @@ the latest read-relevant state of every running instance:
 | `instance_pid` | `init/terminate` of the instance gen_server |
 | `origin`       | `init` of the instance gen_server |
 | `mst`          | every state-mutating handle_call |
+| `root`         | with `mst`, and whenever the root moves |
 | `watermark`    | compact |
 | `snapshot`     | compact |
 | `live_size`    | every state-mutating handle_call |
@@ -30,6 +31,7 @@ the latest read-relevant state of every running instance:
 | `sup_pid`      | `bondy_oplog_instance_dyn_sup:start_instance/2` |
 | `overlay_tab`  | `init` of the instance gen_server (immutable thereafter) |
 | `fused`        | `init` (immutable thereafter) |
+| `owes_install` | every change of the instance's re-fold mark |
 
 The table is borrowed from `bondy_connect_table_manager`, its heir, so its rows
 outlive a crash of this process and a restarted registry claims them back;
@@ -63,6 +65,11 @@ table's lifecycle tied to a supervisor child.
     instance_pid :: pid(),
     origin :: bondy_oplog_origin:t(),
     mst :: bondy_mst:t(),
+    %% The root hash of `mst`, published with it, for a reader that compares
+    %% roots without copying the tree handle (the sync scheduler's throttle,
+    %% `root/1`). Like `mst`, it can lag a compaction, so it is never the root
+    %% advertised to a peer (`bondy_oplog_instance:root_hash/1`).
+    root :: binary() | undefined,
     watermark :: undefined | bondy_oplog_event:event_key(),
     snapshot :: undefined | {bondy_oplog_event:event_key(), term()},
     live_size :: non_neg_integer(),
@@ -155,6 +162,12 @@ table's lifecycle tied to a supervisor child.
     %% instance's `init/1` finishing; treated as "live" by the
     %% applier when missing (no gate).
     lifecycle :: bondy_oplog_bootstrap_lifecycle:handle() | undefined,
+    %% Whether the instance's re-fold mark says `installing` or was found at
+    %% boot: only a catalogue install clears either. Written by the instance
+    %% on every change of the mark (`bondy_oplog_instance:set_refold/2`); read
+    %% by the sync scheduler's tick through `owes_install/1`, which makes no
+    %% call into the instance.
+    owes_install = false :: boolean(),
     %% Ephemeral fused-writer flag. `true` only for ephemeral (ets
     %% projection) instances that opt into the single-process write
     %% path (applier `cell_apply` + instance MST install fused into
@@ -201,6 +214,7 @@ table's lifecycle tied to a supervisor child.
     instance_pid := pid(),
     origin := bondy_oplog_origin:t(),
     mst := bondy_mst:t(),
+    root := binary() | undefined,
     watermark := undefined | bondy_oplog_event:event_key(),
     snapshot := undefined | {bondy_oplog_event:event_key(), term()},
     live_size := non_neg_integer(),
@@ -232,6 +246,7 @@ table's lifecycle tied to a supervisor child.
 -export([instance_pid/1]).
 -export([origin/1]).
 -export([mst/1]).
+-export([root/1]).
 -export([watermark/1]).
 -export([live_size/1]).
 -export([wal_pid/1]).
@@ -252,6 +267,7 @@ table's lifecycle tied to a supervisor child.
 -export([remote_gen/1]).
 -export([max_install_in_flight/1]).
 -export([lifecycle/1]).
+-export([owes_install/1]).
 -export([instance_id_by_sup_pid/1]).
 %% Composite reads — pull several fields in one ETS lookup. Used by
 %% hot lock-free reader paths in `bondy_oplog_instance` that would
@@ -287,6 +303,7 @@ table's lifecycle tied to a supervisor child.
 -endif.
 -export([set_install_in_flight/3]).
 -export([set_lifecycle/2]).
+-export([set_owes_install/2]).
 -export([set_tables_registered/2]).
 -export([set_remote_gen/2]).
 
@@ -346,7 +363,7 @@ unregister(InstanceId) when is_binary(InstanceId) ->
 
 -doc """
 Updates the mutable per-instance fields in place (`instance_pid`,
-`origin`, `mst`, `watermark`, `snapshot`, `live_size`). Called
+`origin`, `mst`, `root`, `watermark`, `snapshot`, `live_size`). Called
 by the instance gen_server after every state-mutating handle_call.
 Leaves `wal_pid`, `applier_pid`, and `sup_pid` alone so a publish
 from the instance doesn't clobber a sibling's pid set independently
@@ -366,6 +383,7 @@ publish(#{instance_id := Id} = Entry) ->
         {#entry.instance_pid, maps:get(instance_pid, Entry)},
         {#entry.origin, maps:get(origin, Entry)},
         {#entry.mst, maps:get(mst, Entry)},
+        {#entry.root, maps:get(root, Entry)},
         {#entry.watermark, maps:get(watermark, Entry)},
         {#entry.snapshot, maps:get(snapshot, Entry)},
         {#entry.live_size, maps:get(live_size, Entry)}
@@ -495,6 +513,16 @@ origin(InstanceId) ->
 mst(InstanceId) ->
     field(InstanceId, #entry.mst).
 
+-doc """
+The root hash of the instance's published MST (see the `root` field note), or
+`undefined` for an empty tree or an instance with no row. One field read: the
+tree handle is not copied.
+""".
+-spec root(instance_id()) -> binary() | undefined.
+
+root(InstanceId) ->
+    field(InstanceId, #entry.root).
+
 -spec watermark(instance_id()) ->
     undefined | bondy_oplog_event:event_key().
 
@@ -577,6 +605,31 @@ single `atomics:get/2`.
 
 lifecycle(InstanceId) ->
     field(InstanceId, #entry.lifecycle).
+
+-doc """
+Whether the instance owes a catalogue install: its re-fold mark says
+`installing`, from `bondy_oplog_instance:begin_install/3` until
+`bondy_oplog_instance:install_target/2`, or the instance found the mark at
+boot. Only a catalogue install clears the mark. A session that is still
+installing also reads `true`; `bondy_oplog_sync_scheduler` dispatches a
+re-bootstrap only for an instance with no bootstrap in flight.
+
+`false` when the instance is not running. The instance's `terminate/2` leaves
+the row in place, so the row outlives every incarnation, and its
+`instance_pid` is checked. A restarted instance writes the mark it finds in its
+checkpoint before its first `publish/1` puts its own pid in the row.
+""".
+-spec owes_install(instance_id()) -> boolean().
+
+owes_install(InstanceId) when is_binary(InstanceId) ->
+    case ets:lookup(?TABLE, InstanceId) of
+        [#entry{owes_install = true, instance_pid = Pid}] ->
+            is_process_alive(Pid);
+        [#entry{owes_install = false}] ->
+            false;
+        [] ->
+            false
+    end.
 
 -doc """
 Returns the cached fast-path bundle for an instance, or `undefined`
@@ -1291,6 +1344,18 @@ set_lifecycle(InstanceId, Handle) when is_binary(InstanceId) ->
     ok.
 
 -doc """
+Publishes whether the instance owes a catalogue install (see `owes_install/1`).
+Written only by the instance, on every change of its re-fold mark.
+""".
+-spec set_owes_install(instance_id(), boolean()) -> ok.
+
+set_owes_install(InstanceId, Bool) when
+    is_binary(InstanceId), is_boolean(Bool)
+->
+    _ = update_field(InstanceId, #entry.owes_install, Bool),
+    ok.
+
+-doc """
 Publishes the routing-directory readiness (see the `tables_registered` field
 note). Written by the applier at `init/1` from its `drain_gated` opt, and set
 `true` by `bondy_oplog_instance:open_drain_gate/1` and again by the applier
@@ -1381,6 +1446,7 @@ to_record(#{instance_id := Id} = M) ->
         instance_pid = maps:get(instance_pid, M),
         origin = maps:get(origin, M),
         mst = maps:get(mst, M),
+        root = maps:get(root, M),
         watermark = maps:get(watermark, M),
         snapshot = maps:get(snapshot, M),
         live_size = maps:get(live_size, M),

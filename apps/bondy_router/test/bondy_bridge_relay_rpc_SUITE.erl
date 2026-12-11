@@ -41,12 +41,20 @@
 -define(PUB_REALM, <<"com.bondy.bridge_pub">>).
 -define(PUB_TOPIC, <<"com.bridge.pub.encoded">>).
 -define(LATE_REALM, <<"com.bondy.bridge_late">>).
+-define(EXT_REALM, <<"com.bondy.bridge_ext">>).
+-define(CBOR_REALM, <<"com.bondy.bridge_cbor_call">>).
+-define(CBOR_PROC, <<"com.bridge.rpc.cbor_echo">>).
+-define(PPT_REALM, <<"com.bondy.bridge_ppt">>).
+-define(PPT_PROC, <<"com.bridge.rpc.ppt">>).
 
 all() ->
     [
         boot_loads_every_app_module,
         bridged_call_hop_trace,
         bridged_encoded_publish_keeps_payload,
+        a_relayed_partial_from_an_older_release_is_checked_on_receipt,
+        a_bridged_cbor_call_keeps_its_payload_both_ways,
+        a_bridge_peer_cannot_set_the_ppt_attributes_of_an_invocation,
         registry_changes_after_the_bridge_opens_reach_the_core,
         crashing_server_redials_with_backoff,
         retry_budget_has_no_time_limit,
@@ -259,6 +267,471 @@ bridged_encoded_publish_keeps_payload(Config) ->
             <<"ct_pub_bridge">>
         ])
     end.
+
+%% A router on an earlier release relays a CBOR partial without its item count
+%% (`{cbor, Tail}`), the shape every release puts in a frame. The frames here
+%% are built as such a router builds them and written to the edge client's
+%% socket: a valid one is delivered on the core, and each malformed tail
+%% (truncated, three items, one item then garbage) drops that one message.
+%% The last valid frame arrives on the same connection, so it stayed up; before
+%% the check, a malformed PUBLISH tail aborted the connection. The new-release
+%% direction is `bridged_encoded_publish_keeps_payload`, which fails if a send
+%% site leaves the count in the frame (the receiver refuses `{cbor, _, _}`).
+a_relayed_partial_from_an_older_release_is_checked_on_receipt(Config) ->
+    [{_, Core, _}, {_, Edge, _}] = proplists:get_value(nodes, Config),
+    Topic = <<"com.bridge.pub.external">>,
+    Name = <<"ct_external_bridge">>,
+    #{public := Pub} = KeyPair = bondy_cryptosign:generate_key(),
+    ok = erpc:call(Core, ?MODULE, do_create_core_realm, [?EXT_REALM, Pub]),
+    ok = erpc:call(
+        Edge, bondy_trace_context_SUITE, do_create_open_realm, [?EXT_REALM]
+    ),
+    ok = erpc:call(
+        Core, ?MODULE, do_subscribe_relay, [?EXT_REALM, Topic, self()]
+    ),
+    Port = erpc:call(Core, ranch, get_port, [bridge]),
+    ok = erpc:call(
+        Edge, ?MODULE, do_add_bridge, [Port, ?EXT_REALM, KeyPair, Name, []]
+    ),
+    Frame = fun(Tail) ->
+        Publish = #publish{
+            request_id = 1,
+            options = #{},
+            topic_uri = Topic,
+            partial = {cbor, Tail}
+        },
+        {forward, undefined, Publish, #{}}
+    end,
+    Valid = fun(Arg) ->
+        Bin = bondy_wamp_cbor:encode(
+            [?PUBLISH, 1, #{}, Topic, [Arg], #{~"k" => 1}]
+        ),
+        {_, Tail, 2} = bondy_wamp_cbor:decode_head(Bin, 4),
+        Frame(Tail)
+    end,
+    Malformed = [
+        Frame(T)
+     || T <- [
+            <<16#59, 0>>, <<16#81, 1, 16#81, 2, 16#81, 3>>, <<16#81, 1, 16#FF>>
+        ]
+    ],
+    try
+        Client = erpc:call(Edge, ?MODULE, do_bridge_child_pid, [Name]),
+        Frames = [Valid(~"first")] ++ Malformed ++ [Valid(~"last")],
+        ok = erpc:call(
+            Edge,
+            ?MODULE,
+            do_send_raw_session_messages,
+            [Name, ?EXT_REALM, Frames]
+        ),
+        ?assertEqual(
+            [[~"first"], [~"last"]],
+            [receive_core_event_args(Topic) || _ <- [1, 2]]
+        ),
+        receive
+            {core_event, #event{} = Unexpected} ->
+                error({unexpected_event, Unexpected})
+        after 1000 ->
+            ok
+        end,
+        ?assertEqual(
+            Client, erpc:call(Edge, ?MODULE, do_bridge_child_pid, [Name])
+        )
+    after
+        _ = erpc:call(Edge, bondy_bridge_relay_manager, remove_bridge, [Name])
+    end.
+
+%% A CBOR CALL decoded off the wire on the core reaches the edge callee with
+%% its payload as it arrived ({cbor, _, 2}), and the callee's CBOR YIELD, also
+%% off the wire, returns to the core caller the same way. The CALL leg is the
+%% only check on the server's send site (`handle_out/4`) and the client's
+%% receive path; the YIELD leg checks the client's send site and the server's
+%% non-PUBLISH receive. Before the call, one malformed frame goes each way (an
+%% INVOCATION to the client, a CALL to the server): each side logs that it
+%% dropped its frame (the warnings are relayed from the peers), the client
+%% process is the same afterwards, and the call still completes on that
+%% connection. A missed `to_external/1` raises `function_clause` in the
+%% receiver's `from_external_partial/1`, and the call never completes. Edge
+%% callers cannot reach core callees: the bridge proxies registrations from
+%% edge to core only.
+a_bridged_cbor_call_keeps_its_payload_both_ways(Config) ->
+    [{_, Core, _}, {_, Edge, _}] = proplists:get_value(nodes, Config),
+    Name = <<"ct_cbor_call_bridge">>,
+    #{public := Pub} = KeyPair = bondy_cryptosign:generate_key(),
+    ok = erpc:call(Core, ?MODULE, do_create_core_realm, [?CBOR_REALM, Pub]),
+    ok = erpc:call(
+        Edge, bondy_trace_context_SUITE, do_create_open_realm, [?CBOR_REALM]
+    ),
+    ok = erpc:call(
+        Edge, ?MODULE, do_start_cbor_echo_callee, [
+            ?CBOR_REALM, ?CBOR_PROC, self()
+        ]
+    ),
+    Port = erpc:call(Core, ranch, get_port, [bridge]),
+    ok = erpc:call(
+        Edge, ?MODULE, do_add_bridge, [Port, ?CBOR_REALM, KeyPair, Name, []]
+    ),
+    try
+        ok = wait_proxy_registration(Core, ?CBOR_REALM, ?CBOR_PROC, Edge),
+        Client = erpc:call(Edge, ?MODULE, do_bridge_child_pid, [Name]),
+        Self = self(),
+        _ = [
+            ok = erpc:call(N, ?MODULE, do_attach_log_relay, [Self])
+         || N <- [Core, Edge]
+        ],
+        Bad = <<16#81, 1, 16#FF>>,
+        BadInvocation = #invocation{
+            request_id = 1,
+            registration_id = 1,
+            details = #{},
+            partial = {cbor, Bad}
+        },
+        ok = erpc:call(
+            Core,
+            ?MODULE,
+            do_send_raw_to_client,
+            [?CBOR_REALM, [{forward, undefined, BadInvocation, #{}}]]
+        ),
+        BadCall = #call{
+            request_id = 1,
+            options = #{},
+            procedure_uri = ?CBOR_PROC,
+            partial = {cbor, Bad}
+        },
+        ok = erpc:call(
+            Edge,
+            ?MODULE,
+            do_send_raw_session_messages,
+            [Name, ?CBOR_REALM, [{forward, undefined, BadCall, #{}}]]
+        ),
+        Deadline = erlang:monotonic_time(millisecond) + 10000,
+        ok = await_drop_warnings([Edge, Core], Deadline),
+        Result = erpc:call(Core, ?MODULE, do_cbor_call, [
+            ?CBOR_REALM, ?CBOR_PROC
+        ]),
+        receive
+            {edge_invocation, Partial, Args, KwArgs} ->
+                ?assertMatch({cbor, _, 2}, Partial),
+                ?assertEqual([~"cbor"], Args),
+                ?assertEqual(#{~"k" => 1}, KwArgs)
+        after 10000 ->
+            error(no_edge_invocation)
+        end,
+        ?assertMatch({{cbor, _, 2}, [~"cbor"], #{~"k" := 1}}, Result),
+        ?assertEqual(
+            Client, erpc:call(Edge, ?MODULE, do_bridge_child_pid, [Name])
+        )
+    after
+        _ = [
+            erpc:call(N, logger, remove_handler, [ct_bridge_log_relay])
+         || N <- [Core, Edge]
+        ],
+        _ = erpc:call(Edge, bondy_bridge_relay_manager, remove_bridge, [Name])
+    end.
+
+%% Two frames a bridge peer writes by hand, each with the JSON payload `[1, 2]`.
+%% A CALL to the core whose options carry `ppt_scheme` fails the PPT check on
+%% receipt: the core logs that it dropped it, and the connection stays up. A
+%% CALL to the edge callee whose options carry no `ppt_scheme`, but whose
+%% `'$private'.invocation_details` does, passes the check; the INVOCATION the
+%% edge builds takes its PPT attributes from the CALL's options, so it carries
+%% none and encodes for a msgpack callee as `[1, 2]`. Before, the INVOCATION
+%% copied `ppt_scheme` from `'$private'`, and its msgpack encode raised, which
+%% closes a msgpack callee's connection. The callee is an in-VM session that
+%% hands each INVOCATION to this process, which encodes it as a msgpack
+%% transport does (`bondy_wamp_encoding:encode/2`); no socket is involved, as
+%% the peer nodes run no client listener.
+a_bridge_peer_cannot_set_the_ppt_attributes_of_an_invocation(Config) ->
+    [{_, Core, _}, {_, Edge, _}] = proplists:get_value(nodes, Config),
+    Name = <<"ct_ppt_bridge">>,
+    #{public := Pub} = KeyPair = bondy_cryptosign:generate_key(),
+    ok = erpc:call(Core, ?MODULE, do_create_core_realm, [?PPT_REALM, Pub]),
+    ok = erpc:call(
+        Edge, bondy_trace_context_SUITE, do_create_open_realm, [?PPT_REALM]
+    ),
+    {CalleeRef, RegId} = erpc:call(
+        Edge, ?MODULE, do_start_reporting_callee, [
+            ?PPT_REALM, ?PPT_PROC, self()
+        ]
+    ),
+    Port = erpc:call(Core, ranch, get_port, [bridge]),
+    ok = erpc:call(
+        Edge, ?MODULE, do_add_bridge, [Port, ?PPT_REALM, KeyPair, Name, []]
+    ),
+    Payload = {json, <<"[1,2]]">>},
+    try
+        ok = wait_proxy_registration(Core, ?PPT_REALM, ?PPT_PROC, Edge),
+        Client = erpc:call(Edge, ?MODULE, do_bridge_child_pid, [Name]),
+        ok = erpc:call(Core, ?MODULE, do_attach_log_relay, [self()]),
+        PptCall = #call{
+            request_id = 1,
+            options = #{ppt_scheme => ~"x"},
+            procedure_uri = ?PPT_PROC,
+            partial = Payload
+        },
+        ok = erpc:call(
+            Edge,
+            ?MODULE,
+            do_send_raw_session_messages,
+            [Name, ?PPT_REALM, [{forward, undefined, PptCall, #{}}]]
+        ),
+        ok = await_drop_warnings(
+            [Core], erlang:monotonic_time(millisecond) + 10000
+        ),
+        PrivateCall = #call{
+            request_id = 1,
+            options = #{
+                '$private' => #{
+                    call_id => 1,
+                    registration_id => RegId,
+                    invocation_details => #{ppt_scheme => ~"x"}
+                }
+            },
+            procedure_uri = ?PPT_PROC,
+            partial = Payload
+        },
+        Caller = erpc:call(Core, bondy_ref, new, [internal, self()]),
+        ok = erpc:call(
+            Core,
+            ?MODULE,
+            do_send_raw_to_client,
+            [
+                ?PPT_REALM,
+                [{forward, CalleeRef, PrivateCall, #{from => Caller}}]
+            ]
+        ),
+        Invocation =
+            receive
+                {edge_invocation, #invocation{} = I} -> I
+            after 10000 ->
+                error(no_edge_invocation)
+            end,
+        ?assertMatch(
+            {[#invocation{args = [1, 2]} = Encoded], <<>>} when
+                not is_map_key(ppt_scheme, Encoded#invocation.details),
+            bondy_wamp_encoding:decode(
+                {ws, binary, msgpack},
+                iolist_to_binary(
+                    bondy_wamp_encoding:encode(Invocation, msgpack)
+                )
+            )
+        ),
+        ?assertEqual(
+            Client, erpc:call(Edge, ?MODULE, do_bridge_child_pid, [Name])
+        )
+    after
+        _ = erpc:call(Core, logger, remove_handler, [ct_bridge_log_relay]),
+        _ = erpc:call(Edge, bondy_bridge_relay_manager, remove_bridge, [Name])
+    end.
+
+%% @private A callee on this node for `Proc` that sends each INVOCATION it
+%% receives to `To`. Returns its ref and its registration id.
+do_start_reporting_callee(RealmUri, Proc, To) ->
+    Parent = self(),
+    Pid = spawn(fun() ->
+        Session0 = bondy_session:new(RealmUri, #{
+            peer => {{127, 0, 0, 1}, 10997},
+            authid => <<"pptcallee">>,
+            authmethod => ?WAMP_ANON_AUTH,
+            is_anonymous => true,
+            security_enabled => false,
+            authroles => [<<"anonymous">>],
+            roles => #{callee => #{}}
+        }),
+        {ok, Session} = bondy_session:store(Session0),
+        Ref = bondy_ref:new(client, self(), bondy_session:id(Session)),
+        {ok, RegId} = bondy_dealer:register(Proc, #{}, RealmUri, Ref),
+        Parent ! {self(), {Ref, RegId}},
+        reporting_loop(To)
+    end),
+    receive
+        {Pid, Result} -> Result
+    after 5000 -> error(callee_start_timeout)
+    end.
+
+reporting_loop(To) ->
+    receive
+        {?BONDY_REQ, _, _, #invocation{} = I} ->
+            To ! {edge_invocation, I},
+            reporting_loop(To)
+    end.
+
+%% @private Waits for each of `Nodes` to relay the warning a bridge connection
+%% logs when it drops a relayed message whose payload fails the WAMP ingress
+%% check. One loop waits for all of them, as their warnings arrive in no set
+%% order; the receive selects them, so other relayed events stay queued.
+await_drop_warnings([], _Deadline) ->
+    ok;
+await_drop_warnings(Nodes, Deadline) ->
+    Timeout = max(0, Deadline - erlang:monotonic_time(millisecond)),
+    receive
+        {peer_log, Node, #{
+            msg :=
+                {report, #{
+                    description :=
+                        "Dropped a relayed message whose payload fails the "
+                        "WAMP ingress check"
+                }}
+        }} ->
+            await_drop_warnings(lists:delete(Node, Nodes), Deadline)
+    after Timeout ->
+        error({no_drop_warning, Nodes})
+    end.
+
+%% @private A callee on this node for `Proc` that reports each INVOCATION to
+%% `To` (its partial and its decoded payload) and answers with a YIELD of the
+%% same payload, encoded in CBOR and decoded off the wire, so the YIELD keeps
+%% its payload as it arrived.
+do_start_cbor_echo_callee(RealmUri, Proc, To) ->
+    Parent = self(),
+    Pid = spawn(fun() ->
+        Session0 = bondy_session:new(RealmUri, #{
+            peer => {{127, 0, 0, 1}, 10995},
+            authid => <<"cborcallee">>,
+            authmethod => ?WAMP_ANON_AUTH,
+            is_anonymous => true,
+            security_enabled => false,
+            authroles => [<<"anonymous">>],
+            roles => #{callee => #{}}
+        }),
+        {ok, Session} = bondy_session:store(Session0),
+        Ref = bondy_ref:new(client, self(), bondy_session:id(Session)),
+        {ok, _} = bondy_dealer:register(
+            Proc, #{invoke => ~"single"}, RealmUri, Ref
+        ),
+        Ctxt = bondy_context:new(
+            bondy_session:peer(Session), {ws, binary, cbor}, #{
+                session => Session
+            }
+        ),
+        Parent ! {self(), ready},
+        cbor_echo_loop(To, Ctxt)
+    end),
+    receive
+        {Pid, ready} -> ok
+    after 5000 -> error(callee_start_timeout)
+    end.
+
+cbor_echo_loop(To, Ctxt) ->
+    receive
+        {?BONDY_REQ, _, _, #invocation{} = I} ->
+            Full = bondy_wamp_message:decode_partial(I),
+            Args = Full#invocation.args,
+            KwArgs = Full#invocation.kwargs,
+            To ! {edge_invocation, bondy_wamp_message:partial(I), Args, KwArgs},
+            Yield = off_the_wire(
+                bondy_wamp_message:yield(
+                    I#invocation.request_id, #{}, Args, KwArgs
+                )
+            ),
+            {ok, _} = bondy_router:forward(Yield, Ctxt),
+            cbor_echo_loop(To, Ctxt)
+    end.
+
+%% @private A CBOR CALL decoded off the wire, forwarded from this node; returns
+%% the RESULT's partial and its decoded payload.
+do_cbor_call(RealmUri, Proc) ->
+    Call = off_the_wire(
+        bondy_wamp_message:call(1, #{}, Proc, [~"cbor"], #{~"k" => 1})
+    ),
+    {cbor, _, 2} = bondy_wamp_message:partial(Call),
+    %% A stored session whose transport is this process, so the RESULT
+    %% comes back here.
+    Session0 = bondy_session:new(RealmUri, #{
+        peer => {{127, 0, 0, 1}, 10996},
+        authid => <<"cborcaller">>,
+        authmethod => ?WAMP_ANON_AUTH,
+        is_anonymous => true,
+        security_enabled => false,
+        authroles => [<<"anonymous">>],
+        roles => #{caller => #{}}
+    }),
+    {ok, Session} = bondy_session:store(Session0),
+    Ctxt = bondy_context:new(
+        bondy_session:peer(Session), {ws, binary, cbor}, #{session => Session}
+    ),
+    {ok, _} = bondy_router:forward(Call, Ctxt),
+    receive
+        {?BONDY_REQ, _, _, #result{} = R} ->
+            Full = bondy_wamp_message:decode_partial(R),
+            {
+                bondy_wamp_message:partial(R),
+                Full#result.args,
+                Full#result.kwargs
+            }
+    after 10000 ->
+        error(no_result)
+    end.
+
+off_the_wire(M) ->
+    Bin = iolist_to_binary(bondy_wamp_encoding:encode(M, cbor)),
+    {[Decoded], <<>>} = bondy_wamp_encoding:decode({ws, binary, cbor}, Bin),
+    Decoded.
+
+%% @private As `do_send_raw_session_messages/3`, toward the client: writes
+%% each payload to the socket of the bridge server connection that holds
+%% `RealmUri`'s session. The server's state is read by position: `transport`
+%% is its 3rd element, `socket` the 5th and `sessions_by_realm` the 16th
+%% (`bondy_bridge_relay_server`'s `#state{}`).
+do_send_raw_to_client(RealmUri, Payloads) ->
+    States = [
+        S
+     || Pid <- ranch:procs(bridge, connections),
+        {_, S} <- [sys:get_state(Pid)],
+        element(1, S) =:= state,
+        maps:is_key(RealmUri, element(16, S))
+    ],
+    [S] = States,
+    Transport = element(3, S),
+    Socket = element(5, S),
+    SessionId = maps:get(RealmUri, element(16, S)),
+    lists:foreach(
+        fun(Payload) ->
+            ok = Transport:send(
+                Socket, term_to_binary({session_message, SessionId, Payload})
+            )
+        end,
+        Payloads
+    ).
+
+%% @private
+receive_core_event_args(Topic) ->
+    receive
+        {core_event, #event{args = Args}} -> Args
+    after 10000 ->
+        error({no_core_event, Topic})
+    end.
+
+%% @private Writes each payload to the bridge client's socket as a
+%% `session_message` frame of `RealmUri`'s session, encoded as every release
+%% encodes one (`term_to_binary/1`, the socket is `{packet, 4}`), bypassing the
+%% client's own send path. Waits for the session to open first. The client's
+%% state is read by position: `transport` is its 2nd element, `socket` the 5th
+%% and `sessions_by_realm` the 15th (`bondy_bridge_relay_client`'s `#state{}`).
+do_send_raw_session_messages(Name, RealmUri, Payloads) ->
+    Pid = do_bridge_child_pid(Name),
+    State = fun() ->
+        {_, S} = sys:get_state(Pid),
+        state = element(1, S),
+        S
+    end,
+    ok = wait_until(
+        fun() -> maps:is_key(RealmUri, element(15, State())) end,
+        {bridge_session, Name},
+        erlang:monotonic_time(millisecond) + 30000
+    ),
+    S = State(),
+    Transport = element(2, S),
+    Socket = element(5, S),
+    SessionId = maps:get(RealmUri, element(15, S)),
+    lists:foreach(
+        fun(Payload) ->
+            ok = Transport:send(
+                Socket, term_to_binary({session_message, SessionId, Payload})
+            )
+        end,
+        Payloads
+    ).
 
 %% `proxy_existing` ships the edge's registrations and subscriptions once, when
 %% the bridge session opens; a client that adds or removes one later reaches the
@@ -950,7 +1423,7 @@ do_publish_off_the_wire(RealmUri, Topic, Enc) ->
             cbor -> {ws, binary, cbor}
         end,
     {[Publish], <<>>} = bondy_wamp_encoding:decode(Sub, Bin),
-    {Enc, _} = bondy_wamp_message:partial(Publish),
+    Enc = element(1, bondy_wamp_message:partial(Publish)),
     Ctxt = bondy_context:local_context(
         RealmUri, bondy_ref:new(internal, self())
     ),
@@ -1071,15 +1544,13 @@ do_client_peer(RealmUri, Type, Uri, Parent) ->
 
 %% @private
 client_add(registration, Uri, Ctxt) ->
-    ok = bondy_dealer:forward(bondy_wamp_message:register(1, #{}, Uri), Ctxt),
-    receive
-        {'$bondy_request', _, _, #registered{registration_id = Id}} -> Id
-    end;
+    {reply, #registered{registration_id = Id}} =
+        bondy_dealer:forward(bondy_wamp_message:register(1, #{}, Uri), Ctxt),
+    Id;
 client_add(subscription, Uri, Ctxt) ->
-    ok = bondy_broker:forward(bondy_wamp_message:subscribe(1, #{}, Uri), Ctxt),
-    receive
-        {'$bondy_request', _, _, #subscribed{subscription_id = Id}} -> Id
-    end.
+    {reply, #subscribed{subscription_id = Id}} =
+        bondy_broker:forward(bondy_wamp_message:subscribe(1, #{}, Uri), Ctxt),
+    Id.
 
 %% @private
 client_remove(registration, Id, Ctxt) ->

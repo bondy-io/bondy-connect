@@ -1,4 +1,4 @@
-# Causal stability, compaction & bootstrap
+# Causal stability, compaction and bootstrap
 
 > Audience: anyone who wants to know **why the log is bounded**, why a
 > long-running cluster eventually holds no live events at all, and how a
@@ -185,8 +185,9 @@ Four properties of the walk:
 
 `bondy_oplog_gc_scheduler` ticks every `gc_interval_ms` (default 1 s)
 and spawns one short-lived worker per instance. The
-`gc_max_concurrency` cap (default 4) admits only that many workers per
-tick. The scheduler fires the **least-recently-fired instances first**.
+`gc_max_concurrency` cap (`db.oplog.compaction.max_concurrency`,
+default 4) admits only that many workers per tick. The reclamation
+scheduler shares the same cap. The scheduler fires the **least-recently-fired instances first**.
 With a fixed head-of-list order, the instances at the head would
 complete within one interval and take every slot, and no instance beyond
 the cap would ever compact.
@@ -205,15 +206,21 @@ sequenceDiagram
 
     Sched->>Worker: spawn (the scheduler never blocks)
     Worker->>Comp: compact(InstanceId)
+    Comp->>Inst: compaction_witnesses(InstanceId)
+    Inst-->>Comp: PeerWitnesses
     Comp->>Inst: compact(InstanceId, PeerWitnesses)  [gen_server:call]
     Note over Inst: runs synchronously inside the gen_server
+    Inst->>Inst: maybe_collect_durable (pack reclamation)
     Inst->>CK: checkpoint the applied frontier if it moved
-    Inst->>Inst: compute_frontier_for(MST, own durable frontier + PeerWitnesses)
-    Note over Inst: no re-fold: the projection,<br/>maintained on apply,<br/>is the materialised state
-    Inst->>Inst: cap below the first never-applied key, flush indexes, truncate, flush root
-    Inst->>CK: put_checkpoint(watermark, applied frontier)
-    Inst->>Inst: WAL + watermark advance
-    Inst-->>Comp: {ok, {compacted, Frontier, N}}
+    opt no re-fold mark held
+        Inst->>Inst: compute_frontier_for(MST, own durable frontier + PeerWitnesses)
+        Note over Inst: no re-fold: the projection,<br/>maintained on apply,<br/>is the materialised state
+        Inst->>Inst: cap below the first never-applied key, flush indexes, truncate, flush root
+        Inst->>CK: put_checkpoint(watermark, applied frontier)
+        Inst->>Inst: WAL + watermark advance
+    end
+    Inst->>Inst: trim_below_watermark, when nothing was truncated
+    Inst-->>Comp: {ok, {compacted, Frontier, N}} or {ok, no_change}
     Comp-->>Worker: result
 ```
 
@@ -502,7 +509,7 @@ flowchart LR
     Y["Y · watermark=e4 · MST=e5..e10"]
     AE["integrate_peer_root(PeerRoot=Y.root)"]
     MERGE["bondy_mst:merge → MST has e5..e10"]
-    RETRUNC["truncate_below_or_equal(MST, e6)"]
+    RETRUNC["watermark_door: fold or hold never-applied keys,<br/>then truncate at min(confirmed frontier, e6)"]
     AFTER["X.MST = e7..e10 (unchanged)"]
 
     X --> AE
@@ -538,15 +545,20 @@ registry exposes it as `db.registry.retention.*`. Both knobs default to
 flowchart TB
     CF["compute_frontier_for(MST, Witnesses)"]
     UD{"frontier past the watermark?"}
-    RET{"mst_retention configured ∧ Fused ∧ HasProjection<br/>∧ (size > max_events ∨ oldest > max_age_ms)?"}
+    RET{"mst_retention configured ∧ fused<br/>∧ (size > max_events ∨ oldest > max_age_ms)?"}
     RFRONT["frontier = whole applied tree (size breach)<br/>or newest key older than the age cutoff"]
     CATCH["trim_below_watermark: confirmed events at or below the watermark, else {ok, no_change}"]
 
+    REBUILD["rebuild_frontier"]
+
+    CF -->|unservable| REBUILD
     CF --> UD
     UD -->|yes| Frontier[peer-confirmed truncation]
     UD -->|no| RET
     RET -->|yes| RFRONT
     RET -->|no| CATCH
+    Frontier -->|capped to nothing| CATCH
+    RFRONT -->|nothing above the watermark| CATCH
 ```
 
 Three properties hold:
@@ -773,7 +785,7 @@ starts, and how much is stranded above it.
 
 Two instances with equal frontiers have applied the same op-set, and the
 op-based CRDT yields the same state for the same op-set (see
-[chapter 05](05_crdt_model.md)). Two further properties make the
+[The CRDT model](05_crdt_model.md)). Two further properties make the
 frontier a good oracle:
 
 - **It does not change under compaction.** The frontier is a cumulative
@@ -786,7 +798,7 @@ frontier a good oracle:
 
 The applier maintains the frontier on the apply path: at each commit
 barrier it max-merges the per-origin maxima of the batch into the
-frontier (see [chapter 04](04_applier.md)). Max-merge is idempotent and
+frontier (see [The applier](04_applier.md)). Max-merge is idempotent and
 monotone, so re-applying an event that is already counted leaves the
 frontier unchanged.
 
@@ -837,7 +849,7 @@ wipe the instance's data directory and let it re-bootstrap.
 A replica fetches another replica's frontier with a `get_frontier`
 request over the anti-entropy channel. The reply carries the frontier
 map and the node's keying-topology fingerprint (see
-[chapter 03](03_bondy_db.md#the-topology-manifest)). Two instances are
+[bondy_db: the read side](03_bondy_db.md#the-topology-manifest)). Two instances are
 converged when their fingerprints agree, so the projections are keyed
 the same way, and their frontiers are equal. That includes the case
 where both frontiers are empty, which the MST root cannot tell apart
@@ -873,7 +885,10 @@ sequenceDiagram
         Peer-->>New: {init, {Watermark, Cursor, Buckets}}
     else peer has no projection
         Peer-->>New: no_snapshot
-        Note over New,Peer: plain anti-entropy round instead
+        Note over New,Peer: plain anti-entropy round instead,<br/>then the session fails with no_snapshot
+    else peer serves its limit of bootstraps
+        Peer-->>New: {error, busy}
+        Note over New,Peer: retried after the backoff
     else peer still registering tables, or owes a re-fold
         Peer-->>New: {error, _}
         Note over New,Peer: the next round retries
@@ -881,21 +896,32 @@ sequenceDiagram
     New->>Peer: get_frontier
     Peer-->>New: peer's applied frontier (before the stream)
     New->>Local: begin_install(Buckets, PeerFrontier)
-    Note over Local: writes the re-fold mark
-    loop until the cursor is exhausted
-        New->>Peer: {get_catalogue_snapshot_next, Cursor}
-        Peer-->>New: batch · chunked_batch · done
-        New->>Local: install_catalogue_batch(Cells)
-        Note over Local: stages the cells
+    alt begin_install refuses
+        New->>Peer: {release_catalogue_snapshot, Cursor}
+        Note over New,Peer: the session ends with the error
+    else begin_install writes the re-fold mark
+        loop until the cursor is exhausted
+            New->>Peer: {get_catalogue_snapshot_next, Cursor}
+            Peer-->>New: batch · chunked_batch · done
+            New->>Local: install_catalogue_batch(Cells)
+            Note over Local: stages the cells
+        end
+        alt the stream fails
+            New->>Local: abort_install(Token)
+            Note over Local: drops the stage, keeps the mark
+            New->>Peer: {release_catalogue_snapshot, Cursor}
+            Note over New,Peer: the session ends with the error
+        else the stream completes
+            New->>Local: rederive_projection
+            Note over Local: install the stage · set the frontier<br/>(peer's, or #{}) · re-fold the MST
+            Local-->>New: installed · pruned · skipped · unclaimable
+            New->>Peer: get_frontier
+            Peer-->>New: target (after the stream)
+            New->>Local: finalize_catalogue_bootstrap
+            New->>Local: install_target(Target)
+            Note over New,Peer: anti-entropy round for the live tail
+        end
     end
-    New->>Local: rederive_projection
-    Note over Local: install the stage · set the frontier<br/>(peer's, or #{}) · re-fold the MST
-    Local-->>New: installed · pruned · skipped · unclaimable
-    New->>Peer: get_frontier
-    Peer-->>New: target (after the stream)
-    New->>Local: finalize_catalogue_bootstrap
-    New->>Local: install_target(Target)
-    Note over New,Peer: anti-entropy round for the live tail
 ```
 
 **The install replaces.** It replaces every cell whose bucket routes
@@ -915,6 +941,15 @@ cells (`bondy_oplog_applier:commit_stage/4`;
 `bondy_oplog_bootstrap_rederive_test`: `cell_the_snapshot_lacks_is_pruned`,
 `empty_source_table_prunes_every_cell`,
 `table_the_source_lacks_keeps_its_cells`).
+
+**The install is announced once per table.** The install writes frames
+directly and publishes no per-cell merge event. After every staged batch
+and the tail prunes, the applier publishes one bootstrap event for each
+published table of the stage (`announce_install/3`). A subscriber that
+rebuilds from the projection therefore rebuilds once and reads the whole
+install. An install that changed no cell publishes nothing. An install
+that failed part-way still announces every table of the stage, because
+the cells written before the failure were replaced.
 
 **A cell too large to frame arrives in parts.** When the serialised size
 of one value exceeds the sync byte ceiling, the producer emits it as
@@ -1007,9 +1042,10 @@ order:
    that finds the target claimed writes a checkpoint without the mark
    (`checkpoint_moved_frontier/1`).
 6. An anti-entropy round pulls events past the new watermark. A failure
-   here loses nothing, because the rederive already ran. When the peer
-   answers `root_unservable`, the session completes with
-   `{ok, bootstrapped_unservable_tail}`.
+   here loses nothing, because the rederive already ran, and the session
+   completes with `{ok, {bootstrapped_tail_failed, Reason}}`. A bootstrap
+   that ended in an error would make the scheduler fetch the catalogue
+   again.
 
 `mark_live/1` runs after every other durable step of a fresh bootstrap.
 A crash before it leaves no flag file, so on restart the instance is
@@ -1035,7 +1071,8 @@ that removes it and fails:
   checkpointed frontier nor the one in the registry row: it empties the
   frontier (`boot_frontier/2`), so the replay re-folds the whole MST.
   Only a later catalogue re-bootstrap clears a mark found at boot, and
-  `owes_install/1` tells the scheduler to dispatch one.
+  `bondy_oplog_registry:owes_install/1` tells the scheduler to dispatch
+  one.
 - **Reset, not merge.** A frontier max-merged across the rederive keeps
   claiming events that an earlier install carried and this one dropped
   (`_MergeFrontier_3R_Safety`).
@@ -1049,8 +1086,8 @@ that removes it and fails:
 While the mark is held, the instance also truncates nothing: compaction,
 the watermark door and `truncate_prefix/2` all stand down. A stream that
 fails drops what it staged (`abort_install/2`) and leaves the mark, and
-`owes_install/1` makes the scheduler dispatch another session. The
-tests in `bondy_oplog_bootstrap_rederive_test` replay these
+`bondy_oplog_registry:owes_install/1` makes the scheduler dispatch another
+session. The tests in `bondy_oplog_bootstrap_rederive_test` replay these
 counterexamples on the real code.
 
 ## Bootstrap lifecycle: gating the applier
@@ -1065,9 +1102,9 @@ enforces:
 
 ```mermaid
 stateDiagram-v2
-    [*] --> pre_bootstrap
+    [*] --> pre_bootstrap : persistent, no flag file, seed = false
+    [*] --> live : flag file present, seed = true, or ephemeral
     pre_bootstrap --> live : catalogue bootstrap completes
-    pre_bootstrap --> live : seed: true on first open
 ```
 
 - **`pre_bootstrap`** is the default state of a newly opened
@@ -1120,11 +1157,16 @@ instance and routes it:
 
 ```mermaid
 flowchart TD
-    Tick[Scheduler tick] --> Tables{tables_registered?}
+    Tick[Scheduler tick] --> Peers{peers?}
+    Peers -->|none| Isolated[maybe_bump_ae_isolated]
+    Peers -->|some| Tables{tables_registered?}
     Tables -->|no| Skip0[Skip this tick]
     Tables -->|yes| Lifecycle{lifecycle_state}
     Lifecycle -->|pre_bootstrap| Backoff{In backoff?}
-    Lifecycle -->|live| FanOut[Fan out anti-entropy sync per peer]
+    Lifecycle -->|live| Rebootstrap{re-bootstrap owed or pending?}
+    Rebootstrap -->|in flight| NoOp2[Nothing this tick]
+    Rebootstrap -->|yes| Backoff
+    Rebootstrap -->|no| FanOut[Fan out anti-entropy sync per peer]
     Lifecycle -->|undefined| NoOp[No-op, retry next tick]
 
     Backoff -->|yes| Deferred[Skip · emit telemetry]
@@ -1157,14 +1199,39 @@ nothing. The gate avoids doing that work twice.
 
 | Knob | Default | Purpose |
 | --- | --- | --- |
-| `bootstrap_peer_strategy` | `first` | Selects the peer for a dispatch: `first` (the head of the peer list), `random` (uniform), or `round_robin` (a per-instance index). |
-| `max_inflight_bootstraps` (`db.oplog.aae.bootstrap.max_concurrency`) | `4` | Caps the parallel bootstrap sessions on the node, independently of the cap on live sync sessions. An over-cap dispatch is skipped, and the instance retries on a later tick. `0` disables dispatch. |
+| `bootstrap_peer_strategy` | `first` | Selects the peer for a dispatch: `first` (the head of the peer list), `random` (uniform), or `round_robin` (a per-instance index). After a session that installed nothing, `first` asks the peer after the one that session asked. |
+| `max_inflight_bootstraps` (`db.oplog.aae.bootstrap.max_concurrency`) | `4` | Caps the parallel bootstrap sessions that this node runs as the requester, independently of the cap on live sync sessions. An over-cap dispatch is skipped, and the instance retries on a later tick. `0` disables dispatch. |
+| `max_served_bootstraps` (`db.oplog.aae.bootstrap.serve.max_concurrency`) | `8` | Caps the snapshot transfers that this node serves at once, across all its instances. A request over the cap is refused with `{error, busy}` and counted in `bondy_oplog_bootstrap_serve_refused_total`. A transfer whose requester stopped holds its slot until it expires, 60 s after its last request. `0` serves none. It has no runtime setter. |
 | `bootstrap_retry_base_ms` | `500` | Sets the first backoff after a session exit other than `normal`. The wait doubles on each consecutive failure. |
 | `bootstrap_retry_max_ms` | `30000` | Bounds the exponential backoff. |
 | `bootstrap_retry_jitter` | `true` | Multiplies the wait by a uniform factor in `[0.5, 1.5]`, which spreads retries when many instances fail together. |
 
-Each knob has a runtime setter in `bondy_oplog_config`, with no restart.
+Each knob except `max_served_bootstraps` has a runtime setter in
+`bondy_oplog_config`, with no restart.
 `bondy_oplog_sync_scheduler:info/0` returns the current configuration.
+
+The two caps bound the two ends of a transfer. The requester cap keeps one
+node from opening too many transfers. The serve cap keeps many recovering
+nodes from loading one peer. A requester refused with `busy` enters its
+backoff like any other failure. A live instance flagged for re-bootstrap
+keeps the flag until an install: a `busy` refusal, a `no_snapshot` answer
+and an error all leave it set.
+
+Every bootstrap session that ends without an install records the peer it
+asked as the instance's last refuser; an install clears it. Under `first`
+the next dispatch of the instance asks the peer after that one, wrapping,
+whether the instance is `pre_bootstrap`, owes an install, or is flagged for
+a re-bootstrap. A peer that keeps refusing would otherwise be asked forever,
+and a flagged or owed instance runs no live sync meanwhile. `round_robin`
+and `random` ignore the last refuser, since they move on by themselves.
+Shifting the list that the `round_robin` index points into would add a
+second step per dispatch: with three peers, the middle one would never be
+asked (`bondy_oplog_sync_scheduler_SUITE`).
+
+Stopping an instance (`bondy_oplog:stop_instance/2`) drops all the
+scheduler state for it, including a pending re-bootstrap request. A node
+restart drops that request too. If the instance starts again, its live
+rounds detect the gap again.
 
 ### Gate ordering
 
@@ -1182,15 +1249,20 @@ The two skip gates run in this order on every `pre_bootstrap` dispatch:
 
 ```mermaid
 stateDiagram-v2
-    [*] --> pre_bootstrap
-    pre_bootstrap --> dispatched : tick · tables registered · under cap · not in backoff
-    dispatched --> live : bootstrap success (DOWN normal)
+    [*] --> pre_bootstrap : persistent, no flag file, seed = false
+    [*] --> live : flag file present, seed = true, or ephemeral
+    pre_bootstrap --> dispatched : tick · peers · tables registered · under cap · not in backoff
+    dispatched --> live : catalogue installed and finalized (DOWN normal)
+    dispatched --> pre_bootstrap : no_snapshot (DOWN no_snapshot, lifecycle unchanged)
     dispatched --> pre_bootstrap : bootstrap failure (DOWN other)
-    pre_bootstrap --> live : seed: true on first open
 ```
 
 `dispatched` is the scheduler's in-flight record, not a lifecycle value.
-A failed session leaves the instance `pre_bootstrap`. The next tick
+A failed session leaves the instance `pre_bootstrap`. So does a session
+whose peer answers `no_snapshot`: it runs a plain anti-entropy round and
+then exits with `{bootstrap_catalogue_failed, no_snapshot}`, so the
+backoff applies. Only `finalize_catalogue_bootstrap/4` marks an
+instance `live`. The next tick
 evaluates the lifecycle again and, once the backoff has elapsed,
 dispatches again. There is no separate retry mechanism.
 
@@ -1203,8 +1275,9 @@ without sampling logs:
 | --- | --- | --- |
 | `[bondy_oplog, sync_scheduler, dispatch_bootstrap]` | A session was spawned. | `instance_id`, `peer`, `strategy` |
 | `[bondy_oplog, sync_scheduler, bootstrap, started]` | A session pid joined the in-flight set. | `instance_id`, `pid` |
-| `[bondy_oplog, sync_scheduler, bootstrap, ended]` | A session pid exited, for any reason. | `instance_id`, `pid`, `reason` |
-| `[bondy_oplog, sync_scheduler, bootstrap_capped]` | The in-flight cap skipped a dispatch. | `instance_id` |
+| `[bondy_oplog, sync_scheduler, Kind, ended]` | A session pid exited, for any reason. `Kind` is `bootstrap` or `live`. | `instance_id`, `pid`, `reason`, `kind` |
+| `[bondy_oplog, sync_scheduler, bootstrap_capped]` | The in-flight cap skipped a dispatch. | `instance_id`, `current`, `cap` |
+| `[bondy_oplog, sync, catalogue_bootstrap, ok \| busy \| error]` | A catalogue bootstrap session ended. `busy` means the peer was at its serve cap. | `instance_id`, `peer`; measurement `duration` |
 | `[bondy_oplog, sync_scheduler, bootstrap_backoff_deferred]` | Backoff skipped a dispatch. | `instance_id` |
 | `[bondy_oplog, sync_scheduler, bootstrap_retry_scheduled]` | A failure raised the fail count and set a new retry time. | `instance_id`, `wait_ms`, `fail_count` |
 | `[bondy_oplog, sync, catalogue_bootstrap, complete]` | A catalogue bootstrap installed and finalised. | `instance_id`, `peer`, `was_live`, `frontier_adopted`, `unclaimable_buckets`; measurements `installed`, `pruned`, `skipped`, `unclaimable`, `watermark` |
@@ -1219,7 +1292,7 @@ frontier, and `unclaimable_buckets` names the reason.
 | --- | --- |
 | A cold start of a new cluster saturates the network or disks of the peers. | Too many parallel bootstraps. Lower `max_inflight_bootstraps`. |
 | One peer is hot under bootstrap load. | The `first` strategy picks the same peer. Set `bootstrap_peer_strategy` to `round_robin` or `random`. |
-| One replica keeps failing to bootstrap. | `bootstrap_retry_scheduled` reports a rising `fail_count` for that `instance_id`. A count past 5 means the peers are unreachable from this replica, not a transient failure. |
+| One replica keeps failing to bootstrap. | `bootstrap_retry_scheduled` reports a rising `fail_count` for that `instance_id`. A count past 5 means the peers are unreachable from this replica, or that they refuse at their serve cap (`bondy_oplog_bootstrap_serve_refused_total` rises on the peer). |
 | Bootstrap traffic has to stop while anti-entropy continues. | `bondy_oplog_config:set_max_inflight_bootstraps(0)` stops new sessions. Sessions in flight complete. |
 | A test needs deterministic retry timing. | `bondy_oplog_config:set_bootstrap_retry_base_ms(0)` and `bondy_oplog_config:set_bootstrap_retry_jitter(false)`. |
 | `bondy_oplog_bucket_unroutable` is raised and the replica keeps re-bootstrapping. | A peer holds data for a table this node does not declare; the alarm's `buckets` names them. Declaring the table here, usually by running the peer's build, lets the next bootstrap complete and clear the alarm. No change on the peer helps. |
@@ -1230,19 +1303,25 @@ frontier, and `unclaimable_buckets` names the reason.
 A Bondy node exists to route messages. Anti-entropy is background work
 that must not make the node unusable. Bootstrap dispatch is gated as
 described above, and four independent regulators bound the steady-state
-`live` fan-out. Together they bound how much of the node anti-entropy
-consumes, in concurrency, memory and scheduler time, without starving a
-shard or the authentication path.
+`live` fan-out of the instances that do not back the authentication
+fence. Together they bound how much of the node anti-entropy consumes, in
+concurrency, memory and scheduler time, without starving a shard or the
+authentication path. [The fence exemption](#the-fence-exemption) explains
+which instances escape them, and why on a Bondy node that is every
+instance.
 
 ### The node-wide concurrency cap
 
-`aae_max_concurrency` (default `3`) caps live sync dispatch on the node.
-The scheduler tracks and monitors every spawned session in a named ETS
-table, one row per pid, tagged by kind and peer
-(`{Pid, InstanceId, bootstrap | live, Peer}`). A live dispatch reads the
-row count first, so the cap holds across instances within a tick.
-Bootstrap dispatch does not read it: `max_inflight_bootstraps` (`4`) is a
-separate budget, so live sessions cannot delay a recovery. A live
+`aae_max_concurrency` (`db.oplog.aae.max_concurrency`, default `3`) caps
+live sync dispatch on the node. The scheduler tracks and monitors every
+spawned session in a named ETS table, one row per pid
+(`{Pid, InstanceId, bootstrap | live, Peer, StartedAt}`). A live dispatch
+reads the row count first, so the cap holds across instances within a
+tick. The count includes bootstrap rows, so a recovery also holds back
+live syncs. Bootstrap dispatch does not read this cap:
+`max_inflight_bootstraps` (`4`) is a separate budget, so live sessions
+cannot delay a recovery. While a node recovers, it can therefore run up
+to `max_inflight_bootstraps` sessions above `aae_max_concurrency`. A live
 fan-out also skips any peer it already syncs with, so a slow shard never
 stacks duplicate sessions on one peer.
 
@@ -1256,11 +1335,13 @@ to `aae_pages_per_round = aae_max_pages_in_flight ÷ aae_max_concurrency`.
 Dividing the budget by the concurrency makes the memory ceiling
 independent of the number of sessions: one session pulls large batches,
 three sessions each pull a third, and the node-wide peak is the same.
+That holds while the cap bounds the sessions; an instance exempt from the
+cap adds rounds above it (see [The fence exemption](#the-fence-exemption)).
 Without the bound, an initial sync would load a whole shard tree in one
 round, once for every shard that syncs concurrently. The page budget
 bounds the sync buffers. The per-instance heap monitor reclaims the
 garbage that applying leaves in the instance process (see
-[chapter 01](01_bondy_oplog.md#the-instance-heap-monitor)).
+[bondy_oplog: the write side](01_bondy_oplog.md#the-instance-heap-monitor)).
 
 ### Fairness: per-tick rotation
 
@@ -1290,16 +1371,20 @@ nodes, and `live_sync_max_ms` bounds it.
 The cap bounds anti-entropy in aggregate. The load-reactive yield adds a
 bound in time. During a routing burst, even three concurrent syncs add
 scheduler pressure that competes with routing. When the yield is on
-(`aae_load_adaptive`, default **off**), the scheduler samples a node-load
-signal once per tick. While the node is backlogged, it skips its
-throttleable dispatches for that tick: bootstrap transfers and live
-syncs that do not back the fence.
+(`aae_load_adaptive`, default **off**) and the node is backlogged, the
+scheduler skips, for that tick, the dispatch of live syncs that do not
+back the fence. It never defers a bootstrap: a node that restarts while
+busy still rebuilds its tables.
 
 The signal is a BEAM primitive, so the storage layer takes no dependency
 on the router above it: `erlang:statistics(run_queue) ÷
 schedulers_online`, the average number of ready processes queued per
-scheduler. The scheduler smooths it with an EWMA across ticks and
-compares it with `aae_load_run_queue_threshold` (default `2.0`). The
+scheduler. The scheduler samples it on every tick, whether the yield is
+on or off, smooths it with an EWMA across ticks, and publishes it
+(`current_load` in `info/0`, gauge `bondy_oplog_sync_scheduler_load`). An
+operator can therefore see how close a node runs to the threshold before
+turning the yield on. When the yield is on, the scheduler compares the
+smoothed value with `aae_load_run_queue_threshold` (default `2.0`). The
 yield is **soft**: it never aborts a session in flight, and a deferred
 shard retries on the next quiet tick. Deferring anti-entropy under load
 changes only convergence latency, never the converged state. The yield
@@ -1311,25 +1396,41 @@ anti-entropy and the run-queue signal depends on the environment.
 One class of instance bypasses the cap, the throttle **and** the yield:
 an instance that backs the authentication freshness fence, that is, one
 that carries anti-entropy freshness targets
-(`bondy_oplog_registry:set_ae_targets/2`). A successful sync round
-renews those targets, and the read-side fence refuses authentication
-once a target goes unconfirmed past `auth_max_lag`. Throttling, capping
-or yielding such an instance would let the fence expire on an idle,
-healthy node and refuse logins. A fence-backer therefore syncs every
-tick regardless of load. The per-round page batch still bounds its
-memory, and fence-backers are few.
+(`bondy_oplog_registry:set_ae_targets/2`). A completed sync round renews
+those targets. A consumer that reads the fence, such as Bondy Router's
+authentication path, refuses once a target goes unrenewed past its bound
+(`db.oplog.aae.fence.max_lag`). Throttling, capping or yielding such an
+instance would let the fence expire on an idle, healthy node and refuse
+logins. A fence-backer therefore syncs every tick regardless of load. The
+per-round page batch still bounds the memory of each round.
+
+**Known limitation.** `bondy_db` sets freshness targets on every shard it
+starts, so on a Bondy node every instance backs the fence. The scheduler
+also treats an instance with no registry row as a fence-backer. On a
+Bondy node, therefore:
+
+- `live_sync_adaptive`, `live_sync_max_ms` and `aae_load_adaptive` have no
+  effect;
+- `aae_max_concurrency` does not cap live syncs; it only sets the
+  per-round page batch;
+- the page budget bounds each round, but not the number of rounds in
+  flight, so the node-wide peak grows with the number of shards that sync
+  at once.
 
 ### Regulator knobs
 
-| Knob | Default | Purpose |
+| Knob (`bondy.conf` key) | Default | Purpose |
 | --- | --- | --- |
-| `aae_max_concurrency` | `3` | Caps concurrent live sync sessions on the node; bootstraps have their own budget (`max_inflight_bootstraps`). It also divides the page budget, so it tunes speed and fairness, never the memory ceiling. |
-| `aae_max_pages_in_flight` | `2048` | Bounds, in MST pages, the reconciliation in flight on the node. It is the lever that bounds the peak memory of anti-entropy. |
+| `aae_max_concurrency` (`db.oplog.aae.max_concurrency`) | `3` | Caps concurrent live sync sessions on the node; bootstraps have their own budget (`max_inflight_bootstraps`). It also divides the page budget, so it tunes speed and fairness, never the memory ceiling. |
+| `aae_max_pages_in_flight` (`db.oplog.aae.max_pages_in_flight`) | `2048` | Bounds, in MST pages, the reconciliation in flight on the node. It is the lever that bounds the peak memory of anti-entropy. |
 | `aae_pages_per_round` | derived | Equals `aae_max_pages_in_flight ÷ aae_max_concurrency`: the batch one session pulls per round. |
-| `live_sync_adaptive` | `on` | Backs off the sync cadence of a converged shard geometrically until its root moves. |
-| `live_sync_max_ms` | `5000` | Bounds the backed-off live-sync window, which is the convergence latency of an idle shard. |
-| `aae_load_adaptive` | `off` | Yields throttleable dispatches while the node is backlogged. |
-| `aae_load_run_queue_threshold` | `2.0` | Sets the smoothed run queue per scheduler at or above which the yield fires. |
+| `live_sync_adaptive` (`db.oplog.aae.live_sync`) | `on` | Backs off the sync cadence of a converged shard geometrically until its root moves. |
+| `live_sync_max_ms` (`db.oplog.aae.live_sync.max`) | `5000` | Bounds the backed-off live-sync window, which is the convergence latency of an idle shard. |
+| `aae_load_adaptive` (`db.oplog.aae.load_adaptive`) | `off` | Yields the live syncs that do not back the fence while the node is backlogged. |
+| `aae_load_run_queue_threshold` (`db.oplog.aae.load_run_queue_threshold`) | `2.0` | Sets the smoothed run queue per scheduler at or above which the yield fires. |
+
+See the known limitation under [The fence exemption](#the-fence-exemption)
+for how these knobs behave on a Bondy node.
 
 Each settable knob has a runtime setter in `bondy_oplog_config`.
 `aae_max_pages_in_flight` is read from the application environment
@@ -1348,13 +1449,13 @@ and the bootstrap events listed above.
 | A silent member pins the watermark indefinitely. | Confirmed compaction waits for it on every instance until it returns or a membership change removes it. `bondy_oplog_peer_state:confirmed_peer_states/2` reads every row, however old. Truncating past it would lose the writes it accepted alone (`proofs/quint/configs/ConfirmedCompaction/3R_Fresh_Partition.qnt`). Only the opt-in `mst_retention` of a fused instance truncates past it. |
 | A replica truncates a prefix that the projection does not yet reflect. | Compaction does not re-fold: the projection is maintained on apply. The frontier never passes a key that this replica's durable frontier does not cover. `capped_truncation_point/2` caps the truncation point below the first never-applied key. The truncated root is durable before the checkpoint is written, and the WAL advances only after the checkpoint (`finalize_catalogue_compaction/4`). |
 | Two compactions race. | `bondy_oplog_instance` runs one at a time. A second `compact` request while one is in flight replies `{ok, no_change}`. |
-| A replica's own root loses pages. | The frontier walk returns `unservable`, so compaction and the watermark door truncate nothing. On a fused instance, the rebuild truncates the whole tree once every witness covers the local applied frontier. A peer escalates to a catalogue re-bootstrap after three consecutive `root_unservable_behind` verdicts. See [When the own root loses pages](#when-the-own-root-loses-pages). |
+| A replica's own root loses pages. | The frontier walk returns `unservable`, so compaction and the watermark door truncate nothing. The rebuild truncates the whole tree once every witness covers the local applied frontier. A peer escalates to a catalogue re-bootstrap after three consecutive `root_unservable_behind` verdicts. See [When the own root loses pages](#when-the-own-root-loses-pages). |
 | A peer ships events that this replica has already truncated. | On page sync, `watermark_door/2` drops a re-shipped event with `key ≤ watermark` only when this replica folded it **and** every compaction witness confirms it. The live single-event path (`append_remote_below_watermark/3`) drops one only when the applied frontier shows it was folded here. A never-applied event at or below the watermark is folded inline (fused) or held for the applier's replay. |
 | A dangling root, from a transient race between truncation and page GC, is advertised over anti-entropy and read as "the peer's tree is empty". The initiator then runs a "complete" round that pulls nothing and records a false standing gap. | The responder's `get_root` distinguishes the two `undefined`s. The guard's refusal answers `{error, {root_unservable, _}}`, which fails the session benignly until the next tick. Only an empty tree (`root_hash/1 = undefined`) answers `undefined`. `chase_refreshed_root/7` propagates a failed root request instead of reading it as "root unmoved". |
 | The local page GC sweeps pages that a sync session pulled but has not merged, because they are unreachable from the local root until `integrate_peer_root/2`. `bondy_mst:merge/3` would treat the missing subtrees as empty and complete a round that lost events. | Sessions pin the root they pull (`bondy_oplog_instance:pin_peer_root/2`; a successful integrate consumes the pin, and a TTL expires it otherwise). `truncate_below_or_equal/4` passes the pins to `bondy_mst:gc/2` as keep-roots. `integrate_peer_root/2` also checks `missing_set` atomically with the merge, in the process that runs the GC, and answers a retryable `{error, {peer_pages_missing, _}}` instead of merging partially. |
 | `interpret_cog/2` is non-deterministic. | Convergence breaks silently. The behaviour documentation states determinism as the invariant, and `bondy_mst_crdt_SUITE` checks it for the test CRDT. |
 | A fresh persistent replica never becomes `live` because no bootstrap runs. | The scheduler's default dispatch reads the lifecycle and bootstraps a `pre_bootstrap` instance from a peer on the next tick. |
-| A cold start of the cluster runs N parallel snapshot transfers and saturates the peers. | `max_inflight_bootstraps` (default `4`) caps concurrent sessions. An over-cap dispatch waits for a later tick. |
+| A cold start of the cluster runs N parallel snapshot transfers and saturates the peers. | `max_inflight_bootstraps` (default `4`) caps the sessions each node requests, and an over-cap dispatch waits for a later tick. `max_served_bootstraps` (default `8`) caps the transfers each node serves, and a refused requester retries after its backoff. |
 | A replica whose peers are unreachable retries every 500 ms indefinitely. | Per-instance exponential backoff (500 ms up to 30 s, optional ±50 % jitter) lowers the steady retry rate to about one per 30 s after a few failures. |
 | Many replicas bootstrap from the same first peer. | `bootstrap_peer_strategy` set to `round_robin` or `random` spreads the load. |
 | The compaction scheduler admits only `gc_max_concurrency` instances per tick, and a fixed order gives every slot to the instances that complete fastest, so the rest never compact. | `bondy_oplog_gc_scheduler` fires the least-recently-fired instances first (see [The compaction cycle](#the-compaction-cycle)). Peer-confirmed compaction then bounds ephemeral history by propagation. When a live but lagging member pins the frontier, the opt-in [retention](#retention-bounded-truncation-for-ephemeral-catalogue-instances) is the backstop, and the lagging replica recovers through `peer_pages_unavailable` or `frontier_gap`, then a catalogue re-bootstrap and rederive. |
@@ -1464,9 +1565,11 @@ Implementation:
     - `retention/4`, `retention_frontier/3`, `retention_ctx/1`,
       `validate_retention/2`: retention-bounded truncation.
     - `begin_install/3`, `rederive_projection/2`,
-      `finalize_catalogue_bootstrap/4`, `install_target/2`,
-      `owes_install/1`, `serving/1`: the install side of bootstrap and
-      the re-fold mark.
+      `finalize_catalogue_bootstrap/4`, `install_target/2`, `serving/1`:
+      the install side of bootstrap and the re-fold mark.
+    - `set_refold/2`: the only writer of the re-fold mark after `init/1`
+      builds the state. It publishes the mark to the registry row, which
+      `bondy_oplog_registry:owes_install/1` reads for the sync scheduler.
 - `bondy_oplog_peer_state.erl`: the durable frontier that each
   `(peer, instance)` last reported. `confirmed_peer_states/2` requires a
   recorded frontier from every member, with no recency filter.
@@ -1488,7 +1591,7 @@ Implementation:
     - `pick_bootstrap_peer/3`: the peer strategies. The round-robin
       counter lives in the `bondy_oplog_sync_scheduler_rr` ETS table.
     - `track_inflight/2`: monitors a spawned session and records
-      `{Pid, InstanceId, bootstrap | live, Peer | undefined}` in the
+      `{Pid, InstanceId, bootstrap | live, Peer | undefined, StartedAt}` in the
       `bondy_oplog_sync_scheduler_inflight` ETS table.
     - `update_backoff/2`: clears the entry on a `normal` exit, and
       otherwise raises the fail count and writes a new `NextRetryMs`, in

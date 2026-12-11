@@ -4,9 +4,8 @@
 > the substrate.
 > Time to read: ~15 min.
 
-If chapters [01](01_bondy_oplog.md) / 02 (in the bondy_mst library docs) /
-[03](03_bondy_db.md) are the three packages, this chapter is the
-**reconciler** that ties them together. The applier
+`bondy_oplog`, `bondy_mst` and `bondy_db` are the three packages. This
+chapter describes the **reconciler** that ties them together. The applier
 (`bondy_oplog_applier`) is one gen_server per instance. The
 `one_for_all` supervisor `bondy_oplog_instance_sup` starts it beside
 the instance, the WAL writer and the WAL scrubber.
@@ -20,7 +19,7 @@ the instance, the WAL writer and the WAL scrubber.
 > (`{fused_requires_ephemeral, Backend}`). A fused instance has no
 > applier child; it keeps the scrubber only when its WAL is on disk.
 > The rest of this chapter describes the non-fused path. See
-> [chapter 01](01_bondy_oplog.md) for fused mode itself.
+> [bondy_oplog: the write side](01_bondy_oplog.md) for fused mode itself.
 
 The applier has four jobs:
 
@@ -35,10 +34,11 @@ The applier has four jobs:
 4. Persist the consumer offset and advance the WAL committed
    segment, so retention can sweep older segments.
 
-Peer-received events take a separate door:
-`bondy_oplog_instance:append_remote/2` → `enqueue_remote/2` → verify
-in a worker process → `install_remote` call to the instance. They do
-not go through the WAL on the receiving side.
+Peer events take a separate door. A sync session merges the pages it
+pulled into the instance's MST (`integrate_peer_root/2`), and the
+instance asks the applier to fold the new events
+(`replay_cell_events`). Peer events do not go through the WAL on the
+receiving side.
 
 ## Where it sits
 
@@ -47,13 +47,14 @@ flowchart TB
     W["Local writer<br/>oplog_instance"]
     WAL[("WAL")]
     OV[("instance overlay ETS")]
-    PEER["Peer events<br/>enqueue_remote"]
+    PEER["Peer events<br/>sync session"]
 
     W -->|"stage overlay + append WAL"| OV
     W --> WAL
 
     APP["Applier · this chapter"]
-    PEER -->|"verify worker, install_remote"| W
+    PEER -->|"integrate_peer_root"| W
+    W -->|"replay_cell_events cast"| APP
 
     WAL -->|"bondy_log_reader:next"| APP
 
@@ -64,7 +65,7 @@ flowchart TB
     APP -->|"put_batch"| PROJ
     APP -->|"invalidate Bucket Key"| CACHE
     APP -->|"cast install_local_batch"| W
-    W -->|"bondy_mst:put"| MST
+    W -->|"bondy_mst:put_batch"| MST
     W -->|"per-key evict"| OV
     APP -->|"write_consumer_offset<br/>set_committed_segment"| WAL
 ```
@@ -108,7 +109,7 @@ flowchart TD
   `open_drain_gate/1`.
 - **Bootstrap lifecycle.** While the instance is `pre_bootstrap`, the
   applier does not touch the projection
-  ([chapter 06](06_compaction_and_bootstrap.md)).
+  ([Causal stability, compaction and bootstrap](06_compaction_and_bootstrap.md)).
 - **Install cap.** See [the hot loop](#the-hot-loop).
 
 ## The hot loop
@@ -124,7 +125,8 @@ flowchart TB
     EMPTY{"empty?"}
     IDLE["commit_now, then park an<br/>await_durable/3 waiter"]
     VERIFY["verify_batch · re-check signatures"]
-    CELL["apply_cell_batch_mux · kernel apply_op per cell,<br/>one put_batch, cache invalidate, frontier claim"]
+    CELL["apply_cell_batch_mux · cell_kernel:apply/6 per cell,<br/>one put_batch per bucket group, cache invalidate,<br/>frontier claim"]
+    EVR["cast evict_rejected"]
     PUB["publish_batch · publish_fun"]
     INSTALL["reserve install slot<br/>cast install_local_batch"]
     BUMP["bump_offset"]
@@ -137,6 +139,7 @@ flowchart TB
     SLOT -->|yes| READ --> EMPTY
     EMPTY -->|yes| IDLE
     EMPTY -->|no| VERIFY --> CELL --> PUB --> INSTALL --> BUMP --> MORE
+    VERIFY -->|rejected events| EVR
     MORE -->|yes| COMMIT --> IDLE
     MORE -->|no| CMT
     CMT -->|no| LOOP
@@ -184,7 +187,7 @@ context and CRDT.
 ```mermaid
 sequenceDiagram
     autonumber
-    participant Loop as applier
+    participant App as applier
     participant CA as cell_apply engine
     participant K as cell kernel
     participant Adapter as projection_adapter
@@ -192,15 +195,18 @@ sequenceDiagram
     participant Sec as secondary writer
     participant Reg as bondy_oplog_registry
 
-    Loop->>CA: apply_cell_batch_mux(Source, Id, Events)
-    loop each cell_apply event
-        CA->>Adapter: get prior frame (on shadow and cache miss)
-        CA->>K: apply/6 (OldState, _, Op, Key, Context)
-        K-->>CA: {NewState, Hlc, StateBytes, ValueBytes, VES}
+    App->>CA: apply_cell_batch_mux(Source, Id, Events)
+    loop each bucket group (bondy_oplog_mux:resolve)
+        loop each cell_apply event
+            CA->>Adapter: get prior frame (on shadow and cache miss)
+            CA->>K: apply/6 (OldState, _, Op, Key, Context)
+            K-->>CA: {NewState, Hlc, StateBytes, ValueBytes, VES}
+        end
+        CA->>Adapter: put_batch(the group's new frames)
+        CA->>Cache: invalidate touched (Bucket, Key)s
+        CA->>CA: advance_high_water
+        CA->>Sec: index_entry ops (old vs new value diff)
     end
-    CA->>Adapter: put_batch(all new frames)
-    CA->>Cache: invalidate touched (Bucket, Key)s
-    CA->>Sec: index_entry ops (old vs new value diff)
     CA->>Reg: merge_applied(Id, materialised seqs)
 ```
 
@@ -211,19 +217,24 @@ sequenceDiagram
   write-through **old-state cache** (`oldstate_cache`), and last to
   the projection.
 - **The kernel runs the CRDT's `apply_op`.** This is the eager
-  operation-based step ([chapter 05](05_crdt_model.md)). For a CRDT
+  operation-based step ([The CRDT model](05_crdt_model.md)). For a CRDT
   whose context is over event dots (`dotted_context/0`), the kernel
   leaves the state unchanged when the cell's context already covers
   the event's dot.
-- **A kernel error skips one event.** `compute_one_cell/13` catches
-  only the kernel apply. An event whose apply raises is skipped and
-  still counts as materialised. A projection read error is not caught:
-  it stops the applier, which resumes from the consumer offset
+- **A raise stops the applier.** The cell stage catches nothing. A
+  raise in the kernel apply or in the projection read stops the
+  applier, which resumes from the consumer offset and applies the
+  event again. No event is skipped, because the caller may already
+  have been told that the event is applied
   (`bondy_oplog_commit_barrier_test`).
-- **Secondary indexes are fed after the primary write.** When the
-  `put_batch` returns `ok`, the engine dispatches the `index_entry`
+- **Secondary indexes are fed after the primary write.** On a
+  durable table, the `put_batch` also stores the batch's index
+  operations as an intent cell, in the same write as the cells. When
+  the `put_batch` returns `ok`, the engine dispatches the `index_entry`
   ops it derived from the old and new cell values to the per-shard
-  secondary writers ([chapter 03](03_bondy_db.md)). When the
+  secondary writers ([bondy_db: the read side](03_bondy_db.md)). When a writer
+  already holds its limit of batches, the engine drops the batch and
+  marks the index shard for rebuild. When the
   `put_batch` fails, the engine dispatches nothing and claims no seq
   for that group; the cells are applied again on the next replay.
 - **The applied frontier is advanced here.** The engine claims, per
@@ -237,7 +248,7 @@ sequenceDiagram
   the projection write. The merge is a join, so a single over-claiming
   call site would defeat every conservative one; this is why there is
   only one site. See
-  [chapter 06](06_compaction_and_bootstrap.md#the-applied-frontier-the-convergence-oracle).
+  [Causal stability, compaction and bootstrap](06_compaction_and_bootstrap.md#the-applied-frontier-the-convergence-oracle).
 
 `publish_batch` announces a node's **own** writes: for each verified
 event it calls `publish_fun` and forwards the result to
@@ -248,7 +259,7 @@ change-notification seam is described under
 
 ### tier_2: the context read and the regression guard
 
-A tier_2 table ([chapter 05](05_crdt_model.md)) adds one step before
+A tier_2 table ([The CRDT model](05_crdt_model.md)) adds one step before
 the WAL append. `bondy_db:apply/4` calls
 `bondy_oplog_applier:cell_context/3`, and then appends the event with
 the returned context as its `meta`:
@@ -322,7 +333,7 @@ crash recoverable:
 
 Re-applying an event must not change the cell. The kernel's
 covered-dot skip and each CRDT's own redelivery rule give that
-property; [chapter 05](05_crdt_model.md#2-redelivery-is-a-no-op)
+property; [The CRDT model](05_crdt_model.md#2-redelivery-is-a-no-op)
 names the evidence.
 
 ## Two kinds of input: WAL and peer events
@@ -332,21 +343,26 @@ flowchart LR
     L["Local append"] --> INST["bondy_oplog_instance"]
     INST -->|"stage overlay + append"| WAL["local WAL"]
     WAL --> READER["bondy_log_reader"] --> APP["applier drain_loop"]
-    P["Peer event<br/>(sync_session / responder)"] --> AR["instance:append_remote/2"]
-    AR --> ENQ["applier:enqueue_remote/2"]
-    ENQ -->|"verify worker"| IR["install_remote call"]
-    IR -->|"bondy_mst:put"| MST[("MST")]
-    IR -->|"replay_cell_events cast"| REP["applier replay"]
+    P["Peer pages<br/>(sync_session)"] --> IPR["instance:integrate_peer_root/2"]
+    IPR -->|"bondy_mst:merge"| MST[("MST")]
+    IPR --> WD["watermark_door"] --> DR["deliver_remote"]
+    DR -->|"replay_cell_events cast"| REP["applier replay"]
     REP -->|"replay_pairs, apply_cell_pairs_mux"| PROJ[("projection")]
 ```
 
 Peer-received events do not flow through the local WAL, and they are
-not staged in the overlay. The applier verifies each one in a
-short-lived worker and forwards it to the instance with a synchronous
-`install_remote` call. The instance checks the origin ban, back
-pressure and the watermark, and inserts a new event into the MST
-directly. Then it bumps a remote-delivery generation and casts
-`replay_cell_events` to the applier.
+not staged in the overlay. A sync session pulls the pages its MST
+lacks and hands the peer's root to the instance
+(`integrate_peer_root/2`). The instance merges the pages into its MST
+and passes the watermark door. Then, in `deliver_remote/1`, it bumps a
+remote-delivery generation and casts `replay_cell_events` to the
+applier. A fused instance folds the new events inline instead.
+
+A second door exists for a single peer event:
+`bondy_oplog:append_remote/2` → `enqueue_remote/2` → a verify worker →
+an `install_remote` call to the instance, which checks the origin ban,
+back pressure and the watermark. Bondy does not use this path; page
+sync is how peer events arrive.
 
 The replay asks the instance for the events between the last replayed
 root and the current root (`bondy_oplog_instance:replay_pairs/2`) and
@@ -354,7 +370,7 @@ applies them with `apply_cell_pairs_mux`. A table opened with
 `publish => true` emits one `bondy_oplog_core:publish_merge/5` event
 per touched cell on this path. The merge event carries the pre-merge
 value, so a node-local reactor can see what a peer changed
-([chapter 03](03_bondy_db.md#change-notification)). A cast can be lost
+([bondy_db: the read side](03_bondy_db.md#change-notification)). A cast can be lost
 in a crash. The boot replay in the next section covers that case.
 
 ## Overlay eviction
@@ -382,7 +398,7 @@ flowchart LR
     WAL --> DRAIN["applier drain"]
     DRAIN --> REVER["verify_batch/4<br/>(re-verify stored signature)"]
 
-    PEER["peer event"] --> ENQ["applier:enqueue_remote/2"]
+    PEER["single peer event<br/>(append_remote/2)"] --> ENQ["applier:enqueue_remote/2"]
     ENQ --> WORK["verify worker<br/>Mod:verify_event/2"]
     WORK -->|ok| FWD["install_remote to instance"]
     WORK -->|error| DROP["reply error to caller"]
@@ -391,8 +407,11 @@ flowchart LR
 The instance signs local events on the append path. The applier
 re-verifies them when it reads them from the WAL; a failure is logged,
 counted in `[bondy_oplog, applier, verify_failed]`, and the event is
-skipped. Peer events are verified once, in the `enqueue_remote`
-worker.
+skipped. Events that arrive through page sync are not verified: a
+cluster is one trust domain, and admission control belongs at the
+membership boundary (the `bondy_oplog_sync_session` module docs state
+this posture). Only events that enter through `append_remote/2` are
+verified, in the `enqueue_remote` worker.
 
 The applier captures the validator snapshot at `init/1`. An operator
 rotates it with `bondy_oplog_instance:refresh_validator/1`, which
@@ -436,7 +455,7 @@ MST last-key HLC and the watermark, because its mem-WAL and MST live
 and die together.
 
 If the WAL writer crashes too, WAL recovery
-([chapter 01](01_bondy_oplog.md)) runs first in the writer's
+([bondy_oplog: the write side](01_bondy_oplog.md)) runs first in the writer's
 `init/1` and truncates the tail to the last valid frame. The applier
 then resumes against the truncated tail.
 
@@ -462,9 +481,9 @@ an event, and the kernel would then skip it
   relies on it.
 - **The consumer-offset write is the commit point.** It never passes
   an event the durable MST root lacks.
-- **Peer events skip the WAL and the overlay.** They are verified in
-  an `enqueue_remote` worker, inserted into the MST by the instance,
-  and folded into the projection by the replay.
+- **Peer events skip the WAL and the overlay.** The instance merges
+  them into the MST from a sync session's pages, and the replay folds
+  them into the projection. Page-synced events are not re-verified.
 - **Back pressure has two layers.** `install_in_flight` gates the
   applier-to-instance hand-off. On the append side the instance
   returns `{error, backpressure}` when the overlay exceeds
@@ -481,7 +500,7 @@ Applier options (see the `bondy_oplog_applier` moduledoc):
 | `cell_apply_target` | none | the `{NS, Index, Shard}` whose registry entry names the projection, cache and CRDT |
 | `oldstate_cache` | `false`; `bondy_db` sets it to `true` for leveled tables | write-through frame cache in front of projection reads |
 | `publish_fun`, `publish_ns` | `undefined` | local-write publish hook |
-| `ae_targets` | `[]` | the `{NS, Index, Shard}` freshness refs that each completed anti-entropy round stamps; `bondy_db` sets them at instance birth ([chapter 03](03_bondy_db.md#the-freshness-fence)) |
+| `ae_targets` | `[]` | the `{NS, Index, Shard}` freshness refs that each completed anti-entropy round stamps; `bondy_db` sets them at instance birth ([bondy_db: the read side](03_bondy_db.md#the-freshness-fence)) |
 
 The instance option `max_install_in_flight` (default 64) sets the
 install cap.
@@ -543,10 +562,10 @@ Implementation:
 - `bondy_oplog_cell_apply.erl` — the shared per-cell engine
   (`apply_cell_batch_mux/3`, `apply_cell_pairs_mux/4`,
   `compute_one_cell/13`, `invalidate_cache/4`,
-  `dispatch_index_ops/4`); called by the applier and by the fused
+  `dispatch_index_ops/3`); called by the applier and by the fused
   instance.
 - `bondy_oplog_cell_kernel.erl` — the CRDT seam the engine drives
-  ([chapter 05](05_crdt_model.md)).
+  ([The CRDT model](05_crdt_model.md)).
 - `bondy_oplog_ctx_guard.erl` — the tier_2 context-regression guard.
 - `bondy_oplog_instance.erl` — the `install_local_batch`,
   `install_remote`, `evict_rejected` and `drain_install_queue`
@@ -562,5 +581,5 @@ Implementation:
 - `bondy_oplog_latency.erl` — the per-instance latency sampler.
 - `bondy_oplog_instance_sup.erl` — the supervisor wiring.
 
-Background: see [chapter 06](06_compaction_and_bootstrap.md) for how
+Background: see [Causal stability, compaction and bootstrap](06_compaction_and_bootstrap.md) for how
 the applier's writes feed compaction.

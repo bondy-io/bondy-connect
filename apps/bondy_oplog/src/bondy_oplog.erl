@@ -203,7 +203,8 @@ stop_instance(InstanceId, _Opts) when is_binary(InstanceId) ->
             ok = bondy_oplog_catalogue_cursor:discard_instance(InstanceId),
             %% Casts, so a registry a partial tree never started drops them.
             ok = bondy_oplog_peer_state:forget_instance(InstanceId),
-            ok = bondy_oplog_quarantine:forget_instance(InstanceId);
+            ok = bondy_oplog_quarantine:forget_instance(InstanceId),
+            ok = bondy_oplog_sync_scheduler:forget_instance(InstanceId);
         Other ->
             Other
     end.

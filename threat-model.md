@@ -6,15 +6,17 @@
 | --- | --- |
 | **Project** | Bondy — distributed application networking platform (WAMP router, API gateway, event/service mesh) |
 | **Modeled version** | `feature/mcp` @ `aab3fc5d` (2026-08-29), **plus named uncommitted working-tree deltas** — see *Baseline caveat* below |
-| **Date** | 2026-08-29 |
+| **Date** | 2026-08-29. **Revised 2026-11-23** for release 1.2.2: the cluster peer plane and the Erlang distribution port only (§1.6, §1.10, §1.11 P-PEER-PLANE-GATE and P-NO-FIXED-COOKIE, §1.12 D-PEER-PLANE and D-DIST-PORT, §1.13, §1.14 M2). **Revised 2026-12-11** for release 1.3.0: the peer-plane startup gate only — the loopback exemption is gone (§1.6, §1.7, §1.10, §1.11 P-PEER-PLANE-GATE, §1.13, §1.18 Q32). Every other section still describes the 2026-08 baseline. |
 | **Author** | Threat-model orchestrator run, reviewed by the Bondy maintainer |
-| **Status** | **Accepted**, 2026-08-30. All 31 questions are answered and no **inferred** or **assumption** claim remains, so every disposition in §1.17 is licensed by a **documented** or **maintainer** claim and may close a report. This is a statement about the *claims*, not the baseline: the model still describes an unpublished ref and must be re-anchored on merge (§1.16). |
+| **Status** | **Accepted**, 2026-08-30; the 1.2.2 revision accepted 2026-11-23. All 35 questions are answered and no **inferred** or **assumption** claim remains, so every disposition in §1.17 is licensed by a **documented** or **maintainer** claim and may close a report. This is a statement about the *claims*, not the baseline: the model still describes an unpublished ref and must be re-anchored on merge (§1.16). |
 | **Triage policy** | `strict` — an **assumption** escalates, it does not close. The security-critical floor holds regardless. |
 
 ### Generation metadata
 
 - **Model/agent** — Claude Opus 5 (`claude-opus-5`), 1M-context configuration.
 - **Effort level** — high (deliberate multi-hour source-reading pass over ten component families).
+- **1.2.2 revision (2026-11-23)** — Claude Fable 5.2 (`claude-fable-5-2`). A delta pass over the peer plane and the Erlang distribution port only, from the working tree of `hotfix/1.2.2`; `threat-model` orchestrator with the authoring, backtest and sidecar instructions applied in-process. Four maintainer rulings (Q32–Q35).
+- **1.3.0 revision (2026-12-11)** — Claude Opus 5.5 (`claude-opus-5-5`). A delta pass over the peer-plane startup gate only, from the working tree of `release/1.3.0`: the maintainer reversed Q32, so every clustered node now requires peer authentication.
 - **Plugins/skills** — `threat-model` orchestrator; `threat-model-recon`, `threat-model-surface`, `threat-model-authoring`, `threat-model-backtest`, `threat-model-sidecar` specialist instructions applied in-process. No external repo-search or binlog server was used; all evidence comes from the working tree and the project's own docs.
 
 ### Baseline caveat — read this before citing the model
@@ -51,15 +53,16 @@ project's disclosure channel. Findings that land in §1.3 (out of scope) or
 
 ### Draft confidence
 
-**133 documented / 46 maintainer / 0 inferred / 0 assumption.**
+**134 documented / 54 maintainer / 0 inferred / 0 assumption.**
 
-Every **inferred** and **assumption** tag maps to a question in §1.18 (Q1–Q31;
+Every **inferred** and **assumption** tag maps to a question in §1.18 (Q1–Q35;
 Q5 was retired when the claim it guarded was verified and promoted to
 **documented**). Nothing here is maintainer-ratified yet, which is why the
 status is *unratified draft* and why `escalated` is the expected outcome for
 many reports.
 
 - **Backtest note**: 28 items in 12 clusters; **17 carry a real historical outcome** (Bondy's 2026-07 internal eight-subsystem review, whose durable records are no longer in the tree), 11 synthesized for families with no finding history. Re-routed after the 2026-08 maintainer rulings. Histogram: 18 `VALID`, 1 `VALID-HARDENING`, 5 `BY-DESIGN: property-disclaimed (closed)`, 2 `OUT-OF-MODEL: adversary-not-in-scope (closed)`, 2 `KNOWN-NON-FINDING (closed)`, **0 escalated, 0 `MODEL-GAP`**. **32%** of the corpus closes outright, up from 14% — the rise is the point: before the rulings the model knew the right route but lacked the authority to use it. **Historically-fixed items routing to a closing disposition: 0** — at target, and all 13 of them route `VALID`. Full routing table and the five revisions the run forced: `threat-model-backtest.md` (producer-side, not published).
+- **Backtest note, 1.2.2 revision (2026-11-23)**: 31 items; 20 carry a real historical outcome. Histogram: 21 `VALID`, 1 `VALID-HARDENING`, 6 `BY-DESIGN: property-disclaimed (closed)`, 1 `OUT-OF-MODEL: adversary-not-in-scope (closed)`, 2 `KNOWN-NON-FINDING (closed)`, 0 escalated, 0 `MODEL-GAP`. 29% of the corpus closes outright. **Historically-fixed items routing to a closing disposition: 0** after the revision — all 16 route `VALID`. Before it the figure was 1: the accepted model closed "peer plane unauthenticated by default" as an out-of-scope adversary, and 1.2.2 then fixed it after an external report. That item now routes `VALID` against P-PEER-PLANE-GATE.
 
 ### Sibling models
 
@@ -124,9 +127,11 @@ services**. Concretely:
 
 **Deployment context.** A long-running network daemon, typically several nodes
 forming a cluster, run as a container or a release tarball. The baseline this
-model assumes is a **cluster whose peer plane sits on a private, operator-
-controlled network**, with only client-facing listeners exposed. §1.10 names
-the adversaries that baseline includes and excludes.
+model assumes is a **cluster whose nodes authenticate each other on the peer
+plane** (peer authentication, mutual TLS, or both), with only client-facing
+listeners exposed. Since 1.3.0 a node with `cluster.enabled = on` does not
+start otherwise, whatever address its peer listener binds (P-PEER-PLANE-GATE). §1.10 names the
+adversaries that baseline includes and excludes.
 
 **Roles and their trust level.**
 
@@ -135,7 +140,7 @@ the adversaries that baseline includes and excludes.
 | **Client** | Untrusted | Any WAMP or HTTP peer. May be anonymous where the realm permits. |
 | **Callee / service** | Semi-trusted | Authenticated, but its payloads reach other clients. Bondy routes them; it does not vet them. |
 | **Operator / admin** | Trusted for the instance | Holds master-realm credentials, edits `bondy.conf` and `security_config.json`. |
-| **Cluster peer** | Authenticated-but-adversarial | A node on the peer plane. See §1.10 — the default posture does **not** authenticate peers. |
+| **Cluster peer** | Authenticated, and then fully trusted | A node on the peer plane. The peer listener of a clustered node admits only peers that authenticated (P-PEER-PLANE-GATE). An admitted peer can run code on the node; there is no partial trust (§1.10, D-BYZANTINE-TOLERANCE). |
 | **Bridge-relay peer** | Authenticated | A remote *cluster* linked per-realm over cryptosign-authenticated WAMP. |
 
 ### Component families
@@ -162,7 +167,7 @@ lists what *is* excluded and why.
 
 **Use cases Bondy does not aim to support.**
 
-- **Bondy is not a security boundary between mutually hostile tenants on an untrusted peer plane.** Realms isolate tenants *within* a cluster whose nodes trust each other. A deployment that puts hostile parties on the same peer plane is outside the model — see D-PEER-PLANE in §1.12. *(documented, `schema/bondy.schema:4334-4343` `cluster.tls.allow_insecure` rationale)*
+- **Bondy is not a security boundary between mutually hostile tenants on an untrusted peer plane.** Realms isolate tenants *within* a cluster whose nodes trust each other. A deployment that puts hostile parties on the same peer plane is outside the model: every admitted peer can run code on every other node (D-BYZANTINE-TOLERANCE in §1.12). *(documented, `doc/guides/security/cluster_peer_plane.md`)*
 - **Bondy does not vet application payloads.** Call arguments and event payloads are routed as opaque data. Payload Passthru Mode is explicitly end-to-end encrypted *between clients*; the router cannot inspect it and does not try. *(documented, `README.md` "E2E encryption (via Payload Passthru Mode)")*
 - **Bondy is not a WAF or a schema validator for the procedures it fronts.** A callee owns validating its own arguments.
 
@@ -228,7 +233,7 @@ a diagram rather than prose.
 | --- | --- | --- |
 | **B1 — client** | Untrusted client ↔ router | Authentication (F4), then RBAC on every routed operation (F5). |
 | **B2 — realm** | Tenant ↔ tenant | A session is bound to one realm at authentication. The boundary is **not** absolute: it has two operator-configured edges. A realm inherits Groups, Sources and **Grants** from its `prototype_uri`, and accepts tickets minted by its `sso_realm_uri` (P-ISSUER-TRUST). Users are never inherited. A grant crossing realms along neither edge is a violation. *(maintainer, 2026-08)* |
-| **B3 — peer plane** | Node ↔ node | **Nothing, by default.** See D-PEER-PLANE (§1.12) — this is the model's single most important disclaimer. |
+| **B3 — peer plane** | Node ↔ node | **Peer authentication, before the node reads any other frame** (P-PEER-PLANE-GATE). Confidentiality and integrity of the traffic that follows exist only with TLS (D-PEER-PLANE, §1.12). Nothing limits what an admitted peer can do. |
 | **B4 — disk** | Process ↔ filesystem | OS permissions. Secret material is plaintext unless `security.master_key` is set (§1.6). |
 | **B5 — egress** | Router ↔ external system | Operator configuration; Bondy initiates these connections. |
 
@@ -256,7 +261,7 @@ A finding matters only if it meets its family's precondition:
 - **Concurrency** — Bondy is a BEAM application. Per-session state is confined to its own process (P-SESSION-CONFINEMENT), but Bondy is **not** share-nothing: the projection, the clock, the registry, and the rate-limit buckets are deliberately shared, each with its own discipline. The model assumes the BEAM's process isolation, its scheduler, and the `atomics`/ETS concurrency semantics hold. *(maintainer, 2026-08)*
 - **Clock** — replication uses hybrid logical clocks. Each replica's clock is strictly monotonic (P-HLC-MONOTONIC), but nothing bounds skew *between* replicas (D-CLOCK-SKEW). Keeping node clocks synchronized is therefore an operator responsibility with a correctness consequence, not merely an operational nicety. *(maintainer, 2026-08)*
 - **Filesystem** — the data directory is private to the Bondy user. The release Docker image runs as a non-root `bondy:bondy` user. *(documented, `deployment/Dockerfile:131` and `deployment/alpine.Dockerfile:117` — `USER bondy:bondy`)*
-- **Network** — the peer plane is assumed to be a private, operator-controlled network. This assumption is **load-bearing** and is the counterpart of D-PEER-PLANE. *(documented, `deployment/CLUSTER_MTLS.md` "Securing the Bondy cluster peer plane"; `schema/bondy.schema:4334-4343`)*
+- **Network** — a peer plane that runs **without TLS** is assumed to be a private, operator-controlled network: peer authentication alone does not encrypt or sign the traffic that follows it. This assumption is the counterpart of D-PEER-PLANE. With TLS on the peer plane the assumption is not needed. *(maintainer, 2026-11)* The Erlang distribution port is assumed not to be published or routed to a network that other tenants or the internet can reach (D-DIST-PORT). *(maintainer, 2026-11)*
 
 ### No-surprise side-effects inventory
 
@@ -266,11 +271,11 @@ great deal to its host by design.
 
 | Behaviour | Present? | Notes | Provenance |
 | --- | --- | --- | --- |
-| Opens listening sockets | **yes** | Every configured listener; that is its purpose. | *(documented, `schema/bondy.schema` `listeners.$name.*`)* |
+| Opens listening sockets | **yes** | Every configured listener; that is its purpose. Also the cluster peer listener (default port 18086) and the Erlang distribution port (`ERL_DIST_PORT`, 27780 in the images), which listens on every interface. | *(documented, `schema/bondy.schema` `listeners.$name.*`; `doc/guides/security/cluster_peer_plane.md` "The Erlang distribution port")* |
 | Makes outbound connections | **yes** | Peer plane, bridge relay, OIDC provider, and every F9 connector — Kafka, AWS SNS, Mailgun, SendGrid, SMTP, arbitrary HTTP via the gateway `forward` action and `bondy_http_connector`. | *(documented, `apps/bondy_broker_bridge/src/bondy_kafka_bridge.erl`, `bondy_aws_sns_bridge.erl`, `bondy_mailgun_bridge.erl`, `bondy_sendgrid_bridge.erl`)* |
-| Writes to the filesystem | **yes** | Data dir, WAL, leveled files, logs, admin unix socket. | *(documented, `doc/guides/deployment/platform_directories.md`, "The directories")* |
+| Writes to the filesystem | **yes** | Data dir, WAL, leveled files, logs, admin unix socket. Since 1.2.2 also **`$HOME/.erlang.cookie`**, outside those directories: the start script writes it at each start when `BONDY_ERL_DISTRIBUTED_COOKIE` is set, and at the first start otherwise. | *(documented, `doc/guides/deployment/platform_directories.md`, "The directories"; `priv/hooks/pre_start_cookie`)* |
 | Spawns OS child processes | **yes, conditionally** | Two sites, both cryptosign signing via an operator-configured helper binary: `apps/bondy_router/src/bondy_bridge_relay_client.erl:1094` and `apps/bondy_wamp/src/bondy_wamp_cryptosign.erl:305`, each `open_port({spawn_executable, Filename}, [{args, …}])`. Present only when a bridge relay or client is configured with `cryptosign.exec`. Search: `grep -rn "os:cmd\|open_port" apps/*/src/` — 2 hits, both above. No `os:cmd` anywhere. | *(documented, the two call sites above)* |
-| Reads environment variables | **yes** | Node name, cookie, and secret refs (`BONDY_SECRET_KEY` and friends). | *(documented, `apps/bondy_router/src/bondy_keyring.erl` moduledoc)* |
+| Reads environment variables | **yes** | Node name, the Erlang cookie (`BONDY_ERL_DISTRIBUTED_COOKIE`, optional since 1.2.2), and secret refs (`BONDY_SECRET_KEY` and friends). | *(documented, `apps/bondy_router/src/bondy_keyring.erl` moduledoc)* |
 | Installs signal handlers | **yes** | `apps/bondy_router/src/bondy_signal_handler.erl` replaces the default `erl_signal_handler` (`bondy_router_app.erl:454-455`). It starts an orderly shutdown on `SIGTERM` and delegates every other signal to the OTP default. | *(documented, `apps/bondy_router/src/bondy_signal_handler.erl:5-11`)* |
 
 > Bondy **does** spawn child processes, so the useful statement is the bounded
@@ -290,9 +295,10 @@ settings that **change which properties in §1.11 hold**.
 
 | Setting | Default | Effect on the model | Support posture |
 | --- | --- | --- | --- |
-| `cluster.tls.enabled` | **`off`** | Peer plane is plaintext. Voids any confidentiality/integrity expectation for replicated security state. | **Supported only on a private network.** Not dev-only — see the gate below. |
-| `cluster.tls.{server,client}.verify` | **`verify_none`** | Even with TLS on, peers are not authenticated — encryption without authentication. | Supported; `verify_peer` + a private CA is the documented secure setting. |
-| `cluster.tls.allow_insecure` | `off` | **Safety gate.** With `cluster.peer_discovery.enabled = on` and an insecure peer plane, Bondy **refuses to start**. Setting this to `on` downgrades the refusal to a warning. | Supported, and an explicit operator acknowledgement of risk. *(documented, `deployment/CLUSTER_MTLS.md` "Securing the Bondy cluster peer plane"; `schema/bondy.schema:4334-4343`)* |
+| `cluster.tls.enabled` | **`off`** | Peer plane is plaintext. Voids any confidentiality/integrity expectation for replicated security state. | **Supported only on a private network, and only with peer authentication** on every clustered node — see the gate below. |
+| `cluster.tls.{server,client}.verify` | **`verify_none`** | With TLS on and `verify_none`, TLS does not authenticate peers; the gate then requires peer authentication. With `verify_peer` on both sides Bondy also requires a client certificate (`fail_if_no_peer_cert`), which is mutual TLS and satisfies the gate. | Supported; `verify_peer` + a private CA is the documented mutual TLS setting. |
+| `cluster.peer_auth.methods` | **not set** | **Peer authentication, new in 1.2.2.** `hmac_secret` (one shared key, `cluster.peer_auth.secret`), `gossip_keyring` (rotating keys), `cryptosign` (a key per node, `cluster.peer_auth.cryptosign.private_key` and `cluster.peer_auth.cryptosign.trusted_peers.$id.{node,public_key}`, in `bondy.conf` since 1.3.0). A peer proves it holds a key before the node reads any other frame. A list that contains `anonymous` admits every peer. | Supported. Not set, a node with `cluster.enabled = on` starts only if mutual TLS is configured, whatever address the peer listener binds, loopback included. A node with `cluster.enabled = off` starts no peer listener and is not gated. *(documented, `deployment/CLUSTER_MTLS.md` "The startup safety gate"; `apps/bondy_router/src/bondy_router_app.erl` `guard_peer_plane/0`)* |
+| *(removed)* `cluster.tls.allow_insecure` | — | Removed in 1.2.2. It turned the refusal into a warning. A `bondy.conf` that still sets it stops the start. | Not a setting any more. *(documented, `CHANGELOG.md` 1.2.2 "Action required")* |
 | `security.allow_anonymous_user` | **`local`** | Anonymous sessions are accepted only from loopback. `on` allows them anywhere a realm's sources permit; `off` disables them. The master realm never accepts anonymous regardless. | All three supported. *(documented, `schema/bondy.schema:1195-1207`)* |
 | `security.admin_user.password` | **unset** | On a fresh install Bondy generates a random admin password and logs it once. There is **no shipped default password**. Multi-node clusters must set the same value on every node. | Supported. *(documented, `schema/bondy.schema:1208-1215`)* |
 | `security.password.pbkdf2.iterations` | **`600000`** | PBKDF2-HMAC-SHA256 work factor, per OWASP guidance. Valid range 4096–10,000,000. | Supported; lowering it weakens offline-cracking resistance. *(documented, `schema/bondy.schema:1492-1503`)* |
@@ -308,7 +314,7 @@ settings that **change which properties in §1.11 hold**.
 
 Two shipped defaults void properties an integrator would reasonably expect:
 
-1. **Peer plane plaintext + unauthenticated** (`cluster.tls.enabled=off`, `verify_none`). **Ruled by the maintainer, 2026-08: this is a supported production posture, conditioned on the peer network being private and operator-controlled.** It is not dev-only. Bondy refuses to boot when auto-clustering is combined with it unless the operator sets `allow_insecure`. A report requiring peer-plane access therefore routes by §1.10 (adversary), not by §1.6 — but only for a deployment that meets the isolation condition. A report against a deployment that exposes the peer port is *not* covered, because the condition the exclusion rests on has not been met.
+1. **Peer plane unauthenticated by default.** With no `cluster.peer_auth.*` and no mutual TLS a node with `cluster.enabled = on` refuses to start, whatever address its peer listener binds, loopback included, with no override (P-PEER-PLANE-GATE). A node with `cluster.enabled = off` starts no peer listener. **Ruled by the maintainer, 2026-11:** an unauthenticated peer listener that another host can reach is not a supported posture. This replaced the 2026-08 ruling that it was supported on a private network. **Ruled by the maintainer, 2026-12-11:** an unauthenticated peer listener is not a supported posture on loopback either; this supersedes the 2026-11 exemption of a loopback-only node (Q32). A report that needs an unauthenticated connection to the peer listener of a clustered node is therefore `VALID`: the gate should have stopped that node. A report that needs to read or alter peer traffic on a plane that runs without TLS still routes by §1.10 (adversary).
 2. **Realm `security_enabled = false`.** Ruled **dev-only, 2026-08**. It is reachable through the admin API and the README quick-start instructs a newcomer to set it, so it is a well-travelled path — but it is not a supported production configuration, and a report reachable only through it closes as `non-default-build`.
 3. **Realm keys plaintext at rest** (`security.master_key` unset). Supported and backward-compatible, not dev-only. A report about plaintext key material on disk routes to D-AT-REST-PLAINTEXT (§1.12), not to `non-default-build`.
 
@@ -352,7 +358,7 @@ Every row now carries a code locator. WAMP message types beyond those tabled (`C
 | MCP endpoint | `Authorization` header | **yes, pre-auth** | data | — Bearer JWT, Bearer ticket, or Basic; absent falls to anonymous only if the realm admits it | *(documented, `apps/bondy_mcp/src/bondy_mcp_http_handler.erl` moduledoc §6)* |
 | MCP endpoint | `MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name` headers | **yes, pre-auth** | data | — must agree with the body or the request is refused `400` | *(documented, same moduledoc §10.1)* |
 | MCP `tools/call` | `_mcp*` kwargs | **yes** | data | — client arguments in the `_mcp` namespace are **refused**, so the input-required channel cannot be impersonated | *(documented, same moduledoc §11.1)* |
-| **Peer plane** message | Replicated CRDT bytes, AAE payloads | **yes, if the attacker reaches the peer port** | serialized state | **operator** must isolate or TLS-authenticate the peer network | *(documented, `deployment/CLUSTER_MTLS.md` "Securing the Bondy cluster peer plane"; `schema/bondy.schema:4334-4343`)* |
+| **Peer plane** message | Partisan frames; replicated CRDT bytes, AAE payloads | **no: only an authenticated peer gets past the authentication exchange; a clustered node with an unauthenticated listener does not start.** Yes for an on-path attacker when the plane runs without TLS | serialized state, and Erlang terms that the peer layer decodes | **operator** must configure peer authentication or mutual TLS, keep the keys secret, and keep a plane without TLS on a private network | *(documented, `deployment/CLUSTER_MTLS.md` "The startup safety gate"; `apps/bondy_router/src/bondy_router_app.erl` `guard_peer_plane/0`)* |
 | Bridge relay | Cryptosign handshake + relayed WAMP | **yes, pre-auth** | data + size | — cryptosign-authenticated, distinct from the peer plane. `max_frame_size` now defaults to **4 MiB** like every other carrier; it was `infinity` until 2026-08-30 | *(documented, `apps/bondy_router/src/bondy_bridge_relay_server.erl:360-381`; `bondy_bridge_relay.erl` `max_frame_size`)* |
 | Own persisted bytes | Projection/checkpoint values | **no** — written by this node | serialized state | — decoded without `[safe]` by the own-bytes rule | *(documented, `apps/bondy_oplog/src/bondy_oplog_compaction_checkpoint_file.erl:170-176`)* |
 
@@ -396,7 +402,7 @@ Status is `claimed`, `disclaimed`, `N/A — reason`, or `unresolved`.
 | F6 | Serialization | claimed | MOPS is a closed evaluator: fixed operator set, no arbitrary dispatch, unknown operators raise. Verified against the pinned version. | P-MOPS-BOUNDED | *(maintainer, 2026-08)* |
 | F6 | Resource complexity | disclaimed | No bound on work a single gateway request causes **downstream** — that is the surviving half of the disclaimer. Gateway-side matching and translation are covered by P-COMPLEXITY-BOUND. | D-DOS-BEYOND-LIMITS | *(maintainer, 2026-08)* |
 | F6 | Remaining dimensions | N/A — no cyclic graphs or caller-held references. | — | — | — |
-| F7 cluster | Serialization / reconstruction | **disclaimed** | Peer-shipped bytes are decoded with `[safe]`, but the peer itself is **not authenticated** by default. Integrity of replicated state rests entirely on network isolation. | D-PEER-PLANE | *(documented, `deployment/CLUSTER_MTLS.md` "Securing the Bondy cluster peer plane"; `schema/bondy.schema:4334-4343`)* |
+| F7 cluster | Serialization / reconstruction | **claimed before authentication, disclaimed after** | Before a peer has authenticated, the listener reads only the framed authentication exchange and decodes no Erlang term from it (P-PEER-PLANE-GATE). After it, the peer layer decodes the peer's frames as Erlang terms without `[safe]`, so an admitted peer can run code on the node. Bondy's own replication payloads are still decoded with `[safe]` (P-OWN-BYTES-RULE). | P-PEER-PLANE-GATE; D-BYZANTINE-TOLERANCE | *(documented, `deployment/CLUSTER_MTLS.md` "The startup safety gate"; `apps/bondy_router/src/bondy_router_app.erl` `guard_peer_plane/0`)* |
 | F7 | Failure atomicity | claimed | A merge either applies or does not; redelivery is idempotent. Honest replicas only. | P-CONVERGENCE | *(maintainer, 2026-08)* |
 | F7 | Concurrency | claimed | Merge is commutative and idempotent for the supported cell types, pinned by normative property tests. Honest replicas only. | P-CONVERGENCE | *(maintainer, 2026-08)* |
 | F7 | Reference lifecycle | claimed | Reclamation runs inside the sole writer, and the overlay fence discards a cell only when nothing is pending for its key, so a discard cannot change what a read resolves. | P-RECLAIM-SAFE-READ | *(documented, `doc/guides/database/deletion_and_reclamation.md` "The sweep")* |
@@ -433,7 +439,7 @@ verdict. *(documented, `bondy_rate_limit` moduledoc: a token-bucket admission de
 | WAMP ABORT reason on auth failure | F4 | Deliberately **generic**. | That the reason distinguishes "no such user" from "bad credentials" — it does not, by design, to prevent username enumeration. | *(documented, `bondy_wamp_protocol:abort_message/1` genericization)* |
 | MCP `404` / `-32601` | F9 | Deliberately identical for hidden and absent entries. | That a `404` means the tool does not exist. | *(documented, `bondy_mcp_http_handler` moduledoc)* |
 | Realm export / admin API | F5/F10 | Public key material only. | That private signing keys are exportable — `strip_private_keys`/`to_external` exclude them. | *(documented, `apps/bondy_router/src/bondy_realm.erl:830-831`)* |
-| Replicated state on the peer plane | F7 | **Plaintext by default**, including credentials and realm signing keys. | Any confidentiality or authenticity on the wire absent TLS with `verify_peer`. | *(documented, `deployment/CLUSTER_MTLS.md` "Securing the Bondy cluster peer plane"; `schema/bondy.schema:4334-4343`)* |
+| Replicated state on the peer plane | F7 | **Plaintext unless TLS is on**, including credentials and realm signing keys. Peer authentication does not encrypt or sign it. | Any confidentiality or integrity on the wire without TLS. | *(documented, `deployment/CLUSTER_MTLS.md` "Enabling peer authentication")* |
 | Connector payloads (Kafka, SNS, SMTP, HTTP) | F9 | Pass-through of application data, **except** mail headers, which are validated and may be rejected. | That Bondy escaped a message **body** for the destination system. Mail headers are the one place it does intervene. | *(maintainer, 2026-08)* |
 | Logs and telemetry | all | Redacted **only where a module opts in**. `bondy_sensitive` is used by 6 modules, and `format_status/2` is implemented in 8 — covering the auth, session, context, protocol, and bridge-relay paths. | That redaction is universal. A module that does not opt in logs whatever it is handed, so a new code path is unredacted until someone adds it. | *(documented, `grep -rln bondy_sensitive apps/*/src/*.erl` = 6 modules)* |
 
@@ -444,7 +450,7 @@ verdict. *(documented, `bondy_rate_limit` moduledoc: a token-bucket admission de
 | Dependency | Property relied on | Violation triaged |
 | --- | --- | --- |
 | **Erlang/OTP** (crypto, ssl, public_key) | Correct AES-256-GCM, PBKDF2, TLS, and CSPRNG (`crypto:strong_rand_bytes/1`). | Upstream. |
-| **Partisan** (v6) | Peer membership and messaging. Bondy **does not** rely on it for peer authentication — that is TLS's job and is off by default. | Upstream for delivery bugs; peer-trust posture is Bondy's own (§1.12 D-PEER-PLANE). |
+| **Partisan** (v6) | Peer membership and messaging, and since 1.2.2 **peer authentication**: Bondy's startup gate asks Partisan whether the listener admits only authenticated peers (`partisan_peer_auth:authenticates_peers/0`), and Partisan runs the authentication exchange. | Upstream for delivery bugs. A flaw in Partisan's peer authentication breaks a Bondy claim: it is `VALID` for Bondy and is fixed by shipping a Partisan update. *(maintainer, 2026-11)* |
 | **Cowboy** (2.18) | HTTP/1.1, HTTP/2, and WebSocket framing, including frame-size enforcement. | Upstream. |
 | **jose** | JWT/JWK parsing and `verify_strict/3` honouring the supplied algorithm allow-list. | Upstream — but Bondy pins the allow-list itself rather than trusting the default. |
 | **leveled** | Durable KV storage and journal integrity. | Upstream. |
@@ -471,7 +477,7 @@ utility libraries that carry no security-relevant contract. *(documented, `rebar
 ## 1.10 Adversary model
 
 The actor list assumes the **baseline deployment** named in §1.2: client
-listeners exposed, peer plane on a private operator-controlled network.
+listeners exposed, and a peer plane whose nodes authenticate each other.
 
 | Actor | In scope? | Capabilities held | Capabilities excluded | Goals | Provenance |
 | --- | --- | --- | --- | --- | --- |
@@ -480,18 +486,24 @@ listeners exposed, peer plane on a private operator-controlled network.
 | **Malicious callee / service** | **yes** | Register procedures; return arbitrary payloads; and **see the identity of every caller that reaches it** — this is by design, not a leak. | Router internals; other realms; RBAC grant tables. | Attack its callers through payloads, harvest caller identities. | *(documented, `apps/bondy_router/src/bondy_dealer.erl:2551-2558` — callee receives router-assigned caller identity)* |
 | **LLM agent via MCP** | **yes** | Whatever a role-restricted ticket grants; the curated manifest. | Tools not published to it; the `_mcp` kwarg namespace; enumeration through error differences. | Reach procedures beyond its delegation. | *(documented, `bondy_mcp_http_handler` moduledoc)* |
 | **Bridge-relay peer (remote cluster)** | **yes** | A cryptosign-authenticated, per-realm WAMP link. | The peer plane; other realms not bridged. | Inject or read events in a bridged realm. | *(documented, `bondy_bridge_relay_server.erl:360-381`)* |
-| **On-path attacker on the peer plane** | **excluded from the baseline; in scope for any deployment that exposes the peer plane** | Read and modify replicated state including credentials and realm signing keys; join as a rogue peer. | Excluded only while the operator holds up their side: the peer network is private and operator-controlled. A deployment that exposes the peer port puts this actor back in scope. | Forge tokens, inject grants, resurrect revoked credentials. | *(maintainer, 2026-08)* |
+| **Unauthenticated host that reaches the peer port** | **yes** | Open a connection to the peer listener of a node; send arbitrary bytes. | The cluster key, or a certificate of the cluster CA. | Run code on the node, join the cluster, inject security state. | *(maintainer, 2026-11)* |
+| **On-path attacker on the peer plane, with TLS** | **yes** | Read and alter bytes between two nodes. | The TLS keys of the nodes. | Read replicated credentials, alter replicated state. | *(maintainer, 2026-11)* |
+| **On-path attacker on the peer plane, without TLS** | **no** | Read replicated state including credentials and realm signing keys; add frames to an authenticated connection. | Excluded because a plane without TLS is supported only on a private, operator-controlled network. An operator who runs it elsewhere has not met that condition. | Forge tokens, inject grants, run code on a node. | *(maintainer, 2026-11)* |
+| **Local user of a node whose peer listener is loopback-only** | **yes** | Open a connection to the loopback peer port; send arbitrary bytes. Since 1.3.0 this is the unauthenticated host above: a clustered node whose listener admits unauthenticated peers refuses to start on loopback too (P-PEER-PLANE-GATE), so a report that connects without authenticating is `VALID`. | The cluster key, or a certificate of the cluster CA. | Run code on the node. | *(maintainer, 2026-12-11; supersedes Q32)* |
+| **Holder of the Erlang cookie** | **no** | Connect to the distribution port and run code on the node. Equivalent to an operator. | — | — | *(maintainer, 2026-11)* |
 | **Operator / master-realm admin** | **no** | Full control plane. | — | — | *(documented, `schema/bondy.schema:1208-1215` — the operator sets the master-realm admin password)* |
 | **Host / container compromise** | **no** | Read the data directory and process memory. | — | — | *(documented, `apps/bondy_router/src/bondy_keyring.erl` moduledoc — at-rest protection assumes the host is not the adversary)* |
 
-**The peer-plane row is the model's hinge.** Bondy is a distributed system, so
+**The peer-plane rows are the model's hinge.** Bondy is a distributed system, so
 the authenticated-but-Byzantine participant deserves a threshold — and Bondy
 does not offer one. There is **no honest-fraction assumption**: replication is
 CRDT-based and eventually consistent, with no quorum, no voting, and no
-Byzantine tolerance. A single rogue peer that reaches the peer plane can inject
-security state. The defence is entirely **network isolation plus optional mTLS**,
-which is why §1.5 records that assumption as load-bearing and §1.13 makes it an
-operator obligation. *(documented, `deployment/CLUSTER_MTLS.md` "Securing the Bondy cluster peer plane"; `schema/bondy.schema:4334-4343`)*
+Byzantine tolerance. A single peer that the listener admits can inject security
+state and run code on the node. The defence is therefore **admission**: since
+1.3.0 the peer listener of a clustered node admits a peer only after it proves that it holds
+the cluster key or a certificate of the cluster CA, and a node that would admit
+anyone does not start. Whoever holds that key or certificate is inside the
+boundary. *(documented, `deployment/CLUSTER_MTLS.md` "The startup safety gate"; `apps/bondy_router/src/bondy_router_app.erl` `guard_peer_plane/0`)*
 
 ---
 
@@ -601,14 +613,23 @@ the severity tier, its provenance, and **what voids it**.
 - **Provenance.** *(documented, `apps/bondy_mcp/src/bondy_mcp_http_handler.erl` moduledoc §5.2)*
 - **Voided by**: the handshake-era path in the same handler, which does keep session state and is outside this property. No configuration key relaxes the modern edge. *(documented, `apps/bondy_mcp/src/bondy_mcp_http_handler.erl` moduledoc, "The handshake era")*
 
-### P-CLUSTER-INSECURE-REFUSAL — auto-clustering refuses an insecure peer plane
+### P-PEER-PLANE-GATE — a clustered node's peer listener admits only authenticated peers
 
-- **Property.** With `cluster.peer_discovery.enabled = on` and an insecure peer plane, Bondy **refuses to start** unless the operator sets `cluster.tls.allow_insecure = on`.
-- **Conditions.** Only fires when auto-discovery is on. A statically configured cluster on an insecure peer plane starts normally.
-- **Symptom if violated.** `bad-data-accepted` — a node auto-joins a cluster over an unauthenticated plane.
+- **Property.** A node with `cluster.enabled = on` (the default) **refuses to start** when its cluster peer listener would admit a peer that has not authenticated — that is, unless `cluster.peer_auth.methods` is set without `anonymous`, or cluster TLS runs with `verify_peer` in both roles — whatever address the listener binds, loopback included. There is no override. When the node starts, a peer proves that it holds the cluster key (peer authentication) or presents a certificate of the cluster CA (mutual TLS) before the node reads any other frame from it. This property replaces P-CLUSTER-INSECURE-REFUSAL, which covered auto-discovery only and could be switched off.
+- **Conditions.** The gate reads the configuration of the node it runs on. It does not check that the trusted CA is private, and it does not check the other nodes. Partisan implements the authentication exchange and answers the gate's question; a flaw there violates this property and is not routed as a dependency matter (§1.9). A node with `cluster.enabled = off` starts no peer listener and is not gated. Until 1.3.0 a node whose listener bound only loopback, with peer discovery off, was not gated; the maintainer withdrew that exemption on 2026-12-11 (Q32). Evidence: `apps/bondy_router/test/bondy_router_app_peer_plane_test.erl` and `bondy_cluster_standalone_SUITE` case `an_unauthenticated_clustered_node_refuses_to_start`, which refuses a listener on 127.0.0.1 and on 192.0.2.1.
+- **Symptom if violated.** `integrity-bypass` — a host with no key and no certificate connects to the peer listener, and can then run code on the node.
 - **Tier.** security-critical.
-- **Provenance.** *(documented, `deployment/CLUSTER_MTLS.md` "Securing the Bondy cluster peer plane"; `schema/bondy.schema:4334-4343`)*
-- **Voided by**: `cluster.tls.allow_insecure = on`, which is exactly its purpose — an explicit, logged operator acknowledgement.
+- **Provenance.** *(documented, `deployment/CLUSTER_MTLS.md` "The startup safety gate"; `apps/bondy_router/src/bondy_router_app.erl` `guard_peer_plane/0`)* Evidence: `bondy_cluster_standalone_SUITE`, group `gate` (a clustered node with no authentication refuses to start, on 127.0.0.1 and on a routable address; with a peer key the listener answers a legacy frame with a refusal and closes; with mutual TLS a client with no certificate gets `certificate_required`).
+- **Voided by**: a peer authentication list that contains `anonymous` (the gate then refuses to start the node); a leaked cluster key or CA key; a CA that also signs certificates for parties outside the cluster.
+
+### P-NO-FIXED-COOKIE — no release ships a fixed Erlang cookie
+
+- **Property.** No Bondy release sets the Erlang distribution cookie to a fixed or guessable value. A node reads its cookie from `$HOME/.erlang.cookie`. A node that does not set `BONDY_ERL_DISTRIBUTED_COOKIE` writes 32 random bytes to that file when the file has no content; a node that sets it writes that value.
+- **Conditions.** Covers the `docker`, `prod` and `prod_named` releases started through the release script. The cookie is as strong as the value the operator sets, when the operator sets one. The home directory must be writable at the first start, or already hold a cookie file.
+- **Symptom if violated.** `integrity-bypass` — a host that reaches the distribution port connects with a cookie it could know in advance, and runs code on the node.
+- **Tier.** security-critical.
+- **Provenance.** *(documented, `priv/hooks/pre_start_cookie`; `CHANGELOG.md` 1.2.2 "Action required")*
+- **Voided by**: an operator who sets a short or guessable `BONDY_ERL_DISTRIBUTED_COOKIE`; anyone who can read the cookie file.
 
 ### P-IDENTITY-AUTHORITATIVE — caller and publisher identity are router-assigned
 
@@ -828,8 +849,10 @@ _Exported from the phase-3.6 backtest; de-identified._
 | Pre-auth frame selecting a serializer whose decoder creates atoms, crashing the node | `bondy_wamp_encoding:decode_message/3` | a socket, no credentials | crash | `VALID` | P-WIRE-ATOM-SAFETY |
 | Endpoint declaring an HTTP auth scheme is served without credentials | `bondy_http_gateway_rest_handler:is_authorized/3` | an HTTP request | integrity-bypass | `VALID` | P-GATEWAY-FAIL-CLOSED |
 | `binary_to_term/1` without `[safe]` flagged by a scanner in the oplog CRDT decoders | `bondy_oplog_crdt_*:decode_state/1` | n/a — bytes are node-authored | crash | `KNOWN-NON-FINDING` **(closed)** | KNF-OWN-BYTES |
-| Replicated credentials readable on the wire between nodes | Partisan peer plane | on-path position on the peer network | info-leak | `OUT-OF-MODEL: adversary-not-in-scope` **(closed)** | §1.10 peer-plane row + D-PEER-PLANE |
+| Replicated credentials readable on the wire between nodes, on a peer plane without TLS | Partisan peer plane | on-path position on the peer network | info-leak | `OUT-OF-MODEL: adversary-not-in-scope` **(closed)** | §1.10 on-path row (without TLS) + D-PEER-PLANE |
 | Session id generated with a non-cryptographic PRNG | `bondy_session` id generation | observation of issued ids | info-leak | `KNOWN-NON-FINDING` **(closed)** | KNF-SESSION-ID |
+| A host with no credentials connects to the peer port of a node bound to a routable address and runs code on it | Partisan peer listener | network reach to the peer port | integrity-bypass | `VALID` | P-PEER-PLANE-GATE |
+| A host connects to the Erlang distribution port with the cookie `bondy` | Erlang distribution port | network reach to the port | integrity-bypass | `VALID` | P-NO-FIXED-COOKIE |
 
 The third and fourth rows show the precedence doing real work: an exact §1.15
 match fires ahead of everything (rule 1), while the peer-plane report has no
@@ -841,7 +864,8 @@ match fires ahead of everything (rule 1), while the peer-plane report has no
 
 | ID | The project does not provide | Conditions / boundary | Tier | False friend? | Provenance |
 | --- | --- | --- | --- | --- | --- |
-| **D-PEER-PLANE** | Confidentiality, integrity, or peer authentication on the cluster peer plane. | Applies to Partisan node-to-node traffic **only** — not to client listeners and not to the cryptosign-authenticated bridge relay. Replicated credentials and realm signing keys transit in the clear by default. Rests on a **stated** limit, not on silence. Ruled a supported production posture **conditioned on network isolation**; a deployment that exposes the peer port is outside the condition and this disclaimer does not cover it. | security-critical | — | *(maintainer, 2026-08)* |
+| **D-PEER-PLANE** | Confidentiality or integrity of peer-plane traffic **without TLS**. | Applies to Partisan node-to-node traffic **only** — not to client listeners and not to the cryptosign-authenticated bridge relay. Peer authentication proves who connected; it does not encrypt or sign the frames that follow. Without TLS, replicated credentials and realm signing keys transit in the clear, and someone on the network path can add frames to an authenticated connection. Supported **only on a private, operator-controlled network**. Since 1.2.2 this disclaimer no longer covers peer authentication itself: that is claimed (P-PEER-PLANE-GATE). | security-critical | **yes** — "authenticated" reads like "protected" | *(maintainer, 2026-11)* |
+| **D-DIST-PORT** | Any protection of the Erlang distribution port beyond the cookie. | The port (`ERL_DIST_PORT`, 27780 in the images) listens on every interface. Bondy uses it only for the release script commands that attach to a running node (`remote_console`, `ping`, `stop`); nodes do not use it to talk to each other. The cookie is its only credential and its traffic is not encrypted. Whoever holds the cookie can run code on the node and is treated like an operator. Keeping the port unpublished and unrouted is an operator duty (§1.13). | security-critical | — | *(maintainer, 2026-11)* |
 | **D-AT-REST-PLAINTEXT** | Encryption of secret material at rest **by default**. | Covers exactly one claim: that the shipped default stores realm signing and encryption keys as plaintext JWKs. It does **not** cover a report that key material is plaintext *despite* `security.master_key` being configured, nor a report that no protection mechanism exists — both route `VALID` via P-KEYRING-FAIL-CLOSED. Public keys are never encrypted. Does not cover the WAL body, a separate not-yet-wired path. Rests on a **stated** limit. | security-critical | — | *(documented, `apps/bondy_router/src/bondy_keyring.erl` moduledoc)* |
 | **D-RATE-LIMIT-FAILOPEN** | A guaranteed request ceiling. Rate limiting **fails open** at every scope — if the limiter cannot answer, the request is admitted. | Covers the node, listener, and realm scopes of `bondy_rate_limit`. Does not cover the frame-size caps, which are hard limits. | security-critical | **yes** — a configured rate limit looks like an availability guarantee; it is a best-effort capacity control. | *(documented, `bondy_rate_limit` moduledoc: the limiter fails open)* |
 | **D-RATE-LIMIT-NOT-AUTHZ** | Authorization via rate limiting. A refusal is a transient signal, never a permission verdict. | Covers all rate-limit classes. | correctness-only | **yes** — a 429 is not a "denied" decision. | *(documented, same design doc, R2)* |
@@ -857,14 +881,14 @@ match fires ahead of everything (rule 1), while the peer-plane report has no
 | **D-CLOCK-SKEW** | Any bound on skew *between* replicas, or rejection of a peer timestamp far in the future. | The HLC absorbs a peer stamp that is ahead of ours and never regresses afterwards, so one badly-set or hostile clock advances every replica permanently. The consequence worth stating plainly: a far-future stamp wins last-writer-wins **indefinitely**, so on a security cell it is a grant or credential that a later honest write cannot overwrite. Reaching that requires peer-plane access, which §1.10 already excludes — this sharpens D-BYZANTINE-TOLERANCE rather than opening a new hole. Per-replica monotonicity is claimed separately as P-HLC-MONOTONIC. Rests on a **stated** limit. | security-critical | — | *(maintainer, 2026-08)* |
 | **D-TOKEN-NBF** | Any not-before (`nbf`) validation. Bondy neither issues nor checks the claim. | Covers issued JWTs and tickets. A token is usable from the moment it is signed; there is no post-dating and no clock-skew window on the not-before side. Rests on a **stated** limit. | correctness-only | — | *(maintainer, 2026-08)* |
 | **D-DELIVERY-DURABILITY** | Durable sessions, event history, or guaranteed delivery across a disconnect. An event reaches the subscribers attached when it is published. | Covers pub/sub delivery. Event **Retention** (a retained last value per topic) exists and is a different feature; Event History and Testament are not implemented. | correctness-only | **yes** — "Event Retention" reads as durability, and a subscriber that was offline does not receive what it missed. | *(documented, `README.md` Advanced Pub/Sub feature list — Event Retention checked, Event History unchecked; "Testament" unchecked)* |
-| **D-BYZANTINE-TOLERANCE** | Any Byzantine fault tolerance or honest-fraction threshold. Replication is CRDT-based with no quorum or voting. | Covers F7. A single rogue peer with peer-plane access can inject security state — there is no honest-fraction threshold to fall back on, which is precisely why the isolation precondition is load-bearing rather than defence-in-depth. | security-critical | — | *(maintainer, 2026-08)* |
+| **D-BYZANTINE-TOLERANCE** | Any Byzantine fault tolerance or honest-fraction threshold. Replication is CRDT-based with no quorum or voting. | Covers F7. A single peer that the listener admits can inject security state and run code on the node — there is no honest-fraction threshold to fall back on, which is why admission (P-PEER-PLANE-GATE) and the secrecy of the cluster key or CA key carry the whole defence. | security-critical | — | *(maintainer, 2026-08)* |
 
 **Well-known attack classes left to the caller.**
 
 - **Injection into downstream sinks** (SQL, shell, HTML, log forging) — Bondy routes payloads verbatim; the consumer escapes for its own sink. See D-PAYLOAD-INSPECTION and §1.8.
 - **Amplification via pub/sub fan-out** — a single publish can be delivered to every subscriber of a topic. Bondy bounds this only by the rate-limit classes, which fail open. See D-RATE-LIMIT-FAILOPEN.
 - **Decompression/parse bombs in application payloads** — not inspected. See D-PAYLOAD-INSPECTION.
-- **Replay of captured peer-plane traffic** — no peer authentication by default. See D-PEER-PLANE.
+- **Replay or alteration of peer-plane traffic on a plane without TLS** — peer authentication does not sign the frames that follow it. See D-PEER-PLANE.
 
 ---
 
@@ -874,7 +898,8 @@ What the **operator** must do for the assumptions in §1.5–§1.10 to hold.
 
 **Non-negotiable for any production deployment.**
 
-1. **Isolate the peer plane, or authenticate it.** Bind the Partisan peer port to a private interface. If the network is not trustworthy, set `cluster.tls.enabled = on` **and** `cluster.tls.{server,client}.verify = verify_peer` with a private cluster CA. Enabling TLS without `verify_peer` gives encryption without authentication and does not discharge this obligation. The project ships a step-by-step guide and a CA bootstrap helper: `deployment/CLUSTER_MTLS.md` and `deployment/cluster-ca-bootstrap.sh`. *(D-PEER-PLANE)*
+1. **Authenticate the peer plane, and keep it private when it runs without TLS.** A node with `cluster.enabled = on` does not start without peer authentication or mutual TLS, whatever address its peer listener binds (P-PEER-PLANE-GATE). A node that runs alone sets `cluster.enabled = off`. Set `cluster.peer_auth.methods` and the same key on every node, or `cluster.tls.enabled = on` with `cluster.tls.{server,client}.verify = verify_peer` and a private cluster CA. Keep the key, or the CA key, secret: whoever holds it can join the cluster and run code on its nodes. Peer authentication alone does not encrypt or sign traffic, so without TLS the peer network must be private. The project ships a step-by-step guide and a CA bootstrap helper: `deployment/CLUSTER_MTLS.md` and `deployment/cluster-ca-bootstrap.sh`. *(P-PEER-PLANE-GATE, D-PEER-PLANE)*
+1a. **Do not publish or route the Erlang distribution port**, and if you set `BONDY_ERL_DISTRIBUTED_COOKIE` use a long random value. *(D-DIST-PORT, P-NO-FIXED-COOKIE)*
 2. **Run NTP, or equivalent, on every node.** Nothing in Bondy bounds skew between replicas: a node with a far-future clock advances every other replica's HLC permanently and wins last-writer-wins on replicated security state until a later timestamp arrives. *(D-CLOCK-SKEW)*
 3. **Set `security.admin_user.password` before first boot**, and set the **same** value on every node of a cluster. Otherwise each node generates its own random admin password and logs it once.
 4. **Keep `security.allow_anonymous_user` at `local`** unless you intend anonymous access from the network. Setting `on` exposes anonymous sessions wherever the realm's sources permit.
@@ -912,9 +937,13 @@ quick-start realm as disposable. The flag is ruled **dev-only** *(maintainer, 20
 **M2 — Exposing the peer plane to reach a cluster across networks.**
 *What it looks like:* binding the Partisan peer port to `0.0.0.0`, or routing it
 over a shared or public network, to join nodes in different locations.
-*Why unsafe:* the peer plane is unauthenticated and plaintext by default. It
-carries replicated credentials and realm signing keys, and a rogue peer can
-inject security state — there is no quorum to outvote it (D-BYZANTINE-TOLERANCE).
+*Why unsafe:* every node that holds the cluster key or a certificate of the
+cluster CA can run code on every other node, and a peer can inject security
+state — there is no quorum to outvote it (D-BYZANTINE-TOLERANCE). Without TLS
+the plane also carries replicated credentials and realm signing keys in the
+clear (D-PEER-PLANE). Since 1.2.2 a node bound this way does not start without
+peer authentication or mutual TLS, but authentication does not make nodes in
+different trust domains safe for each other.
 *Instead:* use a **bridge relay** for cross-cluster links. It is
 cryptosign-authenticated and per-realm, which is exactly the intended shape for
 joining separate trust domains. Reserve the peer plane for nodes on one private
@@ -1004,7 +1033,8 @@ that should decide them.
 - Rate limiting changing from fail-open to fail-closed, or the realm `total` becoming a cluster-wide quota — both would retire disclaimers in §1.12.
 - A new client transport, serializer, or listener type.
 - A new egress connector, or a change to what the API-gateway `forward` action may target.
-- Peer authentication becoming the default, which would retire D-PEER-PLANE and rewrite §1.10.
+- Peer-plane frames becoming signed or encrypted without TLS, which would narrow D-PEER-PLANE and rewrite §1.10 again. (Peer authentication became mandatory for a reachable listener in 1.2.2, and for every clustered node, loopback included, in 1.3.0; both revisions are recorded in the header.)
+- The Erlang distribution port being bound to loopback by default, or disabled, which would retire D-DIST-PORT.
 - A new deployment context being advertised — multi-tenant hosting across trust domains, or an untrusted peer plane — which today is out of scope per §1.3.
 - Promotion of any candidate property in §1.11 to a ratified guarantee, or any §1.18 answer that overturns an assumption.
 - **A report that cannot be routed cleanly to a §1.17 disposition.** Revise the model; do not make an ad-hoc call.
@@ -1088,6 +1118,14 @@ disposition; it is **not** a `MODEL-GAP`.
 
 Not applicable — every question has been answered and no **inferred** or **assumption** claim remains.
 
+The 1.2.2 revision opened four more questions (Q32–Q35). The maintainer ruled
+on all four on 2026-11-23:
+
+- **Q32** — **the loopback-only node that starts without peer authentication.** ~~Supported for single-host and development use. A local user of that host is treated like an operator.~~ **Superseded 2026-12-11** (maintainer): every node with `cluster.enabled = on` refuses to start without peer authentication, loopback included, with no override; a node that runs alone sets `cluster.enabled = off`. (§1.6, §1.10, P-PEER-PLANE-GATE)
+- **Q33** — **the on-path attacker on a peer plane without TLS.** Excluded. A plane without TLS is supported only on a private, operator-controlled network. (§1.10, D-PEER-PLANE)
+- **Q34** — **the Erlang distribution port.** An operator-only surface. Bondy claims that no release ships a fixed cookie; keeping the port unpublished is the operator's duty; whoever holds the cookie is treated like an operator. (P-NO-FIXED-COOKIE, D-DIST-PORT)
+- **Q35** — **a flaw in Partisan's peer authentication.** `VALID` for Bondy, fixed by shipping a Partisan update. (§1.9)
+
 Thirty-one questions were opened by the drafting pass. Seventeen were settled by
 maintainer ruling on 2026-08-29/30 and fourteen by reading the code; four of the
 code answers **contradicted the draft** and corrected it (child processes, signal
@@ -1129,8 +1167,9 @@ are deliberately absent: a threat model is not a defect list.
 | --- | --- |
 | `bert` must never be exposed to untrusted input; the codec survives for internal use | §1.11 P-WIRE-ATOM-SAFETY, and its "voided by" |
 | `[safe]` belongs on the peer-shipped path, not on a node's own persisted bytes | §1.11 P-OWN-BYTES-RULE; §1.15 KNF-OWN-BYTES |
-| The peer plane is insecure by default and that is acceptable only on an isolated network | §1.6, §1.10 peer-plane row, §1.12 D-PEER-PLANE, §1.13 obligation 1 |
-| Auto-clustering must refuse to boot on an insecure peer plane unless acknowledged | §1.11 P-CLUSTER-INSECURE-REFUSAL |
+| A clustered node's peer plane must authenticate its peers; without TLS it is acceptable only on an isolated network | §1.6, §1.10 peer-plane rows, §1.11 P-PEER-PLANE-GATE, §1.12 D-PEER-PLANE, §1.13 obligation 1 |
+| A node whose peer listener admits unauthenticated peers must refuse to boot, with no override | §1.11 P-PEER-PLANE-GATE |
+| No release ships a fixed Erlang cookie; the distribution port is the operator's to keep private | §1.11 P-NO-FIXED-COOKIE, §1.12 D-DIST-PORT, §1.13 obligation 1a |
 | Anonymous access is loopback-only by default; the master realm never accepts anonymous | §1.6 |
 | No shipped default admin password; generate and log once | §1.6, §1.13 obligation 2 |
 | PBKDF2 work factor follows OWASP | §1.11 P-PASSWORD-KDF |

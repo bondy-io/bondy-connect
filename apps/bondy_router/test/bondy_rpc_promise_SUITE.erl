@@ -34,6 +34,8 @@ all() ->
         refresh_slides_expiry,
         refresh_capped_by_deadline,
         refresh_never_hides_the_promise,
+        an_interrupt_is_claimed_once,
+        a_claim_keeps_what_changed_since_the_read,
         a_promise_is_taken_once,
         call_promise_callee,
         prop_progressive_settlement
@@ -41,11 +43,20 @@ all() ->
 
 init_per_suite(Config) ->
     bondy_ct:start_bondy(),
-    %% We disable eviction so that we can test it manually
+    %% We disable eviction so that we can test it manually. The suites that
+    %% run after this one in the same node need it: a call times out only
+    %% when its promise is evicted, so the setting is restored at the end.
+    Eviction = bondy_config:get(rpc_promise_eviction, true),
     bondy_config:set(rpc_promise_eviction, false),
-    Config.
+    [{rpc_promise_eviction, Eviction} | Config].
 
 end_per_suite(Config) ->
+    bondy_config:set(
+        rpc_promise_eviction, ?config(rpc_promise_eviction, Config)
+    ),
+    %% The manager schedules the next eviction only while the setting is on,
+    %% so turning it back on does not restart it. One `evict` does.
+    bondy_rpc_promise_manager ! evict,
     {save_config, Config}.
 
 add_new(_) ->
@@ -553,6 +564,70 @@ refresh_never_hides_the_promise(_) ->
     ?assertEqual(0, Misses),
     {ok, _} = bondy_rpc_promise:take(Pattern),
     ok.
+
+%% 50 processes that all read the promise first claim its INTERRUPT at the
+%% same time: exactly one gets `true`, and the promise in the table is marked.
+%% A claim after the promise is taken gets `false`.
+an_interrupt_is_claimed_once(_) ->
+    {Pattern, Promise} = added_promise(703),
+    Me = self(),
+    Pids = [
+        spawn_link(fun() ->
+            receive
+                go -> Me ! {claimed, bondy_rpc_promise:claim_interrupt(Promise)}
+            end
+        end)
+     || _ <- lists:seq(1, 50)
+    ],
+    _ = [Pid ! go || Pid <- Pids],
+    Claims = [
+        receive
+            {claimed, Claimed} -> Claimed
+        after 5000 -> ct:fail(no_claim)
+        end
+     || _ <- Pids
+    ],
+    ?assertEqual(1, length([C || C <- Claims, C])),
+    {ok, Taken} = bondy_rpc_promise:take(Pattern),
+    ?assert(bondy_rpc_promise:is_interrupted(Taken)),
+    ?assertNot(bondy_rpc_promise:claim_interrupt(Promise)).
+
+%% The claim is made with a copy read before a `refresh/1` and an
+%% `end_input/1`. The promise in the table keeps both changes, and is marked.
+a_claim_keeps_what_changed_since_the_read(_) ->
+    {Pattern, Stale} = added_promise(704),
+    timer:sleep(5),
+    ok = bondy_rpc_promise:refresh(Stale),
+    {ok, Refreshed} = bondy_rpc_promise:find(Pattern),
+    ok = bondy_rpc_promise:end_input(Refreshed),
+    ?assert(bondy_rpc_promise:claim_interrupt(Stale)),
+    {ok, Taken} = bondy_rpc_promise:take(Pattern),
+    ?assert(bondy_rpc_promise:is_interrupted(Taken)),
+    ?assertEqual(
+        bondy_rpc_promise:expiry(Refreshed), bondy_rpc_promise:expiry(Taken)
+    ),
+    ?assertNotEqual(
+        bondy_rpc_promise:expiry(Stale), bondy_rpc_promise:expiry(Taken)
+    ),
+    ?assertMatch(#{input_ended := true}, bondy_rpc_promise:info(Taken)).
+
+%% An invocation promise with id `Id`, added. Returns its key pattern and the
+%% promise as added.
+added_promise(Id) ->
+    Caller = bondy_ref:new(client, self(), bondy_session_id:new()),
+    Callee = bondy_ref:new(client, self(), bondy_session_id:new()),
+    Promise = bondy_rpc_promise:new_invocation(
+        ?REALM, Caller, Id, Callee, Id, #{
+            procedure_uri => <<"com.example.interrupt.claim">>,
+            timeout => 60000
+        }
+    ),
+    ok = bondy_rpc_promise:add(Promise),
+    Pattern = bondy_rpc_promise:invocation_key_pattern(
+        ?REALM, Caller, Id, Callee, Id
+    ),
+    {ok, Added} = bondy_rpc_promise:find(Pattern),
+    {Pattern, Added}.
 
 %% Reads the promise before each refresh, as the dealer does per chunk.
 refresh_loop(_, 0) ->

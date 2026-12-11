@@ -106,10 +106,9 @@ handle_call(?BONDY_MCP_OVERLAY_GET, #call{} = M, Ctxt) ->
     end;
 handle_call(?BONDY_MCP_OVERLAY_LIST, #call{} = M, Ctxt) ->
     [] = bondy_wamp_api_utils:admin_call_args(M, Ctxt, 0),
-
-    Result = bondy_mcp_gateway:list(),
-    R = bondy_wamp_message:result(M#call.request_id, #{}, [Result]),
-    {reply, R};
+    bondy_wamp_api_utils:keyset_reply(M, ?BONDY_MCP_OVERLAY_LIST, fun() ->
+        {[{maps:get(~"id", D), D} || D <- bondy_mcp_gateway:list()], #{}}
+    end);
 handle_call(?BONDY_MCP_OVERLAY_DELETE, #call{} = M, Ctxt) ->
     [Id] = bondy_wamp_api_utils:admin_call_args(M, Ctxt, 1),
 

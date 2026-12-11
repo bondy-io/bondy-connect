@@ -574,11 +574,31 @@ invalid_declarations_refuse_start(_) ->
         ]),
         ?assertMatch({error, _}, bondy_mcp_sup:start_upstreams()),
 
-        %% A reserved prefix: refused.
-        ok = application:set_env(bondy_mcp, upstreams, [
-            U1#{prefix => <<"bondy.up">>}
-        ]),
-        ?assertMatch({error, _}, bondy_mcp_sup:start_upstreams())
+        %% A prefix in a reserved namespace: refused. A tool is registered
+        %% as `<prefix>.<tool>`, so a prefix that is the whole name of a
+        %% namespace is refused too. Covers the four namespaces the dealer
+        %% reserves (`bondy_dealer:reserved_namespace/1`).
+        lists:foreach(
+            fun(Prefix) ->
+                ok = application:set_env(bondy_mcp, upstreams, [
+                    U1#{prefix => Prefix}
+                ]),
+                ?assertMatch(
+                    {Prefix, {error, _}},
+                    {Prefix, bondy_mcp_sup:start_upstreams()}
+                )
+            end,
+            [
+                <<"wamp">>,
+                <<"wamp.up">>,
+                <<"bondy">>,
+                <<"bondy.up">>,
+                <<"com.bondy">>,
+                <<"com.bondy.up">>,
+                <<"com.leapsight.bondy">>,
+                <<"com.leapsight.bondy.up">>
+            ]
+        )
     after
         ok = application:set_env(bondy_mcp, upstreams, Good),
         {ok, _} = bondy_mcp_sup:start_upstreams(),

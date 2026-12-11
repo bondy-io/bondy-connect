@@ -485,8 +485,9 @@ take(#bondy_registry_store{} = Store, Type, EntryKey) when ?IS_TYPE(Type) ->
     end.
 
 -doc """
-Returns the entry of `Type` stored under `EntryKey` in this store's
-node-local entry table.
+Returns the entry of `Type` whose realm and entry id are those of `EntryKey`,
+from this store's node-local entry table. It does not compare the key's
+session; `find/3` with the key as pattern does.
 
 Fails with `badarg` when `EntryKey` is not a `bondy_registry_entry:key()`.
 """.

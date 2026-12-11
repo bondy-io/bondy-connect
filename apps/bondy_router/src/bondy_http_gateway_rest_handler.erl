@@ -501,7 +501,10 @@ authenticate_bearer(Req0, St0) ->
             end,
         UserId = maps:get(<<"sub">>, Claims, undefined),
 
-        case bondy_auth:init(SessionId, RealmUri, UserId, all, SourceIP) of
+        Opts = #{listener => maps:get(ref, Req0)},
+        case
+            bondy_auth:init(SessionId, RealmUri, UserId, all, SourceIP, Opts)
+        of
             {ok, Ctxt} ->
                 authenticate(Token, Ctxt, Req0, St0);
             {error, Reason} ->
@@ -545,7 +548,7 @@ authenticate_ticket_cookie(Method, Req0, St0) ->
                     Authid,
                     Authroles,
                     SourceIP,
-                    #{claims => Claims}
+                    #{claims => Claims, listener => maps:get(ref, Req0)}
                 )
             of
                 {ok, InitCtxt} -> InitCtxt;

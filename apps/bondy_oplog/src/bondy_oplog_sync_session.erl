@@ -202,20 +202,25 @@ run(Instance, Peer, Opts, Iterations) when is_binary(Instance) ->
     Result.
 
 -doc """
-Spawns the session in a separate process and returns immediately.
-Completion is reported via `peer_state` and via telemetry. The spawned
-process exits normally on success and with an error reason on failure.
+Spawns the session in a separate process, monitored by the caller, and
+returns immediately. Completion is reported via `peer_state` and via
+telemetry. The spawned process exits normally on success and with
+`{sync_failed, Reason}` on failure.
+
+The monitor exists from the moment the process does, so the caller's
+`'DOWN'` carries the session's own exit reason even when the session ends
+before this function returns.
 """.
--spec start(instance_id(), peer_id(), opts()) -> {ok, pid()}.
+-spec start(instance_id(), peer_id(), opts()) -> {ok, pid(), reference()}.
 
 start(Instance, Peer, Opts) ->
     start(Instance, Peer, Opts, default_max_iterations(Opts)).
 
 -spec start(instance_id(), peer_id(), opts(), non_neg_integer() | undefined) ->
-    {ok, pid()}.
+    {ok, pid(), reference()}.
 
 start(Instance, Peer, Opts, Iterations) ->
-    Pid = spawn(fun() ->
+    {Pid, MonRef} = spawn_monitor(fun() ->
         case run(Instance, Peer, Opts, Iterations) of
             {ok, _} ->
                 ok;
@@ -224,7 +229,7 @@ start(Instance, Peer, Opts, Iterations) ->
                 exit({sync_failed, Reason})
         end
     end),
-    {ok, Pid}.
+    {ok, Pid, MonRef}.
 
 %% @private
 %% A session against a peer this node cannot reach is an expected outcome in a
@@ -279,7 +284,9 @@ runs to catch up on any events newer than the peer's session-start
 watermark.
 
 If the peer reports `no_snapshot` (no process serves its projection, or its
-projection shard is not registered) the call falls through to plain `run/3`.
+projection shard is not registered) the call runs plain `run/3` and returns
+`{error, no_snapshot}` when that pull succeeds, or the pull's error. Either
+way nothing was installed.
 
 `WasLive` is captured at session start so `finalize_catalogue_bootstrap`
 can decide whether to mark live (fresh) or skip the lifecycle update
@@ -303,11 +310,13 @@ bootstrap_catalogue(Instance, Peer, Opts) when is_binary(Instance) ->
         Instance, Peer, Opts, Transport, TransportOpts, WasLive
     ),
     Duration = erlang:monotonic_time() - Start,
-    %% `busy` is the peer's serve limit, not a failure of this session.
+    %% `busy` is the peer's serve limit and `no_snapshot` its having no
+    %% projection to serve; neither is a failure of this session.
     Outcome =
         case Result of
             {ok, _} -> ok;
             {error, busy} -> busy;
+            {error, no_snapshot} -> no_snapshot;
             {error, _} -> error
         end,
     telemetry:execute(
@@ -332,11 +341,15 @@ do_bootstrap_snapshot(Instance, Peer, Opts, Transport, TransportOpts, WasLive) -
         )
     of
         {ok, no_snapshot} ->
-            %% Peer has nothing to ship. Run the regular pull and let the
-            %% lifecycle stay where it was — the caller seeded the replica
-            %% as `live` (genesis) or expects a future bootstrap against a
-            %% non-empty peer.
-            run(Instance, Peer, Opts);
+            %% Peer has nothing to ship. Run the regular pull, which still
+            %% ships its events, and leave the lifecycle where it was. The
+            %% result is an error either way: nothing was installed, and the
+            %% scheduler keeps a re-bootstrap request until an install
+            %% (`BootstrapDispatch.qnt`, `requestKept`).
+            case run(Instance, Peer, Opts) of
+                {ok, _} -> {error, no_snapshot};
+                {error, _} = E -> E
+            end;
         {ok, {init, {Watermark, Cursor, Buckets}}} ->
             %% Captured at init, before streaming: a lower bound for what the
             %% live scan ships, and best-effort (`#{}` on error) so the
@@ -374,7 +387,7 @@ do_bootstrap_snapshot(Instance, Peer, Opts, Transport, TransportOpts, WasLive) -
 %% @private
 %% A stream that fails drops what it staged; the mark stays until a later
 %% session settles, which the scheduler dispatches
-%% (`bondy_oplog_instance:owes_install/1`).
+%% (`bondy_oplog_registry:owes_install/1`).
 install_snapshot(
     Instance,
     Peer,
@@ -487,23 +500,27 @@ finish_install(
 %% Run anti-entropy (MST page union + diff-replay) for the events past the
 %% peer's session-start watermark. The rederive already ran, so a failed round
 %% loses nothing: what it would have pulled arrives on a later round
-%% (`bondy_oplog_bootstrap_rederive_test`, the trailing-round-failure case).
+%% (`bondy_oplog_bootstrap_rederive_test`, the trailing-round-failure cases).
+%% The install is complete either way, so a failed round still ends the
+%% bootstrap with success. Failing it would make the scheduler fetch the
+%% whole catalogue again (`bondy_oplog_compaction_cluster_SUITE:
+%% rebootstrap_install_with_failed_tail_answers_the_request`). A peer that
+%% answers `root_unservable` is the one a re-bootstrap was escalated
+%% against, and cannot serve this round by definition.
 finish_bootstrap(ok, Instance, Peer, Opts) ->
     case run(Instance, Peer, Opts) of
         {ok, _} = Ok ->
             Ok;
-        {error, {root_unservable, _}} ->
-            %% The catalogue install + rederive already supplied the data
-            %% and the frontier; this trailing AE round only covers events
-            %% past the new watermark, which an UNSERVABLE peer cannot
-            %% serve by definition — it is exactly the peer this bootstrap
-            %% was escalated against. Failing the whole bootstrap here
-            %% would discard a successful recovery (and re-strike
-            %% forever); complete it and leave the residual tail to the
-            %% peer's rebuild.
-            {ok, bootstrapped_unservable_tail};
-        {error, _} = E ->
-            E
+        {error, Reason} ->
+            ?LOG_INFO(#{
+                description =>
+                    "Catalogue installed; the sync round after it failed. "
+                    "Later live rounds pull the events past the install.",
+                instance => Instance,
+                peer => Peer,
+                reason => Reason
+            }),
+            {ok, {bootstrapped_tail_failed, Reason}}
     end;
 finish_bootstrap({error, _} = Error, _Instance, _Peer, _Opts) ->
     Error.
@@ -686,16 +703,20 @@ absorb_chunks(Chunks, Pending0) ->
     ).
 
 -doc """
-Spawns a `bootstrap_catalogue/3` session in a separate process and
-returns immediately. Failures are logged and the process exits with
-`{bootstrap_catalogue_failed, Reason}`. Used by the sync scheduler for
-auto-bootstrap of catalogue-mode pre_bootstrap instances.
+Spawns a `bootstrap_catalogue/3` session in a separate process, monitored
+by the caller, and returns immediately. Failures are logged and the
+process exits with `{bootstrap_catalogue_failed, Reason}`. Used by the sync
+scheduler for auto-bootstrap of catalogue-mode pre_bootstrap instances and
+for re-bootstraps.
+
+As with `start/3`, the monitor exists from the moment the process does,
+so a session refused at once still reports its own exit reason.
 """.
 -spec start_bootstrap_catalogue(instance_id(), peer_id(), opts()) ->
-    {ok, pid()}.
+    {ok, pid(), reference()}.
 
 start_bootstrap_catalogue(Instance, Peer, Opts) ->
-    Pid = spawn(fun() ->
+    {Pid, MonRef} = spawn_monitor(fun() ->
         case bootstrap_catalogue(Instance, Peer, Opts) of
             {ok, _} ->
                 ok;
@@ -712,6 +733,19 @@ start_bootstrap_catalogue(Instance, Peer, Opts) ->
                     peer => Peer
                 }),
                 exit({bootstrap_catalogue_failed, busy});
+            {error, no_snapshot} ->
+                %% The peer has no projection to serve, which a peer that
+                %% is still starting shows. The pull ran; the backoff paces
+                %% the retries.
+                ?LOG_DEBUG(#{
+                    description =>
+                        "The peer has no snapshot to serve; pulled its "
+                        "events instead, and the bootstrap is retried after "
+                        "the backoff",
+                    instance => Instance,
+                    peer => Peer
+                }),
+                exit({bootstrap_catalogue_failed, no_snapshot});
             {error, Reason} ->
                 ?LOG_WARNING(#{
                     description => bootstrap_failure_description(Reason),
@@ -722,7 +756,7 @@ start_bootstrap_catalogue(Instance, Peer, Opts) ->
                 exit({bootstrap_catalogue_failed, Reason})
         end
     end),
-    {ok, Pid}.
+    {ok, Pid, MonRef}.
 
 %% @private
 bootstrap_failure_description({source_behind_truncation, _}) ->
@@ -1306,36 +1340,29 @@ frontier_deficit(Instance, PeerFrontier) ->
     ).
 
 %% @private
-%% Substrate read-side freshness wiring. After a successful AE round, bump every
-%% shard the consumer registered for this instance so long-quiet shards do not
-%% trip `{stale, _}` purely on inactivity. An empty target list is a no-op.
-%% This is the `synced` site; under the `quorum` isolation policy the bump is
-%% gated on a connected majority, so a minority partition does not
-%% self-certify fresh.
+%% After a successful AE round, stamps every shard the consumer registered for
+%% this instance, so a long-quiet shard does not read `{stale, _}` on
+%% inactivity alone. An empty target list is a no-op.
 bump_ae_on_sync(Instance, Peer) ->
-    case should_certify_freshness(synced) of
-        true -> do_bump_ae_targets(Instance, #{peer => Peer, site => synced});
-        false -> ok
-    end.
+    do_bump_ae_targets(Instance, #{peer => Peer, site => synced}).
 
 -doc """
-Freshen this instance's AE targets for a node whose peer list is empty
-this round (no peer reachable). Certification follows
-`should_certify_freshness/1`: with clustering disabled
-(`bondy_cluster:enabled/0`) it always certifies, since there is no peer to
-lag. Otherwise the
-`db.oplog.aae.fence.on_isolation` policy decides — `proceed` always bumps
-(treat isolation as vacuously fresh), `refuse` never bumps (fail closed —
-the fence will refuse), `quorum` bumps only while connected to a majority.
+Stamps this instance's AE targets on a tick with an empty peer list, on a
+node with clustering disabled (`bondy_cluster:enabled/0`) only: such a node
+has no peer for its view to lag behind. A clustered node is not stamped here,
+so its stamps record completed rounds with a peer and nothing else. What a
+consumer does with a clustered node that reaches no peer is the consumer's
+policy (`bondy_auth:security_fence/0`).
+
 Called by the sync scheduler at its no-peer seam.
 """.
 -spec maybe_bump_ae_isolated(instance_id()) -> ok.
 
 maybe_bump_ae_isolated(Instance) when is_binary(Instance) ->
-    case should_certify_freshness(isolated) of
-        true ->
-            do_bump_ae_targets(Instance, #{peer => undefined, site => isolated});
+    case bondy_cluster:enabled() of
         false ->
+            do_bump_ae_targets(Instance, #{peer => undefined, site => isolated});
+        true ->
             ok
     end.
 
@@ -1354,43 +1381,6 @@ do_bump_ae_targets(Instance, Meta) ->
             ok;
         _ ->
             ok
-    end.
-
-%% @private
-%% The configured no-peer fence policy (`db.oplog.aae.fence.on_isolation`).
-isolation_policy() ->
-    bondy_oplog_config:aae_fence_on_isolation().
-
-%% @private
-%% Whether a freshness certification is permitted now under the isolation
-%% policy, for a bump arising from `Site` (`synced` = a successful round that
-%% reached a peer; `isolated` = a tick with no peers in membership). With
-%% clustering disabled the node certifies unconditionally: no peer exists for
-%% its local view to lag. With clustering enabled a membership of this node
-%% alone is not evidence of that, since a just-restarted member lists only
-%% itself (`bondy_oplog_instance:reclamation_members/0`), so the policy decides.
-should_certify_freshness(Site) ->
-    case bondy_cluster:enabled() of
-        false ->
-            true;
-        true ->
-            case isolation_policy() of
-                proceed -> true;
-                refuse -> Site =:= synced;
-                quorum -> connected_majority()
-            end
-    end.
-
-%% @private
-%% True iff this node is connected to a strict majority of its expected
-%% Partisan membership (self counts). A membership with no other member is
-%% unknown, not a majority.
-connected_majority() ->
-    case bondy_oplog_instance:reclamation_members() of
-        {ok, Others} ->
-            (length(partisan:nodes()) + 1) * 2 > length(Others) + 1;
-        {error, _} ->
-            false
     end.
 
 %% @private

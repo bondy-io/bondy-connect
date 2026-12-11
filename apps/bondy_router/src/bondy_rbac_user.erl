@@ -286,6 +286,8 @@ end#{
 -export([is_sso_user/1]).
 -export([list/1]).
 -export([list/2]).
+-export([page/3]).
+-export([page_fingerprint/1]).
 -export([list_members/3]).
 -export([lookup/2]).
 -export([lookup/3]).
@@ -545,6 +547,8 @@ singleton serializing this call.
 add(RealmUri, #{type := ?USER_TYPE, username := Username} = User, Opts) ->
     IfExists = maps:get(if_exists, Opts, fail),
     try
+        %% A user needs its realm (`bondy_rbac_SUITE:an_add_needs_its_realm`).
+        bondy_realm:exists(RealmUri) orelse throw({no_such_realm, RealmUri}),
         %% This should have been validated before but just to avoid any issues
         %% we do it again.
         %% We assume the username is normalised
@@ -927,22 +931,35 @@ list(RealmUri, Opts) ->
             Cursor = maps_utils:get_any(
                 [cursor, <<"cursor">>], Opts, undefined
             ),
-            PageOpts0 = #{limit => Limit},
-            PageOpts =
-                case Cursor of
-                    undefined -> PageOpts0;
-                    _ -> PageOpts0#{cursor => Cursor}
-                end,
             {ok, #{values := Users, next := Next}} =
-                bondy_relation:list(relation(Mode), RealmUri, PageOpts),
-            %% Join groups for the WHOLE page in ONE bounded forward-band scan.
-            %% The page's usernames are ascending, so their membership cells
-            %% occupy the contiguous band «FWD,first»..«FWD,last»; a
-            %% `with_groups/2` call per user would cost one cross-shard scatter
-            %% each.
-            GMap = page_member_groups(RealmUri, Users),
-            {[join_groups(GMap, U) || U <- Users], Next}
+                page(RealmUri, Mode, Limit, Cursor),
+            {Users, Next}
     end.
+
+-doc """
+Returns one keyset page of the users of `RealmUri`, with their group
+memberships, as `list/2` with `limit` returns them. `Cursor` is the `next` of
+a prior page, decoded with `page_fingerprint/1`. It is `undefined` for the
+first page.
+
+A page follows storage order within each shard, not username order. So the
+page reads each user once. For a cursor that it refuses, `page/3` returns the
+`{error, stale | malformed}` of `bondy_relation:list/3`.
+""".
+-spec page(
+    RealmUri :: uri(),
+    Limit :: pos_integer(),
+    Cursor :: bondy_relation:cursor() | undefined
+) -> {ok, bondy_pagination:result_set()} | {error, term()}.
+
+page(RealmUri, Limit, Cursor) ->
+    page(RealmUri, partition, Limit, Cursor).
+
+-doc "The fingerprint every cursor `page/3` mints for `RealmUri` carries.".
+-spec page_fingerprint(RealmUri :: uri()) -> binary().
+
+page_fingerprint(RealmUri) ->
+    bondy_relation:fingerprint(relation(partition), RealmUri).
 
 -doc """
 Lists the usernames of the members of group `Groupname` in realm
@@ -1176,7 +1193,7 @@ Removes groups `Groupnames` from users `Users` in realm with uri
     RealmUri :: uri(),
     Users :: all | t() | list(t()) | username() | list(username()),
     Groupname :: bondy_rbac_group:name()
-) -> ok.
+) -> ok | {error, Reason :: any()}.
 
 remove_group(RealmUri, Users, Groupname) ->
     remove_groups(RealmUri, Users, [Groupname]).
@@ -1189,7 +1206,7 @@ Removes groups `Groupnames` from users `Users` in realm with uri
     RealmUri :: uri(),
     Users :: all | t() | list(t()) | username() | list(username()),
     Groupnames :: [bondy_rbac_group:name()]
-) -> ok.
+) -> ok | {error, Reason :: any()}.
 
 remove_groups(RealmUri, Users, Groupnames) ->
     Fun = fun(Current, ToRemove) ->
@@ -1214,6 +1231,9 @@ group-deletion path (O(members-of-G) rather than O(all-users)). The index
 is flushed first (`bondy_db:await_index/2`) so the drain reflects every
 committed membership and the cleanup is complete; a member whose record was
 concurrently removed (a stale index entry) is skipped.
+
+Throws the refusal of a member's update, for the caller's `try`
+(`bondy_rbac_group:remove/3`).
 """.
 -spec remove_group_from_members(
     RealmUri :: uri(),
@@ -1227,7 +1247,10 @@ remove_group_from_members(RealmUri, Groupname) ->
             {ok, #{type := ?USER_TYPE} = User} ->
                 %% `Group` is normalised so it matches the casefolded names
                 %% stored in the membership relation.
-                ok = remove_group(RealmUri, User, Group);
+                case remove_group(RealmUri, User, Group) of
+                    ok -> ok;
+                    {error, Reason} -> throw(Reason)
+                end;
             {error, not_found} ->
                 %% A dangling membership for an already-deleted user: its own
                 %% deletion drops its membership cells, so nothing to do.
@@ -1328,6 +1351,20 @@ table() ->
 %% returns it in global username order — slower, but alphabetical.
 relation() ->
     relation(partition).
+
+%% @private
+page(RealmUri, Mode, Limit, Cursor) ->
+    Opts = #{limit => Limit, cursor => Cursor},
+    case bondy_relation:list(relation(Mode), RealmUri, Opts) of
+        {ok, #{values := Users} = Page} ->
+            %% `page_member_groups/2` joins the groups with one bounded scan
+            %% per shard that the page touches. A `with_groups/2` call per
+            %% user would cost one scatter across the shards for each user.
+            GMap = page_member_groups(RealmUri, Users),
+            {ok, Page#{values := [join_groups(GMap, U) || U <- Users]}};
+        {error, _} = Error ->
+            Error
+    end.
 
 %% @private
 relation(Mode) ->
@@ -1942,7 +1979,12 @@ update_groups(
         {error, Reason} -> throw(Reason)
     end;
 update_groups(RealmUri, Username, Groupnames, Fun) when is_binary(Username) ->
-    update_groups(RealmUri, fetch(RealmUri, Username), Groupnames, Fun).
+    case lookup(RealmUri, Username) of
+        {ok, User} ->
+            update_groups(RealmUri, User, Groupnames, Fun);
+        {error, not_found} ->
+            throw({no_such_user, Username})
+    end.
 
 -doc """
 Reads one cell of a legacy `security_users` backup, one written before the

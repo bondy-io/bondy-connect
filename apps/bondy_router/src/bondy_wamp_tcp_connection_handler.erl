@@ -49,6 +49,12 @@ A ranch handler for the wamp protocol over either tcp or tls transports.
     active_n = once :: once | -32768..32767,
     buffer = <<>> :: binary(),
     shutdown_reason :: term() | undefined,
+    %% The listener's `auth_timeout' runs from the moment the socket is ready
+    %% (after TLS and the PROXY header), so it covers a client that never
+    %% sends the RawSocket handshake. `auth_tref' is the timer
+    %% until the handshake; the protocol holds the deadline after it.
+    auth_deadline = infinity :: integer() | infinity,
+    auth_tref :: optional(reference()),
     protocol_state :: bondy_wamp_protocol:state() | undefined
 }).
 
@@ -132,9 +138,12 @@ init({Ref, Transport, Opts}) ->
         source_ip => inet:ntoa(SourceIP)
     }),
 
+    AuthDeadline = bondy_wamp_protocol:auth_deadline(Ref),
     State = #state{
         listener = Ref,
         opts = Opts,
+        auth_deadline = AuthDeadline,
+        auth_tref = bondy_wamp_protocol:auth_timer(AuthDeadline),
         %% From the listener's option block, resolved once at listener start.
         %% `bondy_listener_config:option_defaults/2` puts an `idle_timeout` in
         %% every raw-socket listener's spec, so the fallback here is for a
@@ -279,6 +288,22 @@ handle_info({timeout, Ref, ping_timeout}, #state{ping_tref = Ref} = State) ->
     maybe_send_ping(State);
 handle_info({timeout, Ref, idle_timeout}, #state{idle_tref = Ref} = State) ->
     {stop, timeout, State};
+handle_info(
+    {timeout, Ref, auth_timeout},
+    #state{auth_tref = Ref, protocol_state = undefined} = State
+) ->
+    %% No RawSocket handshake yet, so no serializer for an ABORT.
+    {stop, {shutdown, auth_timeout}, State};
+handle_info({timeout, Ref, auth_timeout}, State0) ->
+    PSt0 = State0#state.protocol_state,
+    case bondy_wamp_protocol:handle_auth_timeout(Ref, PSt0) of
+        {noreply, PSt} ->
+            {noreply, State0#state{protocol_state = PSt}};
+        {stop, Reason, L, PSt} ->
+            {stop, shutdown, State} =
+                router_abort(Reason, L, State0#state{protocol_state = PSt}),
+            {stop, shutdown, disable_ping(State)}
+    end;
 handle_info({timeout, Ref, Msg}, State) ->
     ?LOG_DEBUG(#{
         description => "Received unknown timeout",
@@ -431,7 +456,7 @@ peername(Transport, Socket) ->
 
 %% @private
 -spec handle_inbound(Data :: binary(), State :: state()) ->
-    {ok, state()} | {stop, raw_error(), state()}.
+    {ok, state()} | {stop, Reason :: term(), state()}.
 
 handle_inbound(
     <<0:5, _:3, Len:24, _Data/binary>>, #state{max_len = MaxLen} = St
@@ -471,12 +496,7 @@ handle_inbound(<<0:5, 0:3, Len:24, Msg:Len/binary, Rest/binary>>, State0) ->
             ok = send_messages(L, State),
             {stop, normal, State};
         {stop, Reason, L, PSt} ->
-            State = State0#state{
-                protocol_state = PSt,
-                shutdown_reason = Reason
-            },
-            ok = send_messages(L, State),
-            {stop, shutdown, State}
+            router_abort(Reason, L, State0#state{protocol_state = PSt})
     end;
 handle_inbound(<<0:5, 1:3, Len:24, Payload:Len/binary, Rest/binary>>, State) ->
     %% We received a PING, send a PONG
@@ -501,26 +521,29 @@ handle_inbound(<<0:5, 2:3, Len:24, Payload:Len/binary, Rest/binary>>, State) ->
             }),
             {stop, invalid_ping_response, State}
     end;
-handle_inbound(<<0:5, R:3, Len:24, Msg:Len/binary, Rest/binary>>, State) when
-    R > 2
+handle_inbound(<<Reserved:5, Type:3, _/bitstring>>, State) when
+    Reserved =/= 0; Type > 2
 ->
-    %% The three bits (R) encode the type of the transport message,
-    %% values 3 to 7 are reserved
+    %% RawSocket reserves the five high bits and the frame types 3 to 7. A
+    %% client that uses either speaks a protocol this router cannot read, so
+    %% the connection ends (the `a_rawsocket_frame_*' cases of
+    %% `bondy_wamp_protocol_SUITE').
     ok = send_frame(error_number(use_of_reserved_bits), State),
-    ?LOG_ERROR(#{
+    ?LOG_WARNING(#{
         description =>
-            "Client committed a WAMP protocol violation, message dropped",
+            "Client committed a WAMP protocol violation, closing connection",
         reason => use_of_reserved_bits,
-        value => R,
-        message => Msg
+        reserved_bits => Reserved,
+        frame_type => Type
     }),
-    %% Should we stop instead?
-    handle_inbound(Rest, State);
+    {stop, {shutdown, use_of_reserved_bits}, State};
 handle_inbound(<<>>, State) ->
     {ok, State};
 handle_inbound(Data, State0) ->
-    %% We have a partial message i.e. byte_size(Data) < Len
-    %% we store is as buffer
+    %% A header with zero reserved bits whose frame is not complete yet: fewer
+    %% than 4 bytes, or fewer than `Len` payload bytes. The first clause
+    %% bounds `Len` by `max_len`, so the buffer holds at most `max_len + 4`
+    %% bytes.
     State = State0#state{buffer = Data},
     {ok, State}.
 
@@ -565,6 +588,14 @@ handle_outbound(M, State0) ->
     end.
 
 %% @private
+%% Sends the router's ABORT and stops. `Reason` is the ABORT's reason URI, kept
+%% for `terminate/2`'s log line.
+router_abort(Reason, L, State0) ->
+    State = State0#state{shutdown_reason = Reason},
+    ok = send_messages(L, State),
+    {stop, shutdown, State}.
+
+%% @private
 handle_handshake(Len, Enc, State) ->
     try
         init_wamp(Len, Enc, State)
@@ -591,9 +622,11 @@ init_wamp(Len0, Enc, State0) ->
     Peer = State0#state.peername,
     %% The client's LENGTH is the largest message it will RECEIVE, so it caps
     %% outbound messages unclamped; `MaxLen' above caps inbound ones.
+    ok = cancel_timer(State0#state.auth_tref),
     Opts = #{
         source_ip => State0#state.source_ip,
         listener => State0#state.listener,
+        auth_deadline => State0#state.auth_deadline,
         max_message_size => validate_max_len(Len0)
     },
 
@@ -603,7 +636,10 @@ init_wamp(Len0, Enc, State0) ->
                 frame_type = FrameType,
                 encoding = EncName,
                 max_len = MaxLen,
-                protocol_state = ProtoState
+                auth_tref = undefined,
+                protocol_state = bondy_wamp_protocol:start_auth_timer(
+                    ProtoState
+                )
             },
 
             %% From the listener's option block in state, not a fresh

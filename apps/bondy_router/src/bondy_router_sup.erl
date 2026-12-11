@@ -37,6 +37,10 @@ init([]) ->
     },
     Children = [
         ?WORKER(bondy_system_gc, [], permanent, 5000),
+        %% Runs listener start, stop, suspend, resume and reconfigure one at
+        %% a time. No child calls it from its init, and every child that can
+        %% carry an admin call is after it, so terminates before it.
+        ?WORKER(bondy_listener_manager, [], permanent, 5000),
         %% `bondy_connect_table_manager`, the ETS owner every process here borrows
         %% tables from, is started by `bondy_connect_lib` (its supervisor), so
         %% it is up before this tree.

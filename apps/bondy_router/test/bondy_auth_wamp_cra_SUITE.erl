@@ -7,6 +7,7 @@
 -include_lib("common_test/include/ct.hrl").
 -include_lib("stdlib/include/assert.hrl").
 
+-include_lib("bondy_wamp/include/bondy_wamp.hrl").
 -include("bondy_security.hrl").
 
 -define(U1, <<"user_1">>).
@@ -41,7 +42,9 @@ all() ->
         nonexistent_user_error,
         nonexistent_realm_error,
 
-        context_method_set_after_challenge
+        context_method_set_after_challenge,
+
+        available_methods_keep_the_client_order
     ].
 
 init_per_suite(Config) ->
@@ -116,6 +119,76 @@ add_realm(RealmUri) ->
     },
     _ = bondy_realm:create(Config),
     ok.
+
+%% The router challenges the head of `available_methods/2`. The sublist keeps
+%% the order of `HELLO.Details.authmethods`, so the client's first available
+%% method wins. An unordered intersection picked by the order of the set,
+%% which is alphabetical for these names on OTP 29.
+available_methods_keep_the_client_order(_) ->
+    RealmUri = <<"com.example.test.cra_auth.order">>,
+    _ = bondy_realm:create(#{
+        uri => RealmUri,
+        authmethods => [?WAMP_CRA_AUTH, ?WAMP_TICKET_AUTH],
+        security_enabled => true,
+        users => [#{username => ?U1, password => ?P1, groups => []}],
+        sources => [
+            #{
+                usernames => [?U1],
+                authmethod => Method,
+                cidr => <<"0.0.0.0/0">>
+            }
+         || Method <- [?WAMP_CRA_AUTH, ?WAMP_TICKET_AUTH]
+        ]
+    }),
+    {ok, Ctxt} = bondy_auth:init(
+        bondy_session_id:new(), RealmUri, ?U1, all, {127, 0, 0, 1}
+    ),
+    ?assertEqual(
+        lists:sort([?WAMP_CRA_AUTH, ?WAMP_TICKET_AUTH]),
+        lists:sort(bondy_auth:available_methods(Ctxt))
+    ),
+    ?assertEqual(
+        [?WAMP_CRA_AUTH, ?WAMP_TICKET_AUTH],
+        bondy_auth:available_methods([?WAMP_CRA_AUTH, ?WAMP_TICKET_AUTH], Ctxt)
+    ),
+    ?assertEqual(
+        [?WAMP_TICKET_AUTH, ?WAMP_CRA_AUTH],
+        bondy_auth:available_methods([?WAMP_TICKET_AUTH, ?WAMP_CRA_AUTH], Ctxt)
+    ),
+    %% A method the user cannot use, and a repeat, are left out.
+    ?assertEqual(
+        [?WAMP_CRA_AUTH],
+        bondy_auth:available_methods(
+            [<<"cryptosign">>, ?WAMP_CRA_AUTH, ?WAMP_CRA_AUTH], Ctxt
+        )
+    ),
+    %% End to end: the CHALLENGE that answers a HELLO names the first method
+    %% of `authmethods` that the user can use.
+    [
+        ?assertEqual(First, challenge_method(RealmUri, [First, Second]))
+     || {First, Second} <- [
+            {?WAMP_CRA_AUTH, ?WAMP_TICKET_AUTH},
+            {?WAMP_TICKET_AUTH, ?WAMP_CRA_AUTH}
+        ]
+    ].
+
+%% @private
+%% The `authmethod` of the CHALLENGE that a HELLO from `?U1` gets.
+challenge_method(RealmUri, AuthMethods) ->
+    {ok, St0} = bondy_wamp_protocol:init(
+        {raw, binary, erl}, {{127, 0, 0, 1}, 5000}, #{}
+    ),
+    Hello = bondy_wamp_message:hello(RealmUri, #{
+        roles => #{caller => #{}},
+        authid => ?U1,
+        authmethods => AuthMethods
+    }),
+    {reply, [Bin], _} = bondy_wamp_protocol:handle_inbound(
+        bondy_wamp_encoding:encode(Hello, erl), St0
+    ),
+    {[#challenge{auth_method = Method}], <<>>} =
+        bondy_wamp_encoding:decode({raw, binary, erl}, Bin),
+    Method.
 
 %% =============================================================================
 %% HELPERS
