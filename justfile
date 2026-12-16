@@ -1216,7 +1216,7 @@ purge:
     echo "kept: $(for r in "${runs[@]}"; do echo "${r: -19} $r"; done | sort -r | head -1 | cut -d' ' -f2)"
 
 # Run every purge-* recipe, then purge (CT logs)
-purge-all: purge-jepsen purge-isabelle purge-quint purge-claude purge
+purge-all: purge-dumps purge-jepsen purge-isabelle purge-quint purge-claude purge
 
 # Delete Jepsen build output and test scratch (runs jepsen-clean)
 purge-jepsen: jepsen-clean
@@ -1271,3 +1271,8 @@ purge-claude:
             fi
         done
     done
+
+
+purge-dumps:
+    rm -f rebar3.crashdump
+    rm -f erl_crash.dump
